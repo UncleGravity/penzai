@@ -13,11 +13,12 @@ const state = @import("state.zig");
 const capabilities = shared.capabilities;
 const engine_command = shared.engine.command;
 const engine_metrics = shared.engine.metrics;
+const engine_program = shared.engine.program;
 const model_spec = shared.engine.model_spec;
 const rpc = shared.engine.rpc;
 
 pub const expected_id: u32 = 0xB05A_4000;
-pub const expected_version: u32 = 0x0001_0007;
+pub const expected_version: u32 = 0x0001_0008;
 pub const expected_layout_hash: u64 = state.image_layout_hash;
 pub const expected_axi_masters: u32 = 7;
 
@@ -71,6 +72,7 @@ const Ctrl = struct {
     const ack_model_error: u32 = 1 << 9;
     const ack_frontend_error: u32 = 1 << 10;
     const ack_metrics: u32 = 1 << 11;
+    const model_program: u32 = 1 << 12;
 };
 
 const Status = struct {
@@ -93,6 +95,7 @@ const Status = struct {
     const model_layer_ready: u32 = 1 << 16;
     const model_seal_ready: u32 = 1 << 17;
     const metrics_pending: u32 = 1 << 18;
+    const model_program_ready: u32 = 1 << 19;
 
     const mailbox_pending = commit_pending | error_pending | result_pending |
         model_error_pending | frontend_error_pending | metrics_pending;
@@ -136,7 +139,7 @@ const ActiveModel = struct {
     }
 };
 
-const ModelLoadOutcome = enum { cleared, begun, layer_written, sealed };
+const ModelLoadOutcome = enum { cleared, begun, layer_written, program_written, sealed };
 
 /// Generic register-window implementation.  The real `Driver` uses volatile
 /// `/dev/mem`; tests provide a deterministic in-memory window.
@@ -234,6 +237,7 @@ pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
                 model.layers().len != spec.layers or
                 spec.key_head_dim != spec.value_head_dim)
                 return error.InvalidLease;
+            model.program.validate(spec.layers) catch return error.InvalidLease;
 
             try self.issueModelOp(
                 Ctrl.model_clear,
@@ -248,6 +252,7 @@ pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
                 model.header.model_hash,
             );
             self.wr("MODEL_SPEC_LAYER_COUNT", spec.layers);
+            self.wr("MODEL_PROGRAM_COUNT", model.program.len);
             self.wr("MODEL_SPEC_HIDDEN_BLOCKS", spec.model_dim / 32);
             self.wr("MODEL_SPEC_FFN_BLOCKS", spec.ffn_dim / 32);
             self.wr("MODEL_SPEC_Q_HEADS", spec.query_heads);
@@ -307,6 +312,15 @@ pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
                         .layer_written,
                     );
                 }
+            }
+            for (model.program.slice(), 0..) |word, index| {
+                self.wr("MODEL_PROGRAM_INDEX", index);
+                self.wr("MODEL_PROGRAM_DATA", word);
+                try self.issueModelOp(
+                    Ctrl.model_program,
+                    Status.model_program_ready,
+                    .program_written,
+                );
             }
             try self.issueModelOp(
                 Ctrl.model_seal,
@@ -550,7 +564,7 @@ pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
                 const accepted = switch (outcome) {
                     .cleared => value & (Status.model_loading |
                         Status.model_sealed) == 0,
-                    .begun, .layer_written => value & Status.model_loading != 0 and
+                    .begun, .layer_written, .program_written => value & Status.model_loading != 0 and
                         value & Status.model_sealed == 0,
                     .sealed => value & Status.model_sealed != 0 and
                         value & Status.model_loading == 0,
@@ -847,11 +861,14 @@ const FakeMmio = struct {
     model_error_pending: bool = false,
     frontend_error_pending: bool = false,
     layer_writes: u32 = 0,
+    program_writes: u32 = 0,
+    program_words: [engine_program.max_words]u32 = @splat(0),
     execute_count: u32 = 0,
     metrics_index_writes: u32 = 0,
     run_clear_count: u32 = 0,
     corrupt_commit_tag: bool = false,
     fail_runtime: bool = false,
+    fail_program_at: ?u32 = null,
     clear_never_completes: bool = false,
     next_result_token: u32 = 42,
     next_result_logit: f32 = 1.25,
@@ -875,7 +892,7 @@ const FakeMmio = struct {
         var value: u32 = Status.model_clear_ready;
         if (!self.clear_never_completes) value |= Status.clear_done;
         if (self.loading) value |= Status.model_loading |
-            Status.model_layer_ready | Status.model_seal_ready;
+            Status.model_layer_ready | Status.model_seal_ready | Status.model_program_ready;
         if (self.sealed) value |= Status.model_sealed | Status.cmd_ready;
         if (!self.loading and !self.sealed) value |= Status.model_begin_ready;
         if (self.commit_pending) value |= Status.commit_pending;
@@ -925,14 +942,30 @@ const FakeMmio = struct {
             self.loading = false;
             self.sealed = false;
             self.layer_writes = 0;
+            self.program_writes = 0;
+            self.program_words = @splat(0);
         } else if (value & Ctrl.model_begin != 0) {
             self.loading = true;
         } else if (value & Ctrl.model_layer != 0) {
             self.layer_writes += 1;
+        } else if (value & Ctrl.model_program != 0) {
+            const index = self.get("MODEL_PROGRAM_INDEX");
+            if (index != self.program_writes or index >= engine_program.max_words or
+                self.fail_program_at == index)
+            {
+                self.loading = false;
+                self.model_error_pending = true;
+                self.put("MODEL_SPEC_ERROR", 5);
+            } else {
+                self.program_words[index] = self.get("MODEL_PROGRAM_DATA");
+                self.program_writes += 1;
+            }
         } else if (value & Ctrl.model_seal != 0) {
             const expected = self.get("MODEL_SPEC_LAYER_COUNT") *
                 model_spec.LayerAddresses.count;
-            if (self.layer_writes != expected) {
+            if (self.layer_writes != expected or
+                self.program_writes != self.get("MODEL_PROGRAM_COUNT"))
+            {
                 self.loading = false;
                 self.model_error_pending = true;
                 self.put("MODEL_SPEC_ERROR", 3);
@@ -1037,6 +1070,7 @@ fn testModel() !state.ModelRecord {
             .weight_format = @intFromEnum(plan.weight_format),
         },
         .layer_storage = plan.layer_storage,
+        .program = try engine_program.testing.qwen3(plan.layer_count),
     };
 }
 
@@ -1090,8 +1124,38 @@ test "inference driver programs every immutable layer word and caches identity" 
         mmio.layer_writes,
     );
     const writes = mmio.layer_writes;
+    try std.testing.expectEqual(@as(u32, model.program.len), mmio.program_writes);
+    try std.testing.expectEqualSlices(u32, model.program.slice(), mmio.program_words[0..mmio.program_writes]);
+    const program_writes = mmio.program_writes;
     try driver.ensureModel(&model);
     try std.testing.expectEqual(writes, mmio.layer_writes);
+    try std.testing.expectEqual(program_writes, mmio.program_writes);
+}
+
+test "rejected program word invalidates cached model and corrected retry reloads everything" {
+    const TestDriver = DriverFor(FakeWindow, 64);
+    var mmio = FakeMmio.init();
+    var driver = try TestDriver.initWindow(.{ .mmio = &mmio });
+    var model = try testModel();
+    try driver.programModel(&model);
+    try std.testing.expect(driver.active_model != null);
+
+    model.header.model_hash += 1;
+    mmio.fail_program_at = 9;
+    try std.testing.expectError(error.ModelConfigurationFailure, driver.ensureModel(&model));
+    try std.testing.expectEqual(@as(u32, 9), mmio.program_writes);
+    try std.testing.expectEqual(@as(u8, 5), driver.last_diagnostic.model_code);
+    try std.testing.expectEqual(@as(u32, 1), mmio.run_clear_count);
+    try std.testing.expect(driver.active_model == null);
+    try std.testing.expect(!mmio.sealed and !mmio.model_error_pending);
+    try std.testing.expect(!driver.isQuarantined());
+
+    mmio.fail_program_at = null;
+    try driver.ensureModel(&model);
+    try std.testing.expect(mmio.sealed);
+    try std.testing.expectEqual(@as(u32, model.program.len), mmio.program_writes);
+    try std.testing.expectEqualSlices(u32, model.program.slice(), mmio.program_words[0..mmio.program_writes]);
+    try std.testing.expectEqual(model.header.model_hash, driver.active_model.?.model_hash);
 }
 
 test "inference driver requires validated commit and greedy result" {

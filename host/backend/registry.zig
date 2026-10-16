@@ -15,7 +15,7 @@ const engine_metrics = shared.engine.metrics;
 const model_spec = shared.engine.model_spec;
 
 pub const inference_engine_id: u32 = 0xB05A_4000;
-pub const inference_interface_version: u32 = 0x0001_0007;
+pub const inference_interface_version: u32 = 0x0001_0008;
 const resident_model_slot: u16 = 0;
 const resident_session_slot: u16 = 0;
 const inference_features: u64 = (1 << 0) | (1 << 1) | (1 << 2);
@@ -198,7 +198,11 @@ fn mixHash(hash: *u64, value: u64) void {
     }
 }
 
-fn modelHash(spec: model_spec.ModelSpec, format: model_spec.WeightFormat) u64 {
+fn modelHash(
+    spec: model_spec.ModelSpec,
+    format: model_spec.WeightFormat,
+    program: *const shared.engine.program.Program,
+) u64 {
     var hash: u64 = 0xcbf2_9ce4_8422_2325;
     mixHash(&hash, inference_interface_version);
     mixHash(&hash, 0xc255_c7a5_2fc1_4a79);
@@ -220,6 +224,8 @@ fn modelHash(spec: model_spec.ModelSpec, format: model_spec.WeightFormat) u64 {
     mixHash(&hash, @as(u32, @bitCast(spec.rope_scaling_factor)));
     mixHash(&hash, @as(u32, @bitCast(spec.rope_freq_base)));
     mixHash(&hash, @as(u32, @bitCast(spec.rms_epsilon)));
+    mixHash(&hash, program.len);
+    for (program.slice()) |word| mixHash(&hash, word);
     return if (hash == 0) 1 else hash;
 }
 
@@ -253,6 +259,7 @@ fn installModel(self: *Device, sources: engine.model.ModelSources) !void {
         return error.UnsupportedWeightFormat;
 
     const spec = try sources.validate();
+    const program = try engine.runner.qwen3(spec);
     const plan = try engine.model.planImage(spec, sources.weight_format, 0);
     const allocation = try self.link.alloc(plan.image_bytes, @intCast(model_spec.ddr_alignment));
     const image = allocation.range;
@@ -262,7 +269,7 @@ fn installModel(self: *Device, sources: engine.model.ModelSources) !void {
         .phase = .prepared,
         .spec_id = spec.id,
         .weight_format = sources.weight_format,
-        .model_hash = modelHash(spec, sources.weight_format),
+        .model_hash = modelHash(spec, sources.weight_format, &program),
         .image_bytes = plan.image_bytes,
         .image = image,
     };
@@ -284,6 +291,7 @@ fn installModel(self: *Device, sources: engine.model.ModelSources) !void {
         .model_slot = resident_model_slot,
         .spec_id = self.residency.spec_id,
         .weight_format = self.residency.weight_format,
+        .program = program,
     } });
     self.residency.phase = .installed;
 }
@@ -836,6 +844,22 @@ const registry_interface = c.ggml_backend_reg_i{
     .get_device = &registryDevice,
     .get_proc_address = &registryProcedure,
 };
+
+test "installed model identity includes the recorded command stream" {
+    const spec = model_spec.bonsai_1_7b;
+    const original = try engine.runner.qwen3(spec);
+    var with_nop = original;
+    std.mem.copyBackwards(
+        u32,
+        with_nop.words[1 .. with_nop.len + 1],
+        with_nop.words[0..with_nop.len],
+    );
+    with_nop.words[0] = @intFromEnum(shared.engine.program.Stage.nop);
+    with_nop.len += 1;
+    try with_nop.validate(spec.layers);
+    try std.testing.expect(modelHash(spec, .q1_0, &original) !=
+        modelHash(spec, .q1_0, &with_nop));
+}
 
 test "full metrics remains host-reserved despite a reported hardware bit" {
     var device: Device = undefined;

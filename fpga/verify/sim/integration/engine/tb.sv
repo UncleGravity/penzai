@@ -15,6 +15,11 @@ module engine_core_tb;
     reg [31:0] model_spec_begin_id = `MODEL_BONSAI_1_7B;
     reg [63:0] model_spec_begin_hash = 64'h6d2a_8f41_c703_190b;
     reg [5:0] model_spec_begin_layer_count = 6'd28;
+    reg [9:0] model_spec_begin_program_count = 10'd227;
+    reg model_program_wr_valid = 1'b0;
+    wire model_program_wr_ready;
+    reg [8:0] model_program_wr_index = 9'd0;
+    reg [31:0] model_program_wr_data = 32'd0;
     reg [7:0] model_spec_begin_hidden_blocks = 8'd64;
     reg [9:0] model_spec_begin_ffn_blocks = 10'd192;
     reg [5:0] model_spec_begin_q_heads = 6'd16;
@@ -213,9 +218,16 @@ module engine_core_tb;
     integer trace_count = 0;
     integer flash_kv_checks = 0;
     integer append_kv_checks = 0;
+    integer program_fetch_count = 0;
+    integer program_nop_count = 0;
     reg trace_check = 1'b0;
     reg [5:0] expected_layer = 6'd0;
     reg [4:0] expected_stage = `ENGINE_STAGE_EMBED;
+    integer program_nop_index = -1;
+    integer program_count_override = 0;
+    reg load_program_enabled = 1'b1;
+
+    `include "program_load_tasks.vh"
 
     always #1 clk = ~clk;
 
@@ -272,6 +284,11 @@ module engine_core_tb;
                 endcase
             end
         end
+        if (rst_n && trace_check && dut.u_program.rd_rsp_valid) begin
+            program_fetch_count <= program_fetch_count + 1;
+            if (dut.u_program.rd_rsp_data == 32'd31)
+                program_nop_count <= program_nop_count + 1;
+        end
         if (rst_n && gemm_req_valid && gemm_req_ready &&
             (gemm_req_op == `PROJECTION_OP_QKV) &&
             (gemm_req_addr3 != model_spec_begin_rope_table_addr))
@@ -296,7 +313,7 @@ module engine_core_tb;
     engine_core dut (.*);
 
     leaf_stub #(.LATENCY(2)) gemm_stub (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n && !run_clear),
         .req_valid(gemm_req_valid), .req_ready(gemm_req_ready),
         .req_stage(debug_stage), .fail_enable(gemm_fail_enable),
         .fail_stage(fail_stage), .fail_status(fail_status),
@@ -304,7 +321,7 @@ module engine_core_tb;
         .done_error(gemm_done_error), .done_status(gemm_done_status)
     );
     leaf_stub #(.LATENCY(3)) flash_stub (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n && !run_clear),
         .req_valid(flash_req_valid), .req_ready(flash_req_ready),
         .req_stage(debug_stage), .fail_enable(flash_fail_enable),
         .fail_stage(fail_stage), .fail_status(fail_status),
@@ -312,7 +329,7 @@ module engine_core_tb;
         .done_error(flash_done_error), .done_status(flash_done_status)
     );
     leaf_stub #(.LATENCY(1)) vector_stub (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n && !run_clear),
         .req_valid(vector_req_valid), .req_ready(vector_req_ready),
         .req_stage(debug_stage), .fail_enable(vector_fail_enable),
         .fail_stage(fail_stage), .fail_status(fail_status),
@@ -325,6 +342,10 @@ module engine_core_tb;
         integer word_index;
         begin
             model_spec_begin_layer_count = layers[5:0];
+            model_spec_begin_program_count = 10'(3 + 8 * layers +
+                ((program_nop_index >= 0) ? 1 : 0));
+            if (program_count_override != 0)
+                model_spec_begin_program_count = 10'(program_count_override);
             @(negedge clk);
             model_spec_begin_valid = 1'b1;
             while (!model_spec_begin_ready)
@@ -350,6 +371,8 @@ module engine_core_tb;
             end
             @(negedge clk);
             model_spec_layer_wr_valid = 1'b0;
+            if (load_program_enabled)
+                load_canonical_program(layers, program_nop_index);
         end
     endtask
 
@@ -412,6 +435,7 @@ module engine_core_tb;
             model_spec_cfg_error_ready = 1'b1;
             @(negedge clk);
             model_spec_cfg_error_ready = 1'b0;
+            clear_model_spec();
         end
     endtask
 
@@ -519,11 +543,33 @@ module engine_core_tb;
         end
     endtask
 
+    task automatic expect_program_error(input [7:0] code);
+        integer deadline;
+        begin
+            deadline = 0;
+            while (!model_spec_cfg_error_valid && deadline < 20) begin
+                @(negedge clk);
+                deadline = deadline + 1;
+            end
+            if (!model_spec_cfg_error_valid || model_spec_cfg_error_code != code ||
+                model_spec_sealed || cmd_ready)
+                $fatal(1, "program error mismatch wanted=%h got=%h sealed=%b",
+                       code, model_spec_cfg_error_code, model_spec_sealed);
+            @(negedge clk);
+            model_spec_cfg_error_ready = 1'b1;
+            @(negedge clk);
+            model_spec_cfg_error_ready = 1'b0;
+            clear_model_spec();
+        end
+    endtask
+
     integer timeout;
+    integer canonical_decode_cycles;
+    integer program_index;
     initial begin
         repeat (4) @(negedge clk);
         rst_n = 1'b1;
-        if ((interface_version != `ENGINE_INTERFACE_VERSION) ||
+        if ((interface_version != 32'h0001_0008) ||
             (layer_layout_hash != `MODEL_LAYOUT_HASH))
             $fatal(1, "interface identity mismatch");
 
@@ -728,6 +774,7 @@ module engine_core_tb;
         @(negedge clk);
         model_spec_cfg_error_ready = 1'b0;
         model_spec_begin_rope_table_addr = 64'h0000_0001_0400_0000;
+        clear_model_spec();
 
         // Model-spec IDs name complete, immutable tuples. Reject every available
         // geometry/context/vocabulary field independently and reject a known
@@ -777,11 +824,74 @@ module engine_core_tb;
         model_spec_begin_hidden_blocks = 8'd64;
         model_spec_begin_ffn_blocks = 10'd192;
         model_spec_begin_q_heads = 6'd16;
+
+        // A model cannot become executable without a complete recorded program.
+        load_program_enabled = 1'b0;
+        load_model_spec(28, 8);
+        seal_model_spec();
+        expect_program_error(8'h06);
+        load_program_enabled = 1'b1;
+
+        model_spec_begin_program_count = 10'd0;
+        @(negedge clk);
+        model_spec_begin_valid = 1'b1;
+        while (!model_spec_begin_ready) @(negedge clk);
+        @(negedge clk);
+        model_spec_begin_valid = 1'b0;
+        expect_program_error(8'h04);
+        model_spec_begin_program_count = 10'd513;
+        @(negedge clk);
+        model_spec_begin_valid = 1'b1;
+        while (!model_spec_begin_ready) @(negedge clk);
+        @(negedge clk);
+        model_spec_begin_valid = 1'b0;
+        expect_program_error(8'h04);
+        model_spec_begin_program_count = 10'd227;
+
+        // Both stores can diagnose BEGIN independently. The public mailbox
+        // must serialize both failures and recover after both acknowledgments.
+        model_spec_begin_hidden_blocks = 8'd80;
+        model_spec_begin_program_count = 10'd0;
+        @(negedge clk);
+        model_spec_begin_valid = 1'b1;
+        while (!model_spec_begin_ready) @(negedge clk);
+        @(negedge clk);
+        model_spec_begin_valid = 1'b0;
+        if (!model_spec_cfg_error_valid || model_spec_cfg_error_code != 8'h01)
+            $fatal(1, "descriptor error lost during double BEGIN failure");
+        model_spec_cfg_error_ready = 1'b1;
+        @(negedge clk);
+        if (!model_spec_cfg_error_valid || model_spec_cfg_error_code != 8'h04)
+            $fatal(1, "program error lost during double BEGIN failure");
+        @(negedge clk);
+        model_spec_cfg_error_ready = 1'b0;
+        clear_model_spec();
+        model_spec_begin_hidden_blocks = 8'd64;
+        model_spec_begin_program_count = 10'd227;
+
+        // Reject unsupported opcodes, reserved bits, wrong layers, and holes.
+        begin_model_spec_only();
+        send_program_word(0, 32'd3);
+        expect_program_error(8'h05);
+        begin_model_spec_only();
+        send_program_word(0, 32'h8000_0000);
+        expect_program_error(8'h05);
+        begin_model_spec_only();
+        send_program_word(0, 32'h0000_0100);
+        expect_program_error(8'h05);
+        begin_model_spec_only();
+        send_program_word(1, 32'd0);
+        expect_program_error(8'h05);
+        begin_model_spec_only();
+        send_program_word(0, 32'd0);
+        send_program_word(1, 32'd2);
+        expect_program_error(8'h05);
+
         load_model_spec(28, 8);
         seal_model_spec();
         if (!model_spec_sealed || model_spec_loading)
             $fatal(1, "tied-embedding model_spec was not sealed");
-        if (model_spec_layer_wr_ready || model_spec_begin_ready)
+        if (model_spec_layer_wr_ready || model_spec_begin_ready || model_program_wr_ready)
             $fatal(1, "sealed model_spec remained mutable");
 
         // Reject a stale/tail-incoherent command without issuing any leaf work.
@@ -844,7 +954,15 @@ module engine_core_tb;
         // remains sealed and can be reused by the next command.
         cmd_tag = 32'hc1ea_0001;
         submit_command();
+        model_program_wr_valid = 1'b1;
+        model_program_wr_index = 9'd0;
+        model_program_wr_data = 32'hdead_beef;
+        if (model_program_wr_ready)
+            $fatal(1, "active program remained writable");
         repeat (2) @(negedge clk);
+        model_program_wr_valid = 1'b0;
+        if (dut.u_program.words[0] != 32'd0)
+            $fatal(1, "busy program write changed the installed command");
         run_clear = 1'b1;
         @(negedge clk);
         run_clear = 1'b0;
@@ -874,7 +992,9 @@ module engine_core_tb;
         end
         trace_check = 1'b0;
         if (!commit_valid)
-            $fatal(1, "valid EXEC_TILE did not commit");
+            $fatal(1, "valid EXEC_TILE did not commit state=%0d pc=%0d stage=%0d layer=%0d trace=%0d leafdone=%b%b%b",
+                   dut.state_q, dut.program_pc_q, debug_stage, debug_layer,
+                   trace_count, gemm_done_valid, flash_done_valid, vector_done_valid);
         if ((trace_count != 227) || (commit_tag != 32'h600d_0008) ||
             (commit_token_count != 4'd8) || (commit_kv_length != 17'd108) ||
             !commit_logits_valid)
@@ -896,6 +1016,39 @@ module engine_core_tb;
         if (busy)
             $fatal(1, "engine stayed busy after commit acceptance");
 
+        // Measure a canonical decode for a cycle-exact comparison with the
+        // same command after replacing only its installed program below.
+        cmd_tag = 32'hdec0_0001;
+        cmd_token_count = 4'd1;
+        cmd_lane_mask = 8'h01;
+        cmd_position_base = 17'd108;
+        trace_count = 0;
+        expected_layer = 6'd0;
+        expected_stage = `ENGINE_STAGE_EMBED;
+        trace_check = 1'b1;
+        submit_command();
+        timeout = 0;
+        while (!commit_valid && timeout < 10000) begin
+            @(negedge clk); timeout = timeout + 1;
+        end
+        trace_check = 1'b0;
+        if (!commit_valid || trace_count != 227)
+            $fatal(1, "canonical single-token decode did not commit");
+        canonical_decode_cycles = timeout;
+        @(negedge clk);
+        commit_ready = 1'b1;
+        @(negedge clk);
+        commit_ready = 1'b0;
+
+        // Insert an actual recorded NOP between QKV and KV append. Services
+        // remain identical while RAM fetches prove that the supplied list runs.
+        clear_model_spec();
+        program_nop_index = 3;
+        load_model_spec(28, 8);
+        seal_model_spec();
+        program_fetch_count = 0;
+        program_nop_count = 0;
+
         // Decode is the same path with one active lane, not another controller.
         cmd_tag = 32'hdec0_0001;
         cmd_token_count = 4'd1;
@@ -912,6 +1065,8 @@ module engine_core_tb;
         end
         trace_check = 1'b0;
         if (!commit_valid || (trace_count != 227) ||
+            program_fetch_count != 228 || program_nop_count != 1 ||
+            timeout != canonical_decode_cycles + 2 ||
             (commit_tag != 32'hdec0_0001) ||
             (commit_token_count != 4'd1) || (commit_kv_length != 17'd109))
             $fatal(1, "single-token decode did not reuse the tile-8 execution path");
@@ -919,6 +1074,7 @@ module engine_core_tb;
         commit_ready = 1'b1;
         @(negedge clk);
         commit_ready = 1'b0;
+        program_nop_index = -1;
 
         // A missing layer word cannot produce a sealed model_spec.
         clear_model_spec();
@@ -961,12 +1117,17 @@ module engine_core_tb;
         cmd_lane_mask = 8'hff;
         cmd_position_base = 17'd65528;
         cmd_emit_logits = 1'b0;
+        trace_count = 0;
+        expected_layer = 6'd0;
+        expected_stage = `ENGINE_STAGE_EMBED;
+        trace_check = 1'b1;
         submit_command();
         timeout = 0;
         while (!commit_valid && timeout < 10000) begin
             @(negedge clk); timeout = timeout + 1;
         end
-        if (!commit_valid || (commit_kv_length != 17'd65536) ||
+        trace_check = 1'b0;
+        if (!commit_valid || trace_count != 289 || (commit_kv_length != 17'd65536) ||
             (commit_token_count != 4'd8) || commit_logits_valid)
             $fatal(1, "final 8B context tile did not commit at 65536");
         @(negedge clk);
@@ -1004,6 +1165,54 @@ module engine_core_tb;
             $fatal(1, "leaf fault escaped the transaction boundary");
         consume_error();
         gemm_fail_enable = 1'b0;
+
+        // A maximum-sized program must execute index 511 exactly once and
+        // terminate instead of wrapping its 9-bit RAM address back to zero.
+        clear_model_spec();
+        load_program_enabled = 1'b0;
+        program_count_override = 512;
+        load_model_spec(36, 8);
+        for (program_index = 0; program_index < 221; program_index = program_index + 1)
+            send_program_word(program_index, 32'd31);
+        for (program_index = 0; program_index < 291; program_index = program_index + 1)
+            send_program_word(221 + program_index, canonical_program_word(program_index, 36));
+        seal_model_spec();
+        cmd_tag = 32'h0512_0511;
+        cmd_emit_logits = 1'b1;
+        trace_count = 0;
+        program_fetch_count = 0;
+        program_nop_count = 0;
+        expected_layer = 6'd0;
+        expected_stage = `ENGINE_STAGE_EMBED;
+        trace_check = 1'b1;
+        submit_command();
+        timeout = 0;
+        while (!commit_valid && timeout < 10000) begin
+            @(negedge clk); timeout = timeout + 1;
+        end
+        trace_check = 1'b0;
+        if (!commit_valid || trace_count != 291 || program_fetch_count != 512 ||
+            program_nop_count != 221 || !commit_logits_valid)
+            $fatal(1, "maximum program did not terminate exactly at 512 words");
+        @(negedge clk);
+        commit_ready = 1'b1;
+        @(negedge clk);
+        commit_ready = 1'b0;
+
+        // Filling every slot with NOPs leaves the recipe incomplete. Its
+        // end-of-program diagnostic saturates at 511 instead of wrapping to 0.
+        clear_model_spec();
+        load_model_spec(36, 8);
+        for (program_index = 0; program_index < 512; program_index = program_index + 1)
+            send_program_word(program_index, 32'd31);
+        seal_model_spec();
+        timeout = 0;
+        while (!model_spec_cfg_error_valid && timeout < 20) begin
+            @(negedge clk); timeout = timeout + 1;
+        end
+        if ({model_spec_cfg_error_layer, model_spec_cfg_error_word} != 9'd511)
+            $fatal(1, "full incomplete program diagnostic did not saturate at index 511");
+        expect_program_error(8'h06);
 
         $display("engine_core_tb PASS cycles=%0d trace=%0d", cycle, trace_count);
         $finish;

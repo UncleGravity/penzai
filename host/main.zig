@@ -141,14 +141,14 @@ test "device inspection prints the engine interface as canonical hex" {
     var buffer: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     const report: capabilities.Report = .{
-        .engine = .{ .interface_version = 0x0001_0007 },
+        .engine = .{ .interface_version = 0x0001_0008 },
     };
 
     try writeCapabilities(&writer, "tcp:board:29092", report);
     try std.testing.expect(std.mem.indexOf(
         u8,
         writer.buffered(),
-        "engine.interface_version=0x00010007\n",
+        "engine.interface_version=0x00010008\n",
     ) != null);
 }
 

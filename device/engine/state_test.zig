@@ -13,6 +13,7 @@ const TestModel = struct {
         return .{
             .header = self.header,
             .layers = self.layer_storage[0..self.header.layer_count],
+            .program = state.program.testing.qwen3(self.header.layer_count) catch unreachable,
         };
     }
 };
@@ -315,6 +316,41 @@ test "model and KV allocations cannot alias across slots" {
         error.InvalidModelSlot,
         registry.install(colliding_model.install()),
     );
+}
+
+test "invalid programs never publish a model and a corrected install owns its commands" {
+    const Registry = state.Registry(1, 1);
+    var registry = Registry.init();
+    const model = try makeModel(model_spec.bonsai_1_7b, .q1_0, 0, 0x1000_0000, 11);
+    const original = model.install();
+    var request = original;
+
+    request.program.words[1] = @intFromEnum(state.program.Stage.attention);
+    try std.testing.expectError(error.InvalidProgramSequence, registry.install(request));
+    try std.testing.expectError(error.ModelSlotEmpty, registry.model(0));
+    request = original;
+    request.program.words[1] |= 1 << 14;
+    try std.testing.expectError(error.InvalidProgramWord, registry.install(request));
+    try std.testing.expectError(error.ModelSlotEmpty, registry.model(0));
+    request = original;
+    request.program.words[request.program.len] = @intFromEnum(state.program.Stage.nop);
+    try std.testing.expectError(error.InvalidProgramPadding, registry.install(request));
+    try std.testing.expectError(error.ModelSlotEmpty, registry.model(0));
+
+    request = original;
+    const installed = try registry.install(request);
+    request.program.len = 0;
+    @memset(&request.program.words, 0xffffffff);
+    try std.testing.expectEqualDeep(original.program, installed.program);
+
+    // A replacement has its own complete program, including explicit NOPs.
+    try registry.uninstall(0);
+    request = original;
+    request.header.model_hash += 1;
+    request.program.words[request.program.len] = @intFromEnum(state.program.Stage.nop);
+    request.program.len += 1;
+    _ = try registry.install(request);
+    try std.testing.expectEqualDeep(request.program, (try registry.model(0)).program);
 }
 
 test "session close and model uninstall preserve physical ownership" {

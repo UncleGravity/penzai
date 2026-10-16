@@ -40,8 +40,8 @@ for script in \
   }
 done
 
-[[ "${#PENZAI_RTL_SOURCES[@]}" -eq 55 ]] || {
-  echo "ERROR: production source count changed: ${#PENZAI_RTL_SOURCES[@]} (expected 55)" >&2
+[[ "${#PENZAI_RTL_SOURCES[@]}" -eq 56 ]] || {
+  echo "ERROR: production source count changed: ${#PENZAI_RTL_SOURCES[@]} (expected 56)" >&2
   exit 1
 }
 [[ "${#PENZAI_RTL_HEADERS[@]}" -eq 4 ]] || {

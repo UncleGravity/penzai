@@ -204,6 +204,9 @@ module penzai_top_tb;
     logic [31:0] metric_control_cycles;
     logic [31:0] metric_down_cycles;
     integer held_clear_cycles;
+    integer program_index;
+
+    `include "program_words.vh"
 
     initial begin
         repeat (5) @(posedge s_axi_aclk);
@@ -213,7 +216,7 @@ module penzai_top_tb;
         read_reg(12'h000, value);
         assert(value == 32'hb05a_4000);
         read_reg(12'h004, value);
-        assert(value == 32'h0001_0007);
+        assert(value == 32'h0001_0008);
         read_reg(12'h008, value);
         assert(value == 32'h2fc1_4a79);
         read_reg(12'h00c, value);
@@ -234,6 +237,9 @@ module penzai_top_tb;
         write_reg(12'h040, 32'haabb_ccdd, 4'b0101, 2);
         read_reg(12'h040, value);
         assert(value == 32'h11bb_33dd);
+        write_reg(12'h190, 32'd227, 4'hf, 0);
+        read_reg(12'h190, value);
+        assert(value == 32'd227);
 
         // Multiple command bits are rejected atomically and reported sticky.
         write_reg(12'h010, 32'h0000_0012, 4'hf, 0);
@@ -244,6 +250,19 @@ module penzai_top_tb;
         write_reg(12'h010, 32'h0000_0400, 4'hf, 0);
         read_reg(12'h014, value);
         assert(!value[12]);
+
+        // The new program-write command participates in atomic CTRL decoding.
+        write_reg(12'h010, 32'h0000_1010, 4'hf, 0);
+        read_reg(12'h034, value);
+        assert(value[7:0] == 8'h01);
+        write_reg(12'h010, 32'h0000_0400, 4'hf, 0);
+
+        write_reg(12'h190, 32'h0000_0400, 4'hf, 0);
+        write_reg(12'h010, 32'h0000_0002, 4'hf, 0);
+        read_reg(12'h034, value);
+        assert(value[7:0] == 8'h02);
+        write_reg(12'h010, 32'h0000_0400, 4'hf, 0);
+        write_reg(12'h190, 32'd227, 4'hf, 0);
 
         write_reg(12'h010, 32'h8000_0000, 4'hf, 0);
         read_reg(12'h034, value);
@@ -274,6 +293,7 @@ module penzai_top_tb;
         write_reg(12'h010, 32'h0000_0002, 4'hf, 0);
         assert(dut.begin_id_q == 32'h0000_0007);
         assert(dut.begin_hash_q == 64'h0123_4567_89ab_cdef);
+        assert(dut.begin_program_count_q == 10'd227);
         write_reg(12'h040, 32'h0000_0008, 4'hf, 0);
         write_reg(12'h044, 32'hdead_beef, 4'hf, 0);
         assert(dut.begin_hash_q == 64'h0123_4567_89ab_cdef);
@@ -336,8 +356,35 @@ module penzai_top_tb;
         write_reg(12'h09c, 32'h0000_0034, 4'hf, 0);
         write_reg(12'h010, 32'h0000_0004, 4'hf, 0);
         assert(dut.layer_data_q == 64'h0000_0034_5566_7788);
+
+        // Program indices are bounded and the accepted word is snapshotted.
+        wait_status_bit(19);
+        write_reg(12'h194, 32'd512, 4'hf, 0);
+        write_reg(12'h010, 32'h0000_1000, 4'hf, 0);
+        read_reg(12'h034, value);
+        assert(value[7:0] == 8'h02);
+        write_reg(12'h010, 32'h0000_0400, 4'hf, 0);
+        for (program_index = 0; program_index < 227; program_index = program_index + 1) begin
+            write_reg(12'h194, 32'(program_index), 4'hf, 0);
+            write_reg(12'h198, canonical_program_word(program_index, 28), 4'hf, 0);
+            write_reg(12'h010, 32'h0000_1000, 4'hf, 0);
+            assert(dut.program_index_q == 9'(program_index));
+            assert(dut.program_data_q == canonical_program_word(program_index, 28));
+        end
+        write_reg(12'h198, 32'hdead_beef, 4'hf, 0);
+        assert(dut.program_data_q == canonical_program_word(226, 28));
+        assert(dut.u_datapath.program_written_q == 10'd227);
+        assert(dut.u_datapath.program_last_index_q == 9'd226);
+        assert(dut.u_datapath.program_last_data_q == canonical_program_word(226, 28));
         write_reg(12'h010, 32'h0000_0008, 4'hf, 0);
         wait_status_bit(4);
+        read_reg(12'h014, value);
+        assert(!value[19]);
+        write_reg(12'h010, 32'h0000_1000, 4'hf, 0);
+        read_reg(12'h034, value);
+        assert(value[7:0] == 8'h02);
+        assert(dut.u_datapath.program_written_q == 10'd227);
+        write_reg(12'h010, 32'h0000_0400, 4'hf, 0);
 
         // Reserved shape and position bits cannot alias valid core commands.
         write_reg(12'h0c0, 32'hbad0_bad0, 4'hf, 0);

@@ -3,8 +3,9 @@
 `include "engine_defs.vh"
 
 // Clean EXEC_TILE control plane. Arithmetic leaves are explicit registered
-// services; this module owns the one legal stage order, layer iteration,
-// model_spec immutability, resident arenas, and the sole KV commit boundary.
+// services; this module executes an installed command list and owns model_spec
+// immutability, resident arenas, and the sole KV commit boundary. The initial
+// command ABI retains the existing fused services and fixed arena routing.
 module engine_core (
     input  wire          clk,
     input  wire          rst_n,
@@ -20,6 +21,7 @@ module engine_core (
     input  wire [31:0]   model_spec_begin_id,
     input  wire [63:0]   model_spec_begin_hash,
     input  wire [5:0]    model_spec_begin_layer_count,
+    input  wire [9:0]    model_spec_begin_program_count,
     input  wire [7:0]    model_spec_begin_hidden_blocks,
     input  wire [9:0]    model_spec_begin_ffn_blocks,
     input  wire [5:0]    model_spec_begin_q_heads,
@@ -37,6 +39,10 @@ module engine_core (
     input  wire [5:0]    model_spec_layer_wr_layer,
     input  wire [2:0]    model_spec_layer_wr_word,
     input  wire [63:0]   model_spec_layer_wr_data,
+    input  wire          model_program_wr_valid,
+    output wire          model_program_wr_ready,
+    input  wire [8:0]    model_program_wr_index,
+    input  wire [31:0]   model_program_wr_data,
     input  wire          model_spec_seal_valid,
     output wire          model_spec_seal_ready,
     output wire          model_spec_cfg_error_valid,
@@ -214,19 +220,24 @@ module engine_core (
     input  wire          vector_done_error,
     input  wire [7:0]    vector_done_status
 );
-    localparam [2:0] ST_IDLE       = 3'd0;
-    localparam [2:0] ST_LOAD_REQ   = 3'd1;
-    localparam [2:0] ST_LOAD_WAIT  = 3'd2;
-    localparam [2:0] ST_ISSUE      = 3'd3;
-    localparam [2:0] ST_WAIT       = 3'd4;
-    localparam [2:0] ST_COMMIT     = 3'd5;
-    localparam [2:0] ST_ERROR      = 3'd6;
+    localparam [3:0] ST_IDLE       = 4'd0;
+    localparam [3:0] ST_LOAD_REQ   = 4'd1;
+    localparam [3:0] ST_LOAD_WAIT  = 4'd2;
+    localparam [3:0] ST_ISSUE      = 4'd3;
+    localparam [3:0] ST_WAIT       = 4'd4;
+    localparam [3:0] ST_COMMIT     = 4'd5;
+    localparam [3:0] ST_ERROR      = 4'd6;
+    localparam [3:0] ST_FETCH_REQ  = 4'd7;
+    localparam [3:0] ST_FETCH_WAIT = 4'd8;
 
-    reg [2:0] state_q;
+    reg [3:0] state_q;
     reg [5:0] layer_q;
     reg [4:0] stage_q;
     reg [2:0] desc_word_q;
     reg [63:0] layer_desc [0:`MODEL_LAYER_WORDS-1];
+    reg [9:0] program_pc_q;
+    reg cached_layer_valid_q;
+    reg [5:0] cached_layer_q;
 
     reg [31:0] cmd_tag_q;
     reg [3:0] token_count_q;
@@ -262,6 +273,64 @@ module engine_core (
     wire [8:0] layer_rd_req_addr;
     wire layer_rd_rsp_valid;
     wire [63:0] layer_rd_rsp_data;
+
+    wire spec_clear_ready;
+    wire spec_begin_ready;
+    wire spec_layer_wr_ready;
+    wire spec_seal_ready;
+    wire spec_error_valid;
+    wire [7:0] spec_error_code;
+    wire [5:0] spec_error_layer;
+    wire [2:0] spec_error_word;
+    wire spec_loading;
+    wire spec_sealed;
+    wire program_clear_ready;
+    wire program_begin_ready;
+    wire program_wr_ready;
+    wire program_seal_ready;
+    wire program_error_valid;
+    wire [7:0] program_error_code;
+    wire [5:0] program_error_layer;
+    wire [2:0] program_error_word;
+    wire program_loading;
+    wire program_sealed;
+    wire [9:0] program_count;
+    wire program_rd_req_ready;
+    wire program_rd_rsp_valid;
+    wire [31:0] program_rd_rsp_data;
+    wire program_rd_req_valid = (state_q == ST_FETCH_REQ) &&
+                                (program_pc_q < program_count);
+    wire [4:0] fetched_stage = program_rd_rsp_data[4:0];
+    wire [5:0] fetched_layer = program_rd_rsp_data[13:8];
+    wire fetched_global = (fetched_stage == `ENGINE_STAGE_EMBED) ||
+                          (fetched_stage == `ENGINE_STAGE_FINAL_NORM) ||
+                          (fetched_stage == `ENGINE_STAGE_LM_HEAD);
+    wire fetched_skip = (fetched_stage == `ENGINE_STAGE_NOP) ||
+                        (!emit_logits_q &&
+                         ((fetched_stage == `ENGINE_STAGE_FINAL_NORM) ||
+                          (fetched_stage == `ENGINE_STAGE_LM_HEAD)));
+
+    // Treat descriptors and commands as one externally visible installation.
+    // Either store may diagnose its own invalid input; neither can publish a
+    // runnable model until both seals succeed. Clear recovers either failure.
+    assign model_spec_cfg_error_valid = spec_error_valid || program_error_valid;
+    assign model_spec_cfg_error_code = spec_error_valid ? spec_error_code : program_error_code;
+    assign model_spec_cfg_error_layer = spec_error_valid ? spec_error_layer : program_error_layer;
+    assign model_spec_cfg_error_word = spec_error_valid ? spec_error_word : program_error_word;
+    assign model_spec_loading = spec_loading && program_loading;
+    assign model_spec_sealed = spec_sealed && program_sealed;
+    assign model_spec_clear_ready = spec_clear_ready && program_clear_ready;
+    assign model_spec_begin_ready = spec_begin_ready && program_begin_ready &&
+                                    !model_spec_clear_valid;
+    assign model_spec_layer_wr_ready = spec_layer_wr_ready && program_loading &&
+        !model_spec_cfg_error_valid && !model_spec_clear_valid && !model_spec_seal_valid;
+    assign model_program_wr_ready = program_wr_ready && spec_loading &&
+        !model_spec_cfg_error_valid && !model_spec_clear_valid && !model_spec_seal_valid;
+    assign model_spec_seal_ready = spec_seal_ready && program_seal_ready &&
+        !model_spec_clear_valid && !model_spec_layer_wr_valid && !model_program_wr_valid;
+    wire installation_clear = model_spec_clear_valid && model_spec_clear_ready;
+    wire installation_begin = model_spec_begin_valid && model_spec_begin_ready;
+    wire installation_seal = model_spec_seal_valid && model_spec_seal_ready;
 
     function [7:0] token_prefix_mask;
         input [3:0] count;
@@ -489,8 +558,8 @@ module engine_core (
     model_spec_store u_model_spec (
         .clk(clk), .rst_n(rst_n),
         .mutation_allowed(state_q == ST_IDLE),
-        .clear_valid(model_spec_clear_valid), .clear_ready(model_spec_clear_ready),
-        .begin_valid(model_spec_begin_valid), .begin_ready(model_spec_begin_ready),
+        .clear_valid(installation_clear), .clear_ready(spec_clear_ready),
+        .begin_valid(installation_begin), .begin_ready(spec_begin_ready),
         .begin_model_spec_id(model_spec_begin_id),
         .begin_model_spec_hash(model_spec_begin_hash),
         .begin_layer_count(model_spec_begin_layer_count),
@@ -506,18 +575,18 @@ module engine_core (
         .begin_lm_head_addr(model_spec_begin_lm_head_addr),
         .begin_final_norm_addr(model_spec_begin_final_norm_addr),
         .begin_rope_table_addr(model_spec_begin_rope_table_addr),
-        .layer_wr_valid(model_spec_layer_wr_valid),
-        .layer_wr_ready(model_spec_layer_wr_ready),
+        .layer_wr_valid(model_spec_layer_wr_valid && model_spec_layer_wr_ready),
+        .layer_wr_ready(spec_layer_wr_ready),
         .layer_wr_layer(model_spec_layer_wr_layer),
         .layer_wr_word(model_spec_layer_wr_word),
         .layer_wr_data(model_spec_layer_wr_data),
-        .seal_valid(model_spec_seal_valid), .seal_ready(model_spec_seal_ready),
-        .cfg_error_valid(model_spec_cfg_error_valid),
+        .seal_valid(installation_seal), .seal_ready(spec_seal_ready),
+        .cfg_error_valid(spec_error_valid),
         .cfg_error_ready(model_spec_cfg_error_ready),
-        .cfg_error_code(model_spec_cfg_error_code),
-        .cfg_error_layer(model_spec_cfg_error_layer),
-        .cfg_error_word(model_spec_cfg_error_word),
-        .model_spec_loading(model_spec_loading), .model_spec_sealed(model_spec_sealed),
+        .cfg_error_code(spec_error_code),
+        .cfg_error_layer(spec_error_layer),
+        .cfg_error_word(spec_error_word),
+        .model_spec_loading(spec_loading), .model_spec_sealed(spec_sealed),
         .model_spec_id(active_model_spec_id), .model_spec_hash(active_model_spec_hash),
         .model_spec_layer_count(p_layer_count),
         .model_spec_hidden_blocks(p_hidden_blocks),
@@ -535,6 +604,28 @@ module engine_core (
         .layer_rd_req_addr(layer_rd_req_addr),
         .layer_rd_rsp_valid(layer_rd_rsp_valid),
         .layer_rd_rsp_data(layer_rd_rsp_data)
+    );
+
+    engine_program_store u_program (
+        .clk(clk), .rst_n(rst_n),
+        .mutation_allowed(state_q == ST_IDLE),
+        .clear_valid(installation_clear), .clear_ready(program_clear_ready),
+        .begin_valid(installation_begin), .begin_ready(program_begin_ready),
+        .begin_count(model_spec_begin_program_count),
+        .begin_layer_count(model_spec_begin_layer_count),
+        .wr_valid(model_program_wr_valid && model_program_wr_ready),
+        .wr_ready(program_wr_ready), .wr_index(model_program_wr_index),
+        .wr_data(model_program_wr_data),
+        .seal_valid(installation_seal), .seal_ready(program_seal_ready),
+        .cfg_error_valid(program_error_valid),
+        .cfg_error_ready(model_spec_cfg_error_ready && !spec_error_valid),
+        .cfg_error_code(program_error_code),
+        .cfg_error_layer(program_error_layer), .cfg_error_word(program_error_word),
+        .loading(program_loading), .sealed(program_sealed),
+        .program_count(program_count),
+        .rd_req_valid(program_rd_req_valid), .rd_req_ready(program_rd_req_ready),
+        .rd_req_index(program_pc_q[8:0]),
+        .rd_rsp_valid(program_rd_rsp_valid), .rd_rsp_data(program_rd_rsp_data)
     );
 
     resident_arenas u_arenas (
@@ -596,6 +687,9 @@ module engine_core (
             layer_q <= 6'd0;
             stage_q <= `ENGINE_STAGE_EMBED;
             desc_word_q <= 3'd0;
+            program_pc_q <= 10'd0;
+            cached_layer_valid_q <= 1'b0;
+            cached_layer_q <= 6'd0;
             cmd_tag_q <= 32'd0;
             token_count_q <= 4'd0;
             lane_mask_q <= 8'd0;
@@ -619,6 +713,9 @@ module engine_core (
             layer_q <= 6'd0;
             stage_q <= `ENGINE_STAGE_EMBED;
             desc_word_q <= 3'd0;
+            program_pc_q <= 10'd0;
+            cached_layer_valid_q <= 1'b0;
+            cached_layer_q <= 6'd0;
             cmd_tag_q <= 32'd0;
             token_count_q <= 4'd0;
             lane_mask_q <= 8'd0;
@@ -652,6 +749,9 @@ module engine_core (
                         emit_logits_q <= cmd_emit_logits;
                         layer_q <= 6'd0;
                         stage_q <= `ENGINE_STAGE_EMBED;
+                        program_pc_q <= 10'd0;
+                        cached_layer_valid_q <= 1'b0;
+                        cached_layer_q <= 6'd0;
 
                         if (!command_model_spec_ok) begin
                             error_code_q <= `ENGINE_ERROR_MODEL_SPEC;
@@ -691,7 +791,39 @@ module engine_core (
                             error_stage_q <= `ENGINE_STAGE_EMBED;
                             state_q <= ST_ERROR;
                         end else begin
-                            state_q <= ST_ISSUE;
+                            state_q <= ST_FETCH_REQ;
+                        end
+                    end
+                end
+
+                ST_FETCH_REQ: begin
+                    if (program_pc_q == program_count)
+                        state_q <= ST_COMMIT;
+                    else if (program_rd_req_valid && program_rd_req_ready)
+                        state_q <= ST_FETCH_WAIT;
+                end
+
+                ST_FETCH_WAIT: begin
+                    if (program_rd_rsp_valid) begin
+                        program_pc_q <= program_pc_q + 1'b1;
+                        if (fetched_skip) begin
+                            state_q <= ST_FETCH_REQ;
+                        end else begin
+                            stage_q <= fetched_stage;
+                            layer_q <= fetched_layer;
+                            if (!fetched_global &&
+                                (!cached_layer_valid_q || fetched_layer != cached_layer_q)) begin
+                                // The installation checker guarantees layer0,
+                                // layer1, ... in order. Advancing by one layer
+                                // needs only an adder, never layer*capacity.
+                                if (cached_layer_valid_q)
+                                    layer_kv_base_q <= layer_kv_base_q +
+                                        {35'd0, kv_capacity_q, 12'd0};
+                                cached_layer_q <= fetched_layer;
+                                desc_word_q <= 3'd0;
+                                state_q <= ST_LOAD_REQ;
+                            end else
+                                state_q <= ST_ISSUE;
                         end
                     end
                 end
@@ -706,7 +838,7 @@ module engine_core (
                         layer_desc[desc_word_q] <= layer_rd_rsp_data;
                         if (desc_word_q == 3'd7) begin
                             desc_word_q <= 3'd0;
-                            stage_q <= `ENGINE_STAGE_ATTN_NORM;
+                            cached_layer_valid_q <= 1'b1;
                             state_q <= ST_ISSUE;
                         end else begin
                             desc_word_q <= desc_word_q + 1'b1;
@@ -733,55 +865,7 @@ module engine_core (
                             error_stage_q <= stage_q;
                             state_q <= ST_ERROR;
                         end else begin
-                            case (stage_q)
-                                `ENGINE_STAGE_EMBED: begin
-                                    desc_word_q <= 3'd0;
-                                    state_q <= ST_LOAD_REQ;
-                                end
-                                `ENGINE_STAGE_ATTN_NORM:
-                                    stage_q <= `ENGINE_STAGE_QKV_ROPE;
-                                `ENGINE_STAGE_QKV_ROPE:
-                                    stage_q <= `ENGINE_STAGE_KV_APPEND;
-                                `ENGINE_STAGE_KV_APPEND:
-                                    stage_q <= `ENGINE_STAGE_ATTENTION;
-                                `ENGINE_STAGE_ATTENTION:
-                                    stage_q <= `ENGINE_STAGE_O_PROJ_RESID;
-                                `ENGINE_STAGE_O_PROJ_RESID:
-                                    stage_q <= `ENGINE_STAGE_FFN_NORM;
-                                `ENGINE_STAGE_FFN_NORM:
-                                    stage_q <= `ENGINE_STAGE_GATE_UP_SWIGLU_Q8;
-                                `ENGINE_STAGE_GATE_UP_SWIGLU_Q8:
-                                    stage_q <= `ENGINE_STAGE_DOWN_RESID;
-                                `ENGINE_STAGE_DOWN_RESID: begin
-                                    if (layer_q + 1'b1 < p_layer_count) begin
-                                        layer_q <= layer_q + 1'b1;
-                                        layer_kv_base_q <= layer_kv_base_q +
-                                            {35'd0, kv_capacity_q, 12'd0};
-                                        desc_word_q <= 3'd0;
-                                        state_q <= ST_LOAD_REQ;
-                                    end else if (emit_logits_q) begin
-                                        stage_q <= `ENGINE_STAGE_FINAL_NORM;
-                                        state_q <= ST_ISSUE;
-                                    end else begin
-                                        state_q <= ST_COMMIT;
-                                    end
-                                end
-                                `ENGINE_STAGE_FINAL_NORM:
-                                    stage_q <= `ENGINE_STAGE_LM_HEAD;
-                                `ENGINE_STAGE_LM_HEAD:
-                                    state_q <= ST_COMMIT;
-                                default: begin
-                                    error_code_q <= `ENGINE_ERROR_LEAF;
-                                    error_detail_q <= 8'hff;
-                                    error_layer_q <= layer_q;
-                                    error_stage_q <= stage_q;
-                                    state_q <= ST_ERROR;
-                                end
-                            endcase
-                            if ((stage_q != `ENGINE_STAGE_EMBED) &&
-                                (stage_q != `ENGINE_STAGE_DOWN_RESID) &&
-                                (stage_q != `ENGINE_STAGE_LM_HEAD))
-                                state_q <= ST_ISSUE;
+                            state_q <= ST_FETCH_REQ;
                         end
                     end
                 end

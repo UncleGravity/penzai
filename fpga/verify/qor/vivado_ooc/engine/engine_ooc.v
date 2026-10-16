@@ -29,11 +29,13 @@ module engine_ooc (
     localparam [3:0] H_EXECUTE     = 4'd9;
     localparam [3:0] H_RESULT      = 4'd10;
     localparam [3:0] H_ARENA_FOLD  = 4'd11;
+    localparam [3:0] H_PROGRAM     = 4'd12;
 
     reg [3:0] state_q;
     reg [31:0] seed_q;
     reg [5:0] load_layer_q;
     reg [2:0] load_word_q;
+    reg [8:0] load_program_q;
     reg result_error_q;
     reg [31:0] result_signature_q;
     (* DONT_TOUCH = "yes" *) reg [127:0] arena_r_capture_q;
@@ -44,6 +46,7 @@ module engine_ooc (
     wire model_spec_clear_ready;
     wire model_spec_begin_ready;
     wire model_spec_layer_wr_ready;
+    wire model_program_wr_ready;
     wire model_spec_seal_ready;
     wire model_spec_cfg_error_valid;
     wire model_spec_loading;
@@ -106,6 +109,33 @@ module engine_ooc (
                                arena_q8_rd_rsp_valid &&
                                arena_newkv_rd_rsp_valid;
 
+    // Generate each load-time word from a small counter and stage decoder;
+    // the installed program RAM has no reset-time ROM or wide reset network.
+    wire [8:0] local_program_index = load_program_q - 1'b1;
+    reg [4:0] load_program_stage;
+    wire [5:0] load_program_layer = (load_program_q == 9'd0) ? 6'd0 :
+        (load_program_q >= 9'd225) ? 6'd27 : local_program_index[8:3];
+    always @* begin
+        if (load_program_q == 9'd0)
+            load_program_stage = `ENGINE_STAGE_EMBED;
+        else if (load_program_q == 9'd225)
+            load_program_stage = `ENGINE_STAGE_FINAL_NORM;
+        else if (load_program_q == 9'd226)
+            load_program_stage = `ENGINE_STAGE_LM_HEAD;
+        else begin
+            case (local_program_index[2:0])
+                3'd0: load_program_stage = `ENGINE_STAGE_ATTN_NORM;
+                3'd1: load_program_stage = `ENGINE_STAGE_QKV_ROPE;
+                3'd2: load_program_stage = `ENGINE_STAGE_KV_APPEND;
+                3'd3: load_program_stage = `ENGINE_STAGE_ATTENTION;
+                3'd4: load_program_stage = `ENGINE_STAGE_O_PROJ_RESID;
+                3'd5: load_program_stage = `ENGINE_STAGE_FFN_NORM;
+                3'd6: load_program_stage = `ENGINE_STAGE_GATE_UP_SWIGLU_Q8;
+                default: load_program_stage = `ENGINE_STAGE_DOWN_RESID;
+            endcase
+        end
+    end
+
     assign start_ready = state_q == H_IDLE;
     assign result_valid = state_q == H_RESULT;
     assign result_error = result_error_q;
@@ -120,6 +150,7 @@ module engine_ooc (
         .model_spec_begin_id(`MODEL_BONSAI_1_7B),
         .model_spec_begin_hash(model_spec_hash_value),
         .model_spec_begin_layer_count(6'd28),
+        .model_spec_begin_program_count(10'd227),
         .model_spec_begin_hidden_blocks(8'd64),
         .model_spec_begin_ffn_blocks(10'd192),
         .model_spec_begin_q_heads(6'd16),
@@ -141,6 +172,10 @@ module engine_ooc (
         .model_spec_layer_wr_layer(load_layer_q),
         .model_spec_layer_wr_word(load_word_q),
         .model_spec_layer_wr_data(layer_word_value),
+        .model_program_wr_valid(state_q == H_PROGRAM),
+        .model_program_wr_ready(model_program_wr_ready),
+        .model_program_wr_index(load_program_q),
+        .model_program_wr_data({18'd0, load_program_layer, 3'd0, load_program_stage}),
         .model_spec_seal_valid(state_q == H_SEAL),
         .model_spec_seal_ready(model_spec_seal_ready),
         .model_spec_cfg_error_valid(model_spec_cfg_error_valid),
@@ -263,6 +298,7 @@ module engine_ooc (
             seed_q <= 32'd0;
             load_layer_q <= 6'd0;
             load_word_q <= 3'd0;
+            load_program_q <= 9'd0;
             result_error_q <= 1'b0;
             result_signature_q <= 32'd0;
             arena_r_capture_q <= 128'd0;
@@ -276,6 +312,7 @@ module engine_ooc (
                         seed_q <= seed;
                         load_layer_q <= 6'd0;
                         load_word_q <= 3'd0;
+                        load_program_q <= 9'd0;
                         result_error_q <= 1'b0;
                         state_q <= model_spec_sealed ? H_CLEAR : H_BEGIN;
                     end
@@ -293,12 +330,20 @@ module engine_ooc (
                         if (load_word_q == 3'd7) begin
                             load_word_q <= 3'd0;
                             if (load_layer_q == 6'd27)
-                                state_q <= H_SEAL;
+                                state_q <= H_PROGRAM;
                             else
                                 load_layer_q <= load_layer_q + 1'b1;
                         end else begin
                             load_word_q <= load_word_q + 1'b1;
                         end
+                    end
+                end
+                H_PROGRAM: begin
+                    if (model_program_wr_ready) begin
+                        if (load_program_q == 9'd226)
+                            state_q <= H_SEAL;
+                        else
+                            load_program_q <= load_program_q + 1'b1;
                     end
                 end
                 H_SEAL: begin

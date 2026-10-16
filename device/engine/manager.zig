@@ -74,6 +74,7 @@ pub fn Manager(
                     .weight_format = @intFromEnum(request.weight_format),
                 },
                 .layers = plan.layers(),
+                .program = request.program,
             };
             _ = try self.registry.install(install_request);
             self.model_ranges[model_index] = request.image;

@@ -14,6 +14,10 @@ module engine_datapath #(
     input wire [31:0] model_spec_begin_id,
     input wire [63:0] model_spec_begin_hash,
     input wire [5:0] model_spec_begin_layer_count,
+    input wire [9:0] model_spec_begin_program_count,
+    input wire model_program_wr_valid, output wire model_program_wr_ready,
+    input wire [8:0] model_program_wr_index,
+    input wire [31:0] model_program_wr_data,
     input wire [7:0] model_spec_begin_hidden_blocks,
     input wire [9:0] model_spec_begin_ffn_blocks,
     input wire [5:0] model_spec_begin_q_heads,
@@ -130,7 +134,12 @@ module engine_datapath #(
     reg [16:0] accepted_kv_capacity_q;
     reg accepted_emit_logits_q;
 
-    assign interface_version = 32'h0001_0007;
+    reg [9:0] program_count_q;
+    reg [9:0] program_written_q;
+    reg [31:0] program_last_data_q;
+    reg [8:0] program_last_index_q;
+
+    assign interface_version = 32'h0001_0008;
     assign layer_layout_hash = 64'hc255_c7a5_2fc1_4a79;
     assign clear_done = !run_clear || (clear_cycles_q == 3'd4);
     assign model_spec_clear_ready = !busy && !model_spec_cfg_error_valid;
@@ -140,6 +149,7 @@ module engine_datapath #(
                                     !model_spec_sealed &&
                                     !model_spec_cfg_error_valid;
     assign model_spec_seal_ready = model_spec_layer_wr_ready;
+    assign model_program_wr_ready = model_spec_layer_wr_ready;
     assign cmd_ready = model_spec_sealed && !busy && !run_clear;
     assign logits_valid = 1'b0;
     assign logits_row = 18'd0;
@@ -206,6 +216,10 @@ module engine_datapath #(
             model_spec_cfg_error_word <= 3'd0;
             model_spec_loading <= 1'b0;
             model_spec_sealed <= 1'b0;
+            program_count_q <= 10'd0;
+            program_written_q <= 10'd0;
+            program_last_data_q <= 32'd0;
+            program_last_index_q <= 9'd0;
             active_model_spec_id <= 32'd0;
             active_model_spec_hash <= 64'd0;
             commit_valid <= 1'b0;
@@ -246,11 +260,14 @@ module engine_datapath #(
                 if (model_spec_clear_valid && model_spec_clear_ready) begin
                     model_spec_loading <= 1'b0;
                     model_spec_sealed <= 1'b0;
+                    program_written_q <= 10'd0;
                 end
                 if (model_spec_begin_valid && model_spec_begin_ready) begin
                     model_spec_loading <= 1'b1;
                     active_model_spec_id <= model_spec_begin_id;
                     active_model_spec_hash <= model_spec_begin_hash;
+                    program_count_q <= model_spec_begin_program_count;
+                    program_written_q <= 10'd0;
                 end
                 if (model_spec_layer_wr_valid && model_spec_layer_wr_ready &&
                     (model_spec_layer_wr_data == 64'h0000_00ab_cdef_0000)) begin
@@ -259,9 +276,22 @@ module engine_datapath #(
                     model_spec_cfg_error_layer <= model_spec_layer_wr_layer;
                     model_spec_cfg_error_word <= model_spec_layer_wr_word;
                 end
+                if (model_program_wr_valid && model_program_wr_ready) begin
+                    if ({1'b0, model_program_wr_index} != program_written_q ||
+                        program_written_q >= program_count_q)
+                        $fatal(1, "shell duplicated, reordered, or lost a program write");
+                    program_last_data_q <= model_program_wr_data;
+                    program_last_index_q <= model_program_wr_index;
+                    program_written_q <= program_written_q + 1'b1;
+                end
                 if (model_spec_seal_valid && model_spec_seal_ready) begin
                     model_spec_loading <= 1'b0;
-                    model_spec_sealed <= 1'b1;
+                    if (program_count_q != 0 && program_written_q == program_count_q)
+                        model_spec_sealed <= 1'b1;
+                    else begin
+                        model_spec_cfg_error_valid <= 1'b1;
+                        model_spec_cfg_error_code <= 8'h06;
+                    end
                 end
 
                 if (cmd_valid && cmd_ready) begin

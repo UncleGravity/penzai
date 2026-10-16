@@ -5,6 +5,7 @@ engine/metrics.v
 engine/vector_dispatch.v
 engine/core.v
 engine/model_spec_store.v
+engine/program_store.v
 engine/arenas.v
 vector/embedding_service.v
 vector/embedding_decode.v

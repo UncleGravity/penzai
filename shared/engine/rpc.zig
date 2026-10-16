@@ -5,10 +5,11 @@ const wire = @import("../protocol/wire.zig");
 const command = @import("command.zig");
 const metrics = @import("metrics.zig");
 const spec = @import("model_spec.zig");
+const program = @import("program.zig");
 
 pub const Action = wire.InferenceAction;
 
-pub const Error = command.CommandError || spec.SpecError || error{
+pub const Error = command.CommandError || spec.SpecError || program.Error || error{
     InvalidLength,
     InvalidMetricsSnapshot,
     InvalidReserved,
@@ -24,6 +25,7 @@ pub const ModelInstall = struct {
     model_slot: u16,
     spec_id: spec.SpecId,
     weight_format: spec.WeightFormat,
+    program: program.Program,
 };
 
 pub const OpenSession = struct {
@@ -51,14 +53,16 @@ pub const Payload = union(Action) {
     execute: command.ExecuteTile,
 };
 
-pub const install_len: usize = 48;
+pub const install_header_len: usize = 48;
+pub const install_max_len: usize = install_header_len + program.max_words * 4;
+pub const max_payload_len: usize = @max(install_max_len, command.encoded_len);
 pub const open_len: usize = 16;
 pub const slot_len: usize = 8;
 pub const reset_len: usize = 8;
 
 pub fn encodedLen(payload: Payload) usize {
     return switch (payload) {
-        .install_model => install_len,
+        .install_model => |request| install_header_len + @as(usize, request.program.len) * 4,
         .open_session => open_len,
         .uninstall_model, .close_session => slot_len,
         .reset_session => reset_len,
@@ -67,6 +71,8 @@ pub fn encodedLen(payload: Payload) usize {
 }
 
 pub fn encode(payload: Payload, out: []u8) Error![]u8 {
+    if (payload == .install_model)
+        try payload.install_model.program.validate(spec.get(payload.install_model.spec_id).layers);
     const len = encodedLen(payload);
     if (out.len < len) return error.OutputTooSmall;
     const bytes = out[0..len];
@@ -75,7 +81,6 @@ pub fn encode(payload: Payload, out: []u8) Error![]u8 {
         .install_model => |request| {
             if (request.image.handle == 0 or request.image.nbytes == 0)
                 return error.InvalidRange;
-            const selected = spec.get(request.spec_id);
             const plan = try spec.planModelImage(
                 request.spec_id,
                 request.weight_format,
@@ -83,12 +88,14 @@ pub fn encode(payload: Payload, out: []u8) Error![]u8 {
             );
             if (request.image.nbytes != plan.image_bytes)
                 return error.InvalidRange;
-            _ = selected;
             putRange(bytes, 0, request.image);
             std.mem.writeInt(u64, bytes[24..32], request.model_hash, .little);
             std.mem.writeInt(u16, bytes[32..34], request.model_slot, .little);
             std.mem.writeInt(u16, bytes[34..36], @intFromEnum(request.spec_id), .little);
             bytes[36] = @intFromEnum(request.weight_format);
+            std.mem.writeInt(u16, bytes[38..40], request.program.len, .little);
+            var cursor: usize = install_header_len;
+            for (request.program.slice()) |word| putU32(bytes, &cursor, word);
         },
         .open_session => |request| {
             std.mem.writeInt(u16, bytes[0..2], request.model_slot, .little);
@@ -111,8 +118,14 @@ pub fn encode(payload: Payload, out: []u8) Error![]u8 {
 pub fn decode(action: Action, bytes: []const u8) Error!Payload {
     return switch (action) {
         .install_model => blk: {
-            if (bytes.len != install_len) return error.InvalidLength;
-            try reservedZero(bytes[37..]);
+            if (bytes.len < install_header_len) return error.InvalidLength;
+            try reservedZero(bytes[37..38]);
+            try reservedZero(bytes[40..install_header_len]);
+            const program_len = std.mem.readInt(u16, bytes[38..40], .little);
+            if (program_len == 0 or program_len > program.max_words)
+                return error.InvalidProgramLength;
+            if (bytes.len != install_header_len + @as(usize, program_len) * 4)
+                return error.InvalidLength;
             const spec_id = std.enums.fromInt(
                 spec.SpecId,
                 std.mem.readInt(u16, bytes[34..36], .little),
@@ -125,12 +138,17 @@ pub fn decode(action: Action, bytes: []const u8) Error!Payload {
             const plan = try spec.planModelImage(spec_id, weight_format, 0);
             if (image.handle == 0 or image.nbytes != plan.image_bytes)
                 return error.InvalidRange;
+            var recorded: program.Program = .{ .len = program_len };
+            var cursor: usize = install_header_len;
+            for (recorded.words[0..program_len]) |*word| word.* = takeU32(bytes, &cursor);
+            try recorded.validate(spec.get(spec_id).layers);
             break :blk .{ .install_model = .{
                 .image = image,
                 .model_hash = std.mem.readInt(u64, bytes[24..32], .little),
                 .model_slot = std.mem.readInt(u16, bytes[32..34], .little),
                 .spec_id = spec_id,
                 .weight_format = weight_format,
+                .program = recorded,
             } };
         },
         .open_session => blk: {
@@ -406,15 +424,19 @@ test "direct model session and tile records are canonical" {
         .model_slot = 2,
         .spec_id = .bonsai_4b,
         .weight_format = .q1_0,
+        .program = try program.testing.qwen3(spec.bonsai_4b.layers),
     } };
-    var buffer: [64]u8 = undefined;
+    var buffer: [max_payload_len]u8 = undefined;
     const install_bytes = try encode(install, &buffer);
-    try std.testing.expectEqual(@as(usize, install_len), install_bytes.len);
+    try std.testing.expectEqual(
+        install_header_len + @as(usize, install.install_model.program.len) * 4,
+        install_bytes.len,
+    );
     try std.testing.expectEqualDeep(install, try decode(.install_model, install_bytes));
     buffer[47] = 1;
     try std.testing.expectError(
         error.InvalidReserved,
-        decode(.install_model, buffer[0..install_len]),
+        decode(.install_model, install_bytes),
     );
 
     const open = Payload{ .open_session = .{
@@ -443,6 +465,44 @@ test "direct model session and tile records are canonical" {
         exec_payload,
         try decode(.execute, try encode(exec_payload, &buffer)),
     );
+}
+
+test "install program wire payload rejects malformed length reserved fields and service ordering" {
+    const plan = try spec.planModelImage(.bonsai_1_7b, .q1_0, 0);
+    var payload: Payload = .{ .install_model = .{
+        .image = .{ .handle = 1, .offset = 0, .nbytes = plan.image_bytes },
+        .model_hash = 1,
+        .model_slot = 0,
+        .spec_id = .bonsai_1_7b,
+        .weight_format = .q1_0,
+        .program = try program.testing.qwen3(spec.bonsai_1_7b.layers),
+    } };
+    var buffer: [max_payload_len]u8 = undefined;
+    const bytes = try encode(payload, &buffer);
+    try std.testing.expectError(error.OutputTooSmall, encode(payload, buffer[0 .. bytes.len - 1]));
+    try std.testing.expectError(error.InvalidLength, decode(.install_model, bytes[0..47]));
+    try std.testing.expectError(error.InvalidLength, decode(.install_model, bytes[0 .. bytes.len - 1]));
+    for ([_]usize{ 37, 40, 47 }) |offset| {
+        bytes[offset] = 1;
+        try std.testing.expectError(error.InvalidReserved, decode(.install_model, bytes));
+        bytes[offset] = 0;
+    }
+    const length = payload.install_model.program.len;
+    for ([_]u16{ 0, program.max_words + 1 }) |invalid_len| {
+        std.mem.writeInt(u16, bytes[38..40], invalid_len, .little);
+        try std.testing.expectError(error.InvalidProgramLength, decode(.install_model, bytes));
+    }
+    std.mem.writeInt(u16, bytes[38..40], length, .little);
+    std.mem.writeInt(u32, bytes[48..52], 0x20, .little);
+    try std.testing.expectError(error.InvalidProgramWord, decode(.install_model, bytes));
+    std.mem.writeInt(u32, bytes[48..52], @intFromEnum(program.Stage.attention), .little);
+    try std.testing.expectError(error.InvalidProgramSequence, decode(.install_model, bytes));
+    std.mem.writeInt(u32, bytes[48..52], 0, .little);
+    // A complete word stream that omits LM head still fails dependency validation.
+    std.mem.writeInt(u16, bytes[38..40], length - 1, .little);
+    try std.testing.expectError(error.InvalidProgramSequence, decode(.install_model, bytes[0 .. bytes.len - 4]));
+    payload.install_model.program.words[1] |= 0x8000;
+    try std.testing.expectError(error.InvalidProgramWord, encode(payload, &buffer));
 }
 
 test "tile result distinguishes no-logit tiles from token publication" {

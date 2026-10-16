@@ -4,7 +4,7 @@
 //! is `inference`, whose payload is defined by `shared/engine/rpc.zig`.
 const std = @import("std");
 
-pub const version: u16 = 18;
+pub const version: u16 = 19;
 pub const response_meta_len: usize = 64;
 pub const device_encode_ns_offset: usize = response_meta_len - @sizeOf(u64);
 

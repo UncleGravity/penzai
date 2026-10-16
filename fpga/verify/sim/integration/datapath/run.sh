@@ -20,7 +20,7 @@ verilator --binary --timing --assert -Wall -Wno-fatal \
   -Wno-UNUSEDPARAM -Wno-PINCONNECTEMPTY -Wno-WIDTHEXPAND \
   -Wno-WIDTHTRUNC -Wno-BLKSEQ \
   --top-module engine_datapath_tb --Mdir "$mdir" \
-  -I"$repo/fpga/rtl/engine" -I"$repo/fpga/rtl/vector" \
+  -I"$repo/fpga/verify/support" -I"$repo/fpga/rtl/engine" -I"$repo/fpga/rtl/vector" \
   -I"$repo/fpga/rtl/lib" \
   -I"$repo/fpga/rtl/attention" \
   "$repo/fpga/verify/sim/integration/datapath/tb.sv" \

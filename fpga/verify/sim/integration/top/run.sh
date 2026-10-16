@@ -11,7 +11,7 @@ verilator --binary --timing --assert -Wall -Wno-fatal \
   -Wno-UNUSEDPARAM -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
   -Wno-BLKSEQ -Wno-PINMISSING \
   --top-module penzai_top_tb --Mdir "$mdir" \
-  -I"$repo/fpga/regmap" \
+  -I"$repo/fpga/verify/support" -I"$repo/fpga/regmap" \
   "$repo/fpga/verify/sim/integration/top/tb.sv" \
   "$repo/fpga/verify/support/datapath_stub.sv" \
   "$repo/fpga/rtl/engine/metrics.v" \

@@ -9,13 +9,14 @@ const shared = @import("shared");
 
 pub const model_spec = shared.engine.model_spec;
 pub const command = shared.engine.command;
+pub const program = shared.engine.program;
 
-pub const interface_version: u32 = 0x0001_0007;
+pub const interface_version: u32 = 0x0001_0008;
 pub const image_layout_hash: u64 = 0xc255_c7a5_2fc1_4a79;
 pub const default_model_slots: usize = 4;
 pub const default_session_slots: usize = 64;
 
-pub const Error = model_spec.SpecError || command.CommandError || error{
+pub const Error = model_spec.SpecError || command.CommandError || program.Error || error{
     InterfaceMismatch,
     LayoutMismatch,
     InvalidModelHash,
@@ -31,8 +32,8 @@ pub const Error = model_spec.SpecError || command.CommandError || error{
     NotActiveSession,
 };
 
-/// Fixed 64-byte install header. Exactly `layer_count` canonical 64-byte
-/// LayerAddresses records follow it in an RPC payload.
+/// Device-side install metadata. The manager resolves image addresses from
+/// the RPC image reference and pairs this header with layers and commands.
 pub const ModelInstallHeader = extern struct {
     model_hash: u64,
     image_layout_hash: u64,
@@ -137,6 +138,7 @@ comptime {
 pub const ModelInstall = struct {
     header: ModelInstallHeader,
     layers: []const model_spec.LayerAddresses,
+    program: program.Program,
 };
 
 /// Immutable after publication. Unused layer records are zeroed so a complete
@@ -144,6 +146,7 @@ pub const ModelInstall = struct {
 pub const ModelRecord = struct {
     header: ModelInstallHeader,
     layer_storage: [model_spec.max_layers]model_spec.LayerAddresses,
+    program: program.Program,
 
     pub fn spec(self: *const ModelRecord) model_spec.ModelSpec {
         return model_spec.get(@enumFromInt(self.header.spec_id));
@@ -238,6 +241,7 @@ pub fn Registry(
             var record = ModelRecord{
                 .header = install_request.header,
                 .layer_storage = @splat(zero_layer),
+                .program = install_request.program,
             };
             @memcpy(
                 record.layer_storage[0..install_request.layers.len],
@@ -477,6 +481,7 @@ fn validateModelInstall(install_request: ModelInstall) Error!ModelIdentity {
     if (header.layer_count != spec.layers or
         install_request.layers.len != spec.layers)
         return error.InvalidLayerCount;
+    try install_request.program.validate(spec.layers);
 
     const table = model_spec.ModelAddressTable{
         .spec_id = spec_id,

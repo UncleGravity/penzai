@@ -9,8 +9,9 @@
 `define ENGINE_MAX_FFN_BLOCKS      512
 `define ENGINE_MAX_CONTEXT         65536
 `define ENGINE_MAX_VOCAB_ROWS      160000
+`define ENGINE_MAX_PROGRAM_WORDS   512
 
-`define ENGINE_INTERFACE_VERSION   32'h0001_0007
+`define ENGINE_INTERFACE_VERSION   32'h0001_0008
 // First 64 bits of SHA-256 over the canonical v5 model-spec/memory/attention contract.
 `define MODEL_LAYOUT_HASH   64'hc255_c7a5_2fc1_4a79
 
@@ -31,7 +32,8 @@
 `define MODEL_LAYER_K_NORM           3'd6
 `define MODEL_LAYER_FFN_NORM         3'd7
 
-// The only production execution order. Values are also the trace ABI.
+// Fused service opcodes. Values remain the trace ABI; installed programs select
+// the services explicitly. The prototype validates their existing dependencies.
 `define ENGINE_STAGE_EMBED         5'd0
 `define ENGINE_STAGE_ATTN_NORM     5'd1
 `define ENGINE_STAGE_QKV_ROPE      5'd2
@@ -43,6 +45,7 @@
 `define ENGINE_STAGE_DOWN_RESID     5'd11
 `define ENGINE_STAGE_FINAL_NORM    5'd13
 `define ENGINE_STAGE_LM_HEAD       5'd14
+`define ENGINE_STAGE_NOP           5'd31
 
 `define VECTOR_OP_EMBED           4'd0
 `define VECTOR_OP_ATTN_NORM       4'd1
@@ -63,6 +66,9 @@
 `define MODEL_SPEC_ERROR_BAD_HEADER      8'h01
 `define MODEL_SPEC_ERROR_BAD_LAYER_WORD  8'h02
 `define MODEL_SPEC_ERROR_INCOMPLETE      8'h03
+`define MODEL_SPEC_ERROR_BAD_PROGRAM_HEADER 8'h04
+`define MODEL_SPEC_ERROR_BAD_PROGRAM_WORD   8'h05
+`define MODEL_SPEC_ERROR_INCOMPLETE_PROGRAM 8'h06
 
 `define ENGINE_ERROR_MODEL_SPEC         16'h0101
 `define ENGINE_ERROR_TOKEN_COUNT     16'h0102

@@ -234,6 +234,7 @@ module penzai_top #(
     localparam [2:0] MODEL_SPEC_OP_BEGIN = 3'd2;
     localparam [2:0] MODEL_SPEC_OP_LAYER = 3'd3;
     localparam [2:0] MODEL_SPEC_OP_SEAL  = 3'd4;
+    localparam [2:0] MODEL_SPEC_OP_PROGRAM = 3'd5;
 
     localparam [7:0] FRONTEND_COLLISION   = 8'h01;
     localparam [7:0] FRONTEND_MODEL_SPEC_OP  = 8'h02;
@@ -296,6 +297,9 @@ module penzai_top #(
 
     // Staging registers are freely writable. MODEL_SPEC_BEGIN, MODEL_SPEC_LAYER,
     // and EXECUTE snapshot them into immutable command registers.
+    reg [31:0] model_program_count_stage_q;
+    reg [31:0] model_program_index_stage_q;
+    reg [31:0] model_program_data_stage_q;
     reg [31:0] model_spec_id_stage_q;
     reg [31:0] model_spec_hash_lo_stage_q;
     reg [31:0] model_spec_hash_hi_stage_q;
@@ -337,6 +341,9 @@ module penzai_top #(
     reg [31:0] begin_id_q;
     reg [63:0] begin_hash_q;
     reg [5:0] begin_layer_count_q;
+    reg [9:0] begin_program_count_q;
+    reg [8:0] program_index_q;
+    reg [31:0] program_data_q;
     reg [7:0] begin_hidden_blocks_q;
     reg [9:0] begin_ffn_blocks_q;
     reg [5:0] begin_q_heads_q;
@@ -400,6 +407,7 @@ module penzai_top #(
     wire core_model_spec_begin_ready;
     wire core_model_spec_layer_ready;
     wire core_model_spec_seal_ready;
+    wire core_model_program_ready;
     wire core_model_spec_error_valid;
     wire [7:0] core_model_spec_error_code;
     wire [5:0] core_model_spec_error_layer;
@@ -469,11 +477,13 @@ module penzai_top #(
     wire core_model_spec_begin_valid = model_spec_op_q == MODEL_SPEC_OP_BEGIN;
     wire core_model_spec_layer_valid = model_spec_op_q == MODEL_SPEC_OP_LAYER;
     wire core_model_spec_seal_valid = model_spec_op_q == MODEL_SPEC_OP_SEAL;
+    wire core_model_program_valid = model_spec_op_q == MODEL_SPEC_OP_PROGRAM;
     wire model_spec_op_fire =
         (core_model_spec_clear_valid && core_model_spec_clear_ready) ||
         (core_model_spec_begin_valid && core_model_spec_begin_ready) ||
         (core_model_spec_layer_valid && core_model_spec_layer_ready) ||
-        (core_model_spec_seal_valid && core_model_spec_seal_ready);
+        (core_model_spec_seal_valid && core_model_spec_seal_ready) ||
+        (core_model_program_valid && core_model_program_ready);
     wire core_cmd_valid = exec_pending_q;
     wire core_cmd_fire = core_cmd_valid && core_cmd_ready;
     wire core_commit_ready = !commit_pending_q;
@@ -486,7 +496,10 @@ module penzai_top #(
     wire execute_available = !exec_pending_q && !core_busy && !run_clear_q &&
                              (model_spec_op_q == MODEL_SPEC_OP_NONE) &&
                              !event_pending && !metrics_sealing;
+    wire program_stage_reserved_ok =
+        model_program_index_stage_q[31:9] == 23'd0;
     wire begin_stage_reserved_ok =
+        (model_program_count_stage_q[31:10] == 22'd0) &&
         (model_spec_layer_count_stage_q[31:6] == 26'd0) &&
         (model_spec_hidden_blocks_stage_q[31:8] == 24'd0) &&
         (model_spec_ffn_blocks_stage_q[31:10] == 22'd0) &&
@@ -526,10 +539,10 @@ module penzai_top #(
                                    core_model_spec_error_ready;
 
     wire ctrl_write = write_commit && (awaddr_q == ENGINE_REG_OFF_CTRL);
-    wire [5:0] ctrl_cmd_bits = write_masked[5:0];
-    wire ctrl_reserved_bad = write_masked[31:12] != 20'd0;
-    wire ctrl_cmd_collision = (ctrl_cmd_bits != 6'd0) &&
-        ((ctrl_cmd_bits & (ctrl_cmd_bits - 6'd1)) != 6'd0);
+    wire [6:0] ctrl_cmd_bits = {write_masked[12], write_masked[5:0]};
+    wire ctrl_reserved_bad = write_masked[31:13] != 19'd0;
+    wire ctrl_cmd_collision = (ctrl_cmd_bits != 7'd0) &&
+        ((ctrl_cmd_bits & (ctrl_cmd_bits - 7'd1)) != 7'd0);
     wire ctrl_ack_commit = ctrl_write && !ctrl_reserved_bad && write_masked[6];
     wire ctrl_ack_error = ctrl_write && !ctrl_reserved_bad && write_masked[7];
     wire ctrl_ack_result = ctrl_write && !ctrl_reserved_bad && write_masked[8];
@@ -540,21 +553,22 @@ module penzai_top #(
     wire ctrl_ack_metrics = ctrl_write && !ctrl_reserved_bad &&
                             write_masked[11];
     wire ctrl_run_clear_accept = ctrl_write && !ctrl_reserved_bad &&
-        !ctrl_cmd_collision && (ctrl_cmd_bits == 6'b100000) &&
+        !ctrl_cmd_collision && (ctrl_cmd_bits == 7'b0100000) &&
         !run_clear_q && (model_spec_op_q == MODEL_SPEC_OP_NONE);
     wire metrics_finish = core_commit_fire || core_error_fire ||
                           (ctrl_run_clear_accept && metrics_recording);
     wire [1:0] metrics_finish_outcome = core_error_fire ? 2'd2 :
         core_commit_fire ? 2'd1 : 2'd3;
     wire begin_snapshot_attempt = ctrl_write && !ctrl_reserved_bad &&
-        !ctrl_cmd_collision && (ctrl_cmd_bits == 6'b000010) &&
+        !ctrl_cmd_collision && (ctrl_cmd_bits == 7'b0000010) &&
         begin_stage_reserved_ok && begin_stage_address_ok;
     wire execute_snapshot_attempt = ctrl_write && !ctrl_reserved_bad &&
-        !ctrl_cmd_collision && (ctrl_cmd_bits == 6'b010000) &&
+        !ctrl_cmd_collision && (ctrl_cmd_bits == 7'b0010000) &&
         execute_stage_reserved_ok && execute_stage_address_ok;
 
     wire [31:0] status_word = {
-        13'd0,
+        12'd0,
+        core_model_program_ready,
         metrics_snapshot_valid,
         core_model_spec_seal_ready,
         core_model_spec_layer_ready,
@@ -622,6 +636,9 @@ module penzai_top #(
             wstrb_q <= 4'd0;
             bvalid_q <= 1'b0;
 
+            model_program_count_stage_q <= ENGINE_REG_RST_MODEL_PROGRAM_COUNT;
+            model_program_index_stage_q <= ENGINE_REG_RST_MODEL_PROGRAM_INDEX;
+            model_program_data_stage_q <= ENGINE_REG_RST_MODEL_PROGRAM_DATA;
             model_spec_id_stage_q <= ENGINE_REG_RST_MODEL_SPEC_ID;
             model_spec_hash_lo_stage_q <= ENGINE_REG_RST_MODEL_SPEC_HASH_LO;
             model_spec_hash_hi_stage_q <= ENGINE_REG_RST_MODEL_SPEC_HASH_HI;
@@ -664,6 +681,9 @@ module penzai_top #(
             begin_id_q <= 32'd0;
             begin_hash_q <= 64'd0;
             begin_layer_count_q <= 6'd0;
+            begin_program_count_q <= 10'd0;
+            program_index_q <= 9'd0;
+            program_data_q <= 32'd0;
             begin_hidden_blocks_q <= 8'd0;
             begin_ffn_blocks_q <= 10'd0;
             begin_q_heads_q <= 6'd0;
@@ -795,6 +815,15 @@ module penzai_top #(
 
             if (write_commit) begin
                 case (awaddr_q)
+                    ENGINE_REG_OFF_MODEL_PROGRAM_COUNT:
+                        model_program_count_stage_q <= merge_wstrb(
+                            model_program_count_stage_q, wdata_q, wstrb_q);
+                    ENGINE_REG_OFF_MODEL_PROGRAM_INDEX:
+                        model_program_index_stage_q <= merge_wstrb(
+                            model_program_index_stage_q, wdata_q, wstrb_q);
+                    ENGINE_REG_OFF_MODEL_PROGRAM_DATA:
+                        model_program_data_stage_q <= merge_wstrb(
+                            model_program_data_stage_q, wdata_q, wstrb_q);
                     ENGINE_REG_OFF_MODEL_SPEC_ID:
                         model_spec_id_stage_q <= merge_wstrb(
                             model_spec_id_stage_q, wdata_q, wstrb_q);
@@ -935,6 +964,7 @@ module penzai_top #(
                 begin_hash_q <= {model_spec_hash_hi_stage_q,
                                  model_spec_hash_lo_stage_q};
                 begin_layer_count_q <= model_spec_layer_count_stage_q[5:0];
+                begin_program_count_q <= model_program_count_stage_q[9:0];
                 begin_hidden_blocks_q <= model_spec_hidden_blocks_stage_q[7:0];
                 begin_ffn_blocks_q <= model_spec_ffn_blocks_stage_q[9:0];
                 begin_q_heads_q <= model_spec_q_heads_stage_q[5:0];
@@ -989,7 +1019,7 @@ module penzai_top #(
                     end
                 end else begin
                     case (ctrl_cmd_bits)
-                        6'b000001: begin
+                        7'b0000001: begin
                             if ((model_spec_op_q == MODEL_SPEC_OP_NONE) &&
                                 !exec_pending_q && !core_busy &&
                                 !run_clear_q && !event_pending &&
@@ -1001,7 +1031,7 @@ module penzai_top #(
                                 frontend_error_q <= FRONTEND_MODEL_SPEC_OP;
                             end
                         end
-                        6'b000010: begin
+                        7'b0000010: begin
                             if ((model_spec_op_q == MODEL_SPEC_OP_NONE) &&
                                 !exec_pending_q && !core_busy &&
                                 !run_clear_q && !event_pending &&
@@ -1015,7 +1045,7 @@ module penzai_top #(
                                 frontend_error_q <= FRONTEND_MODEL_SPEC_OP;
                             end
                         end
-                        6'b000100: begin
+                        7'b0000100: begin
                             if ((model_spec_op_q == MODEL_SPEC_OP_NONE) &&
                                 !exec_pending_q && !core_busy &&
                                 !run_clear_q && !event_pending &&
@@ -1033,7 +1063,22 @@ module penzai_top #(
                                 frontend_error_q <= FRONTEND_MODEL_SPEC_OP;
                             end
                         end
-                        6'b001000: begin
+                        7'b1000000: begin
+                            if ((model_spec_op_q == MODEL_SPEC_OP_NONE) &&
+                                !exec_pending_q && !core_busy &&
+                                !run_clear_q && !event_pending &&
+                                program_stage_reserved_ok &&
+                                core_model_program_ready) begin
+                                model_spec_op_q <= MODEL_SPEC_OP_PROGRAM;
+                                program_index_q <= model_program_index_stage_q[8:0];
+                                program_data_q <= model_program_data_stage_q;
+                            end else if (!frontend_error_pending_q ||
+                                         ctrl_ack_frontend_error) begin
+                                frontend_error_pending_q <= 1'b1;
+                                frontend_error_q <= FRONTEND_MODEL_SPEC_OP;
+                            end
+                        end
+                        7'b0001000: begin
                             if ((model_spec_op_q == MODEL_SPEC_OP_NONE) &&
                                 !exec_pending_q && !core_busy &&
                                 !run_clear_q && !event_pending &&
@@ -1045,7 +1090,7 @@ module penzai_top #(
                                 frontend_error_q <= FRONTEND_MODEL_SPEC_OP;
                             end
                         end
-                        6'b010000: begin
+                        7'b0010000: begin
                             if (execute_available && core_cmd_ready &&
                                 execute_stage_reserved_ok &&
                                 execute_stage_address_ok) begin
@@ -1056,7 +1101,7 @@ module penzai_top #(
                                 frontend_error_q <= FRONTEND_EXECUTE;
                             end
                         end
-                        6'b100000: begin
+                        7'b0100000: begin
                             if (!run_clear_q &&
                                 (model_spec_op_q == MODEL_SPEC_OP_NONE)) begin
                                 run_clear_q <= 1'b1;
@@ -1106,6 +1151,12 @@ module penzai_top #(
                         rdata_q <= {24'd0, frontend_error_q};
                     ENGINE_REG_OFF_AXI_MASTERS:
                         rdata_q <= ENGINE_REG_RST_AXI_MASTERS;
+                    ENGINE_REG_OFF_MODEL_PROGRAM_COUNT:
+                        rdata_q <= model_program_count_stage_q;
+                    ENGINE_REG_OFF_MODEL_PROGRAM_INDEX:
+                        rdata_q <= model_program_index_stage_q;
+                    ENGINE_REG_OFF_MODEL_PROGRAM_DATA:
+                        rdata_q <= model_program_data_stage_q;
                     ENGINE_REG_OFF_MODEL_SPEC_ID: rdata_q <= model_spec_id_stage_q;
                     ENGINE_REG_OFF_MODEL_SPEC_HASH_LO:
                         rdata_q <= model_spec_hash_lo_stage_q;
@@ -1276,6 +1327,11 @@ module penzai_top #(
         .model_spec_begin_id(begin_id_q),
         .model_spec_begin_hash(begin_hash_q),
         .model_spec_begin_layer_count(begin_layer_count_q),
+        .model_spec_begin_program_count(begin_program_count_q),
+        .model_program_wr_valid(core_model_program_valid),
+        .model_program_wr_ready(core_model_program_ready),
+        .model_program_wr_index(program_index_q),
+        .model_program_wr_data(program_data_q),
         .model_spec_begin_hidden_blocks(begin_hidden_blocks_q),
         .model_spec_begin_ffn_blocks(begin_ffn_blocks_q),
         .model_spec_begin_q_heads(begin_q_heads_q),

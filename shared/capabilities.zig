@@ -310,7 +310,7 @@ fn takeU32(bytes: []const u8, cursor: *usize) u32 {
 test "capability payload roundtrips exactly" {
     var report: Report = .{
         .receipt_status = .loaded,
-        .wire_abi = 18,
+        .wire_abi = 19,
         .metrics_schema = 1,
         .feature_mask = Feature.inference | Feature.metrics_summary,
         .format_mask = Format.weight_q1_0 | Format.weight_q2_0_g64 | Format.activation_q8_0,
@@ -318,7 +318,7 @@ test "capability payload roundtrips exactly" {
         .manifest_schema = 1,
         .engine = .{
             .interface_id = 0xB05A_4000,
-            .interface_version = 0x0001_0007,
+            .interface_version = 0x0001_0008,
             .clock_hz = 285_000_000,
             .token_tile_max = 8,
             .token_lanes = 4,

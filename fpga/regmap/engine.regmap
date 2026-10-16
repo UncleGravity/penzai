@@ -3,11 +3,11 @@
 # Unlisted bits in read-only registers read zero. CTRL command bits are W1P.
 
 0x000 ID                      ro 0xB05A4000 accelerator identifier
-0x004 VERSION                 ro 0x00010007 exact engine interface version
+0x004 VERSION                 ro 0x00010008 exact engine interface version
 0x008 LAYOUT_HASH_LO          ro 0x2FC14A79 low half of canonical v5 layout hash
 0x00C LAYOUT_HASH_HI          ro 0xC255C7A5 high half of canonical v5 layout hash
-0x010 CTRL                    wo 0x00000000 bits 0..5 model_spec-clear/begin/layer/seal/execute/run-clear; bits 6..11 ACK commit/error/result/model_spec-error/frontend-error/metrics
-0x014 STATUS                  ro 0x00000000 live core, clear, model_spec, pending event, ready, error, and metrics-pending bit 18
+0x010 CTRL                    wo 0x00000000 bits 0..5 model_spec-clear/begin/layer/seal/execute/run-clear; bits 6..11 ACK events; bit 12 program-write
+0x014 STATUS                  ro 0x00000000 live core, clear, model_spec, pending event, ready, error, metrics-pending bit 18 and program-write-ready bit 19
 0x018 CYCLES_LO               ro 0x00000000 low half of last completed or canceled EXEC cycle count
 0x01C CYCLES_HI               ro 0x00000000 high half of last completed or canceled EXEC cycle count
 0x020 CLK_HZ                  ro 0x00000000 fabric clock in Hz, supplied by wrapper parameter
@@ -84,3 +84,7 @@
 0x180 METRICS_OVERFLOW1       ro 0x00000000 sticky saturation bits for metric IDs 32..63
 0x184 METRICS_OVERFLOW2       ro 0x00000000 reserved overflow extension
 0x188 METRICS_OVERFLOW3       ro 0x00000000 reserved overflow extension
+
+0x190 MODEL_PROGRAM_COUNT     rw 0x00000000 recorded command count 1..512 captured with model begin
+0x194 MODEL_PROGRAM_INDEX     rw 0x00000000 sequential recorded command index 0..511
+0x198 MODEL_PROGRAM_DATA      rw 0x00000000 opcode bits 4:0 and layer bits 13:8; all other bits zero

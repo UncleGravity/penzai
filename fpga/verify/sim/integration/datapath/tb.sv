@@ -21,6 +21,11 @@ module engine_datapath_tb;
     logic [31:0] model_spec_begin_id = MODEL_SPEC_ID;
     logic [63:0] model_spec_begin_hash = MODEL_SPEC_HASH;
     logic [5:0] model_spec_begin_layer_count = 6'd28;
+    logic [9:0] model_spec_begin_program_count = 10'd227;
+    logic model_program_wr_valid = 1'b0;
+    wire model_program_wr_ready;
+    logic [8:0] model_program_wr_index = 9'd0;
+    logic [31:0] model_program_wr_data = 32'd0;
     logic [7:0] model_spec_begin_hidden_blocks = 8'd64;
     logic [9:0] model_spec_begin_ffn_blocks = 10'd192;
     logic [5:0] model_spec_begin_q_heads = 6'd16;
@@ -305,6 +310,8 @@ module engine_datapath_tb;
         end
     end
 
+    `include "program_load_tasks.vh"
+
     task automatic send_model_spec_begin;
         begin
             @(negedge clk);
@@ -451,6 +458,7 @@ module engine_datapath_tb;
         for (layer_index = 0; layer_index < 28; layer_index = layer_index + 1)
             for (word_index = 0; word_index < 8; word_index = word_index + 1)
                 send_layer_word(layer_index[5:0], word_index[2:0]);
+        load_canonical_program(28, -1);
         seal_model_spec();
         assert(interface_version == `ENGINE_INTERFACE_VERSION);
         assert(layer_layout_hash == MODEL_SPEC_HASH);
@@ -459,7 +467,9 @@ module engine_datapath_tb;
         // full-layer-count test. Model-spec admission and all 28 address records
         // above are canonical; one layer keeps the real datapath regression
         // bounded while engine_core/tb.sv walks all model layers.
-        force dut.u_engine.p_layer_count = 6'd1;
+        dut.u_engine.u_program.count_q = 10'd11;
+        dut.u_engine.u_program.words[9] = canonical_program_word(9, 1);
+        dut.u_engine.u_program.words[10] = canonical_program_word(10, 1);
 
         // Cancel with both a held arena response and packed AXI traffic live,
         // then require bounded AXI quarantine before accepting a restart.

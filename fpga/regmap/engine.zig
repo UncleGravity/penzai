@@ -96,9 +96,9 @@ pub fn emitAddrTcl(buf: []u8) std.fmt.BufPrintError![]const u8 {
     return buf[0..cursor];
 }
 
-test "engine interface v7 register contract is frozen" {
+test "engine interface v8 register contract is frozen" {
     try std.testing.expectEqual(@as(u32, 0xB05A_4000), resetOf("ID"));
-    try std.testing.expectEqual(@as(u32, 0x0001_0007), resetOf("VERSION"));
+    try std.testing.expectEqual(@as(u32, 0x0001_0008), resetOf("VERSION"));
     try std.testing.expectEqual(@as(u32, 0x2FC1_4A79), resetOf("LAYOUT_HASH_LO"));
     try std.testing.expectEqual(@as(u32, 0xC255_C7A5), resetOf("LAYOUT_HASH_HI"));
     try std.testing.expectEqual(@as(u32, 0x10), offsetOf("CTRL"));
@@ -107,6 +107,9 @@ test "engine interface v7 register contract is frozen" {
     try std.testing.expectEqual(@as(u32, 0x150), offsetOf("MODEL_SPEC_ERROR"));
     try std.testing.expectEqual(@as(u32, 0x160), offsetOf("METRICS_SCHEMA"));
     try std.testing.expectEqual(@as(u32, 0x188), offsetOf("METRICS_OVERFLOW3"));
+    try std.testing.expectEqual(@as(u32, 0x190), offsetOf("MODEL_PROGRAM_COUNT"));
+    try std.testing.expectEqual(@as(u32, 0x194), offsetOf("MODEL_PROGRAM_INDEX"));
+    try std.testing.expectEqual(@as(u32, 0x198), offsetOf("MODEL_PROGRAM_DATA"));
     try std.testing.expectEqual(@as(u32, 0x0028_0b1d), resetOf("METRICS_CAPABILITIES"));
     try std.testing.expectEqual(@as(u32, 7), resetOf("AXI_MASTERS"));
     try std.testing.expectEqual(@as(i64, 0xA000_0000), addr.kernel);

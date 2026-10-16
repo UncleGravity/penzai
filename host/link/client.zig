@@ -329,7 +329,7 @@ pub fn Link(comptime Transport: type) type {
             if (payload == .execute)
                 payload.execute.request_id = request_id;
 
-            var payload_bytes: [64]u8 = undefined;
+            var payload_bytes: [inference_rpc.max_payload_len]u8 = undefined;
             const payload_bytes_encoded = inference_rpc.encode(
                 payload,
                 &payload_bytes,
@@ -469,6 +469,51 @@ test "remote response errors retain their wire cause" {
         expectResponseOk(failed, 7),
     );
     try std.testing.expectError(error.Protocol, expectResponseOk(failed, 8));
+}
+
+test "inference transports a complete recorded model install larger than an execute payload" {
+    const TestTransport = struct {
+        received: ?inference_rpc.ModelInstall = null,
+
+        pub fn call(
+            self: *@This(),
+            allocator: std.mem.Allocator,
+            request_bytes: []const u8,
+        ) LinkError![]u8 {
+            const frame = framing.decode(request_bytes) catch return error.Protocol;
+            const request = wire.decodeRequest(frame.metadata, frame.payload) catch
+                return error.Protocol;
+            if (request != .inference or request.inference.action != .install_model)
+                return error.Protocol;
+            const decoded = inference_rpc.decode(.install_model, request.inference.bytes) catch
+                return error.Protocol;
+            self.received = decoded.install_model;
+            var metadata: [wire.response_meta_len]u8 = undefined;
+            const metadata_len = wire.encodeResponseMeta(&metadata, .{
+                .request_id = request.inference.request_id,
+                .status = .ok,
+            }) catch return error.Protocol;
+            const response_len = framing.encodedLen(metadata_len, 0) catch return error.Protocol;
+            const response = try allocator.alloc(u8, response_len);
+            errdefer allocator.free(response);
+            _ = framing.encode(metadata[0..metadata_len], "", response) catch return error.Protocol;
+            return response;
+        }
+    };
+    const model = shared.engine.model_spec.bonsai_8b;
+    const plan = try shared.engine.model_spec.planModelImage(model.id, .q2_0, 0);
+    const install: inference_rpc.ModelInstall = .{
+        .image = .{ .handle = 7, .offset = 0, .nbytes = plan.image_bytes },
+        .model_hash = 123,
+        .model_slot = 0,
+        .spec_id = model.id,
+        .weight_format = .q2_0,
+        .program = try shared.engine.program.testing.qwen3(model.layers),
+    };
+    var link = Link(TestTransport).from(std.testing.allocator, .{});
+    const reply = try link.inference(.{ .install_model = install });
+    try std.testing.expect(reply.result == null);
+    try std.testing.expectEqualDeep(install, link.transport.received.?);
 }
 
 test "chunked upload preserves ranges, bytes, and timing" {
