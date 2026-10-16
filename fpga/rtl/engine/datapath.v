@@ -977,6 +977,7 @@ module engine_datapath #(
         .cmd_valid(gemm_req_valid && !gemm_owner_q),
         .cmd_ready(projection_cmd_ready), .cmd_op(gemm_req_op),
         .cmd_token_count(gemm_req_token_count),
+        .cmd_q8_source_base(gemm_req_op == `PROJECTION_OP_DOWN ? 9'd128 : 9'd0),
         .cmd_token_mask(gemm_req_lane_mask), .cmd_addr0(gemm_req_addr0),
         .cmd_addr1(gemm_req_addr1), .cmd_addr2(gemm_req_addr2),
         .cmd_addr3(gemm_req_addr3),

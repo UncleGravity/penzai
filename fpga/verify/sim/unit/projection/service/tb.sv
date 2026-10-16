@@ -15,6 +15,7 @@ module projection_service_tb;
     reg [2:0] cmd_op = `PROJECTION_OP_O;
     reg [3:0] cmd_token_count = 4'd1;
     reg [7:0] cmd_token_mask = 8'h01;
+    reg [8:0] cmd_q8_source_base = 9'd0;
     reg [63:0] cmd_addr0 = 64'h1000;
     reg [63:0] cmd_addr1 = 64'h2000;
     reg [63:0] cmd_addr2 = 64'h3000;
@@ -223,6 +224,7 @@ module projection_service_tb;
             cmd_valid = 1'b0;
             cmd_token_count = 4'd1;
             cmd_token_mask = 8'h01;
+            cmd_q8_source_base = 9'd0;
             cmd_addr0 = 64'h1000;
             cmd_addr1 = 64'h2000;
             cmd_addr2 = 64'h3000;
@@ -290,6 +292,7 @@ module projection_service_tb;
         begin
             set_common();
             cmd_op = op;
+            cmd_q8_source_base = op == `PROJECTION_OP_DOWN ? 9'd128 : 9'd0;
             cmd_hidden_blocks = hidden_blocks;
             cmd_ffn_blocks = ffn_blocks;
             cmd_q_heads = q_heads;
@@ -322,6 +325,56 @@ module projection_service_tb;
                     read_cmd_port_beats, expected_k, expected_m,
                     expected_rowblocks, expected_beats);
             pulse_clear();
+        end
+    endtask
+
+    // The service-control surrogate emits relative activation block 0. Check
+    // placement/admission here; the scratch experiment connects real arithmetic
+    // to real Q8 storage and compares complete projection results.
+    task automatic check_source_view;
+        input [2:0] op;
+        input [8:0] source_base;
+        input [7:0] hidden_blocks;
+        input [9:0] ffn_blocks;
+        input [5:0] q_heads;
+        input reject;
+        integer cfg_before;
+        integer logits_before;
+        integer read_before;
+        begin
+            set_common();
+            cmd_op = op;
+            cmd_q8_source_base = source_base;
+            cmd_hidden_blocks = hidden_blocks;
+            cmd_ffn_blocks = ffn_blocks;
+            cmd_q_heads = q_heads;
+            reader_enable = 1'b0;
+            sink_cfg_enable = 1'b1;
+            sink_arm_enable = 1'b1;
+            cfg_before = sink_cfg_fire_count;
+            logits_before = logits_start_fire_count;
+            read_before = read_cmd_fire_count;
+            issue_command();
+            // The raw command bus may change immediately after acceptance.
+            cmd_q8_source_base = 9'd7;
+            if (reject) begin
+                if (!done_valid || !done_error || done_status != 8'h01)
+                    $fatal(1, "invalid Q8 source view accepted op=%0d base=%0d", op, source_base);
+                if (sink_cfg_valid || dut.logits_start_valid || read_cmd_valid ||
+                    q8_rd_req_valid || sink_cfg_fire_count != cfg_before ||
+                    logits_start_fire_count != logits_before || read_cmd_fire_count != read_before)
+                    $fatal(1, "invalid Q8 source view caused child activity");
+                @(negedge clk); done_ready = 1'b1;
+                @(negedge clk); done_ready = 1'b0;
+            end else begin
+                while (!read_cmd_valid) @(negedge clk);
+                repeat (3) @(negedge clk);
+                reader_enable = 1'b1;
+                while (!(q8_rd_req_valid && q8_rd_req_ready)) @(negedge clk);
+                if (q8_rd_req_addr != source_base)
+                    $fatal(1, "Q8 source view not captured op=%0d got=%0d expected=%0d", op, q8_rd_req_addr, source_base);
+                pulse_clear();
+            end
         end
     endtask
 
@@ -400,6 +453,20 @@ module projection_service_tb;
                     16'd4096, `MODEL_BONSAI_VOCAB_ROWS, 16'd9480,
                     32'd2730240);
         $display("projection service supported shape matrix PASS");
+
+        check_source_view(`PROJECTION_OP_O, 9'd256, 8'd64, 10'd192, 6'd16, 1'b0);
+        check_source_view(`PROJECTION_OP_O, 9'd448, 8'd64, 10'd192, 6'd16, 1'b0);
+        check_source_view(`PROJECTION_OP_O, 9'd449, 8'd64, 10'd192, 6'd16, 1'b1);
+        // O consumes attention_dim=4096 even when hidden_dim is only 2560.
+        check_source_view(`PROJECTION_OP_O, 9'd400, 8'd80, 10'd304, 6'd32, 1'b1);
+        check_source_view(`PROJECTION_OP_O, 9'd384, 8'd80, 10'd304, 6'd32, 1'b0);
+        check_source_view(`PROJECTION_OP_DOWN, 9'd129, 8'd128, 10'd384, 6'd32, 1'b1);
+        // Gate/Up's live output occupies [128,320) for this FFN geometry.
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd64, 8'd64, 10'd192, 6'd16, 1'b0);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd65, 8'd64, 10'd192, 6'd16, 1'b1);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd319, 8'd64, 10'd192, 6'd16, 1'b1);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd320, 8'd64, 10'd192, 6'd16, 1'b0);
+        $display("projection service Q8 source view capture/bounds/alias PASS");
 
         // Command acceptance is local. A semantic child may backpressure its
         // configuration indefinitely while every captured field remains stable
@@ -629,6 +696,7 @@ module projection_service_tb;
         // the first activation block is 128, never normalized-input block 0.
         set_common();
         cmd_op = `PROJECTION_OP_DOWN;
+        cmd_q8_source_base = 9'd128;
         cmd_hidden_blocks = 8'd128;
         cmd_ffn_blocks = 10'd384;
         cmd_q_heads = 6'd32;

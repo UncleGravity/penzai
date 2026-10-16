@@ -5,13 +5,10 @@
 // projections are streamed to the shared semantic sink. LM-head records stay
 // local and are reduced by the exact FP32 logits sink.
 //
-// Interface v2 canonical signature SHA-256:
-// 9d237020507bd649c1fe9e62b99dde2c9ca61bbddde8cdc230e2f29a57929a61
-// projection-service-v2|cmd:op,count,prefix-mask,addr0..3,hb,fb,qh,
-// kvh,hd,pos17,eps,vocab18,wfmt,full|shape:op-derived-k,m,rowblocks,
-// q1-5,q2-9|reader:quad4|acts:q8-four-lane-wave,input0-127,down128-511|
-// sink:cfg-arm-f32-done,status16|lm:full-logits+accepted-result,
-// mask=count-1|abort:local-drain-q8+reader,global-clear-drop
+// The activation source is a captured Q8 block view. Production callers retain
+// base0 for normalized input and base128 for DOWN; experiment callers may place
+// a view elsewhere within the existing 512-block arena. Gate/Up input must stay
+// disjoint from its concurrently produced, fixed-base128 output.
 
 `default_nettype none
 
@@ -28,6 +25,7 @@ module projection_service (
     input  wire [2:0]    cmd_op,
     input  wire [3:0]    cmd_token_count,
     input  wire [7:0]    cmd_token_mask,
+    input  wire [8:0]    cmd_q8_source_base,
     input  wire [63:0]   cmd_addr0,
     input  wire [63:0]   cmd_addr1,
     input  wire [63:0]   cmd_addr2,
@@ -151,6 +149,7 @@ module projection_service (
     reg [2:0] state_q;
     reg [2:0] op_q;
     reg [7:0] token_mask_q;
+    reg [8:0] q8_source_base_q;
     reg [63:0] weight_addr_q;
     reg [15:0] k_q;
     reg [17:0] m_q;
@@ -285,9 +284,19 @@ module projection_service (
     wire partition_ok = ({2'd0, cmd_hidden_blocks} <=
                          Q8_INPUT_BLOCK_LIMIT) &&
                         (cmd_ffn_blocks <= Q8_FFN_BLOCK_LIMIT);
+    // K is operation-derived: O may consume more rows than hidden_dim. Keep
+    // the extent wide until validation so an invalid view cannot wrap at 512.
+    wire [15:0] shape_q8_blocks = shape_k >> 5;
+    wire [16:0] q8_source_end = {8'd0, cmd_q8_source_base} +
+                                {1'b0, shape_q8_blocks};
+    wire [16:0] gate_up_output_end = {7'd0, cmd_ffn_blocks} +
+                                     {7'd0, Q8_FFN_BASE};
+    wire q8_source_ok = (q8_source_end <= 17'd512) &&
+        (!op_gate_up || (q8_source_end <= {7'd0, Q8_FFN_BASE}) ||
+         ({8'd0, cmd_q8_source_base} >= gate_up_output_end));
     wire command_ok = op_valid && hidden_ok && ffn_ok && heads_ok &&
                       token_ok && address_ok && aux_ok && vocab_ok &&
-                      format_ok && partition_ok && (shape_k != 16'd0) &&
+                      format_ok && partition_ok && q8_source_ok && (shape_k != 16'd0) &&
                       (shape_k[6:0] == 7'd0) &&
                       (shape_m != 18'd0);
 
@@ -365,8 +374,7 @@ module projection_service (
     assign q8_rd_req_valid = (state_q == ST_RUN) && !child_clear &&
                              engine_act_req_valid;
     wire [9:0] q8_rd_req_addr_ext = {1'b0, engine_act_req_addr} +
-                                    (op_q == `PROJECTION_OP_DOWN ?
-                                     Q8_FFN_BASE : 10'd0);
+                                    {1'b0, q8_source_base_q};
     assign q8_rd_req_addr = q8_rd_req_addr_ext[8:0];
     assign q8_rd_req_wave = engine_act_req_wave;
     assign q8_rd_rsp_ready = (state_q == ST_RUN) && !child_clear ?
@@ -527,6 +535,7 @@ module projection_service (
             state_q <= ST_IDLE;
             op_q <= `PROJECTION_OP_QKV;
             token_mask_q <= 8'd0;
+            q8_source_base_q <= 9'd0;
             weight_addr_q <= 64'd0;
             k_q <= 16'd0;
             m_q <= 18'd0;
@@ -579,6 +588,7 @@ module projection_service (
                     ST_IDLE: if (command_fire) begin
                         op_q <= cmd_op;
                         token_mask_q <= cmd_token_mask;
+                        q8_source_base_q <= cmd_q8_source_base;
                         weight_addr_q <= cmd_addr0;
                         k_q <= shape_k;
                         m_q <= shape_m;

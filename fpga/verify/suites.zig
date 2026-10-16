@@ -256,6 +256,14 @@ pub const suites = [_]Suite{
         .source_policy = .script_checked,
         .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/scratch_fusion/run.sh" } },
     },
+    .{
+        .name = "scratch-projection",
+        .description = "Simulate runner-selected scratch and reuse through real projection and residual updates",
+        .kind = .simulation,
+        .tier = .extended,
+        .source_policy = .script_checked,
+        .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/scratch_projection/run.sh" } },
+    },
 
     .{
         .name = "production-map",

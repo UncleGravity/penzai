@@ -87,6 +87,7 @@ fn addVerificationSteps(b: *std.Build) void {
 
     const generated_tables = addGeneratedTableVerification(b);
     const scratch_recipes = addScratchExperimentRecipes(b);
+    const projection_recipes = addScratchProjectionRecipes(b);
     const lint = b.step("lint-rtl", "Lint the closed production RTL source set");
     const simulation = b.step("test-rtl", "Run all current-engine RTL simulations");
     const synthesis = b.step("synth-rtl", "Map the production RTL and enforce resource invariants");
@@ -99,6 +100,8 @@ fn addVerificationSteps(b: *std.Build) void {
         const run = addVerificationCommand(b, suite);
         if (std.mem.eql(u8, suite.name, "scratch-fusion"))
             run.addFileArg(scratch_recipes);
+        if (std.mem.eql(u8, suite.name, "scratch-projection"))
+            run.addFileArg(projection_recipes);
         const focused = b.step(b.fmt("verify-{s}", .{suite.name}), suite.description);
         focused.dependOn(&run.step);
 
@@ -138,6 +141,25 @@ fn addScratchExperimentRecipes(b: *std.Build) std.Build.LazyPath {
         }),
     });
     generator.root_module.addImport("scratch_experiment", recipe);
+    return b.addRunArtifact(generator).captureStdOut(.{});
+}
+
+fn addScratchProjectionRecipes(b: *std.Build) std.Build.LazyPath {
+    const runner = b.createModule(.{
+        .root_source_file = b.path("host/engine/runner.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    runner.addImport("shared", createSharedModule(b, b.graph.host, .Debug));
+    const generator = b.addExecutable(.{
+        .name = "scratch-projection-recipes",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("fpga/verify/sim/experiments/scratch_projection/recipes.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    generator.root_module.addImport("runner", runner);
     return b.addRunArtifact(generator).captureStdOut(.{});
 }
 
