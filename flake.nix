@@ -215,6 +215,7 @@
               ./shared
               ./test
               ./fpga/build
+              ./fpga/experiments
               ./fpga/regmap
               ./fpga/rtl
               ./fpga/verify

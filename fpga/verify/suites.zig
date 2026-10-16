@@ -249,6 +249,15 @@ pub const suites = [_]Suite{
     },
 
     .{
+        .name = "scratch-fusion",
+        .description = "Compare handwritten fused and materialized scratch recipes in simulation",
+        .kind = .simulation,
+        .tier = .extended,
+        .source_policy = .script_checked,
+        .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/scratch_fusion/run.sh" } },
+    },
+
+    .{
         .name = "production-map",
         .description = "Map the production top and enforce structural resource invariants",
         .kind = .synthesis,

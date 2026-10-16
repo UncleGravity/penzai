@@ -4,6 +4,8 @@
 // RoPE belong to projection_sink because fused QKV values never enter an
 // arena before normalization. Projection residuals likewise stay in that sink.
 // This service is a client of, but does not instantiate, the shared Q8 packer.
+// NORM_F32 exposes the same normalized values as a separate FP32 write stream,
+// allowing an experimental runner to materialize them before packing later.
 
 `default_nettype none
 `include "vector_defs.vh"
@@ -48,6 +50,15 @@ module vector_service (
     output wire          r_rd_rsp_ready,
     input  wire [127:0]  r_rd_rsp_data,
     input  wire          r_rd_rsp_error,
+
+    // NORM_F32 only. Addresses are relative rows; a caller supplies placement
+    // in a typed scratch view. No Q8 transaction is issued in this mode.
+    output wire          fp32_wr_valid,
+    input  wire          fp32_wr_ready,
+    output wire          fp32_wr_wave,
+    output wire [11:0]   fp32_wr_addr,
+    output wire [3:0]    fp32_wr_lane_mask,
+    output wire [127:0]  fp32_wr_data,
 
     output wire          q8_wr_valid,
     input  wire          q8_wr_ready,
@@ -103,6 +114,7 @@ module vector_service (
 
     reg [13:0] read_issue_count_q;
     reg [13:0] read_rsp_count_q;
+    reg [12:0] fp32_write_count_q;
     reg [14:0] r_outstanding_q;
     reg gamma_read_valid_q;
     reg [127:0] gamma_read_data_q;
@@ -142,7 +154,8 @@ module vector_service (
 
     wire cmd_op_ok = (cmd_op == `VECTOR_OP_ATTN_NORM) ||
                      (cmd_op == `VECTOR_OP_FFN_NORM) ||
-                     (cmd_op == `VECTOR_OP_FINAL_NORM);
+                     (cmd_op == `VECTOR_OP_FINAL_NORM) ||
+                     (cmd_op == `VECTOR_OP_NORM_F32);
     wire cmd_d_ok = (cmd_hidden_blocks == 8'd64) ||
                     (cmd_hidden_blocks == 8'd80) ||
                     (cmd_hidden_blocks == 8'd128);
@@ -155,6 +168,7 @@ module vector_service (
                   cmd_eps_ok && cmd_gamma_ok;
 
     wire [3:0] current_lane_mask = wave_mask(token_mask_q, wave_q);
+    wire norm_f32 = op_q == `VECTOR_OP_NORM_F32;
     wire has_next_wave = !wave_q && (|token_mask_q[7:4]);
     wire [10:0] gamma_words = rows_q[12:2];
 
@@ -237,21 +251,31 @@ module vector_service (
     wire apply_in_fire = norm_stage_valid_q && apply_in_ready;
 
     assign leaf_q8_cfg_valid = rst_n && !clear && !abort_run &&
-                               (state_q == ST_Q8_CFG);
+                               !norm_f32 && (state_q == ST_Q8_CFG);
     assign leaf_q8_cfg_rows = {2'd0, rows_q};
     assign leaf_q8_cfg_lane_mask = current_lane_mask;
     wire leaf_q8_cfg_fire = leaf_q8_cfg_valid && leaf_q8_cfg_ready;
     assign leaf_q8_in_valid = !clear && (state_q == ST_STREAM) &&
-                              apply_out_valid;
+                              !norm_f32 && apply_out_valid;
     assign leaf_q8_in_data = apply_out_data;
     assign apply_out_ready = !clear && (state_q == ST_STREAM) &&
-                             leaf_q8_in_ready;
+                             (norm_f32 ? fp32_wr_ready : leaf_q8_in_ready);
     assign leaf_q8_out_ready = !clear && (state_q == ST_STREAM) &&
-                               q8_wr_ready;
+                               !norm_f32 && q8_wr_ready;
     wire leaf_q8_out_fire = leaf_q8_out_valid && leaf_q8_out_ready;
 
+    assign fp32_wr_valid = !clear && !abort_run &&
+                           (state_q == ST_STREAM) && norm_f32 && apply_out_valid;
+    assign fp32_wr_wave = wave_q;
+    assign fp32_wr_addr = fp32_write_count_q[11:0];
+    assign fp32_wr_lane_mask = current_lane_mask;
+    assign fp32_wr_data = apply_out_data;
+    wire fp32_wr_fire = fp32_wr_valid && fp32_wr_ready;
+    wire stream_complete = norm_f32 ? (fp32_wr_fire && apply_out_last) :
+                                     (leaf_q8_out_fire && leaf_q8_out_last);
+
     assign q8_wr_valid = !clear && (state_q == ST_STREAM) &&
-                         leaf_q8_out_valid;
+                         !norm_f32 && leaf_q8_out_valid;
     assign q8_wr_wave = wave_q;
     assign q8_wr_addr = leaf_q8_out_block;
     assign q8_wr_lane_mask = current_lane_mask;
@@ -307,6 +331,7 @@ module vector_service (
             gamma_stream_error_q <= 1'b0;
             read_issue_count_q <= 14'd0;
             read_rsp_count_q <= 14'd0;
+            fp32_write_count_q <= 13'd0;
             r_outstanding_q <= 15'd0;
             gamma_read_valid_q <= 1'b0;
             gamma_read_data_q <= 128'd0;
@@ -393,7 +418,7 @@ module vector_service (
                             state_q <= ST_DONE;
                         end else begin
                             inv_rms_q <= reduce_result_inv;
-                            state_q <= ST_Q8_CFG;
+                            state_q <= norm_f32 ? ST_APPLY_CFG : ST_Q8_CFG;
                         end
                     end
 
@@ -403,12 +428,15 @@ module vector_service (
                     ST_APPLY_CFG: if (apply_cfg_ready) begin
                         read_issue_count_q <= 14'd0;
                         read_rsp_count_q <= 14'd0;
+                        fp32_write_count_q <= 13'd0;
                         gamma_read_valid_q <= 1'b0;
                         norm_stage_valid_q <= 1'b0;
                         state_q <= ST_STREAM;
                     end
 
                     ST_STREAM: begin
+                        if (fp32_wr_fire)
+                            fp32_write_count_q <= fp32_write_count_q + 1'b1;
                         if (stream_req_fire)
                             read_issue_count_q <= read_issue_count_q + 1'b1;
                         if (gamma_to_norm_fire) begin
@@ -441,7 +469,7 @@ module vector_service (
                                         {8'd0, leaf_q8_out_status};
                             done_error_q <= 1'b1;
                         end
-                        if (leaf_q8_out_fire && leaf_q8_out_last) begin
+                        if (stream_complete) begin
                             if (has_next_wave) begin
                                 wave_q <= 1'b1;
                                 state_q <= ST_REDUCE_CFG;
@@ -462,7 +490,8 @@ module vector_service (
                             gamma_active_q <= 1'b0;
                         if (!gamma_active_q && !gamma_rsp_valid &&
                             (r_outstanding_q == 15'd0) &&
-                            !reduce_busy && !apply_busy && !leaf_q8_busy)
+                            !reduce_busy && !apply_busy &&
+                            (norm_f32 || !leaf_q8_busy))
                             state_q <= ST_IDLE;
                     end
 

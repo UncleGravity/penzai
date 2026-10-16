@@ -49,6 +49,13 @@ module vector_service_tb;
     reg injected_error_seen = 1'b0;
     integer injected_error_outstanding = 0;
 
+    wire fp32_wr_valid;
+    wire fp32_wr_ready = 1'b0;
+    wire fp32_wr_wave;
+    wire [11:0] fp32_wr_addr;
+    wire [3:0] fp32_wr_lane_mask;
+    wire [127:0] fp32_wr_data;
+
     wire q8_wr_valid;
     wire q8_wr_ready;
     wire q8_wr_wave;

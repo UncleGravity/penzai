@@ -249,6 +249,8 @@ module vector_cluster (
         .r_rd_req_ready(v_r_rd_req_ready), .r_rd_req_wave(v_r_rd_req_wave),
         .r_rd_req_addr(v_r_rd_req_addr), .r_rd_rsp_valid(v_r_rd_rsp_valid),
         .r_rd_rsp_ready(v_r_rd_rsp_ready), .r_rd_rsp_data(v_r_rd_rsp_data),
+        .fp32_wr_valid(), .fp32_wr_ready(1'b0), .fp32_wr_wave(),
+        .fp32_wr_addr(), .fp32_wr_lane_mask(), .fp32_wr_data(),
         .r_rd_rsp_error(v_r_rd_rsp_error), .q8_wr_valid(v_q8_wr_valid),
         .q8_wr_ready(v_q8_wr_ready), .q8_wr_wave(v_q8_wr_wave),
         .q8_wr_addr(v_q8_wr_addr), .q8_wr_lane_mask(v_q8_wr_lane_mask),
