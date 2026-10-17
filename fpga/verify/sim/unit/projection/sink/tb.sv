@@ -15,6 +15,7 @@ module projection_sink_tb;
     reg [7:0] cfg_token_mask = 8'd0;
     reg [12:0] cfg_hidden_dim = 13'd2048;
     reg [14:0] cfg_ffn_dim = 15'd6144;
+    reg [8:0] cfg_q8_dest_base = 9'd128;
     reg [5:0] cfg_q_heads = 6'd16;
     reg [3:0] cfg_kv_heads = 4'd8;
     reg [16:0] cfg_position_base = 17'd0;
@@ -170,6 +171,7 @@ module projection_sink_tb;
         .cfg_valid(cfg_valid), .cfg_ready(cfg_ready),
         .cfg_mode(cfg_mode), .cfg_token_mask(cfg_token_mask),
         .cfg_hidden_dim(cfg_hidden_dim), .cfg_ffn_dim(cfg_ffn_dim),
+        .cfg_q8_dest_base(cfg_q8_dest_base),
         .cfg_q_heads(cfg_q_heads), .cfg_kv_heads(cfg_kv_heads),
         .cfg_position_base(cfg_position_base), .cfg_epsilon(cfg_epsilon),
         .cfg_q_gamma_addr(cfg_q_gamma_addr),
@@ -344,6 +346,10 @@ module projection_sink_tb;
     integer r_write_count = 0;
     integer q8_write_count = 0;
     reg [8:0] first_q8_write_addr = 9'h1ff;
+    reg [8:0] expected_q8_dest_base = 9'd128;
+    always @(posedge clk)
+        if (rst_n && cfg_valid && cfg_ready)
+            expected_q8_dest_base <= cfg_q8_dest_base;
     reg [31:0] stream_value = 32'h3f80_0000;
     reg inject_projection_nonfinite = 1'b0;
     reg injected_head_bad_seen = 1'b0;
@@ -428,7 +434,7 @@ module projection_sink_tb;
             if (q8_write_count == 0)
                 first_q8_write_addr <= q8_wr_addr;
             q8_write_count <= q8_write_count + 1;
-            if ((integer'(q8_wr_addr) != (128 + q8_write_count /
+            if ((integer'(q8_wr_addr) != (integer'(expected_q8_dest_base) + q8_write_count /
                                           wavecount(cfg_token_mask))) ||
                 (q8_wr_wave != ((|cfg_token_mask[3:0]) ?
                     ((|cfg_token_mask[7:4]) && q8_write_count[0]) :
@@ -864,7 +870,8 @@ module projection_sink_tb;
         input [12:0] hidden,
         input [14:0] ffn,
         input [7:0] mask,
-        input corrupt_frame
+        input corrupt_frame,
+        input [8:0] dest_base
     );
         integer records;
         integer q8_records;
@@ -875,8 +882,11 @@ module projection_sink_tb;
             cfg_mode = 2'd1;
             cfg_hidden_dim = hidden;
             cfg_ffn_dim = ffn;
+            cfg_q8_dest_base = dest_base;
             stream_value = 32'h3f80_0000;
             submit_cfg(6'd16, mask, 17'd0);
+            // The output view belongs to the accepted command, not this bus.
+            cfg_q8_dest_base = 9'd511;
             stream_projection(2 * ffn, mask, corrupt_frame);
             while (!done_valid) @(posedge clk);
             if (corrupt_frame) begin
@@ -888,16 +898,42 @@ module projection_sink_tb;
             end
             if ((proj_record_count != records) ||
                 (q8_write_count != q8_records) ||
-                (!corrupt_frame && (first_q8_write_addr != 9'd128)) ||
+                (!corrupt_frame && (first_q8_write_addr != dest_base)) ||
                 (gamma_request_count != 0) || (rope_request_count != 0) ||
                 (query_write_count != 0) || (k_write_count != 0) ||
                 (v_write_count != 0) || (r_request_count != 0) ||
                 (r_write_count != 0))
                 $fatal(1, "Gate/Up count mismatch p=%0d q8=%0d",
                        proj_record_count, q8_write_count);
-            $display("GATE_UP D=%0d F=%0d mask=%h frame_bad=%0d cycles=%0d PASS",
-                     hidden, ffn, mask, corrupt_frame, done_cycles);
+            $display("GATE_UP D=%0d F=%0d mask=%h dest=%0d frame_bad=%0d cycles=%0d PASS",
+                     hidden, ffn, mask, dest_base, corrupt_frame, done_cycles);
             @(posedge clk);
+        end
+    endtask
+
+    task automatic reject_gate_destination(
+        input [14:0] ffn,
+        input [8:0] dest_base
+    );
+        begin
+            clear_counts();
+            cfg_mode = 2'd1;
+            cfg_hidden_dim = 13'd2048;
+            cfg_ffn_dim = ffn;
+            cfg_q8_dest_base = dest_base;
+            done_ready = 1'b0;
+            submit_cfg(6'd16, 8'h01, 17'd0);
+            repeat (3) begin
+                @(negedge clk);
+                if (!done_valid || !done_error || done_status != 16'h0001 ||
+                    projection_armed || proj_ready || leaf_q8_cfg_valid ||
+                    q8_wr_valid || gamma_req_valid || rope_req_valid ||
+                    r_rd_req_valid || query_wr_valid || newkv_wr_valid || r_wr_valid)
+                    $fatal(1, "invalid Gate/Up destination caused activity or lost error");
+            end
+            done_ready = 1'b1;
+            @(negedge clk);
+            if (!cfg_ready) $fatal(1, "invalid destination did not retire");
         end
     endtask
 
@@ -907,6 +943,7 @@ module projection_sink_tb;
             cfg_mode = 2'd1;
             cfg_hidden_dim = 13'd2048;
             cfg_ffn_dim = 15'd6144;
+            cfg_q8_dest_base = 9'd128;
             stream_value = 32'h3f80_0000;
             submit_cfg(6'd16, 8'h84, 17'd0);
             fork : gate_abort_fork
@@ -1056,8 +1093,12 @@ module projection_sink_tb;
         abort_delta_with_head_pipeline();
         abort_qkv_with_head_reduce_pipeline();
         abort_gate_q8();
-        run_gate(13'd2048, 15'd6144, 8'h84, 1'b0);
-        run_gate(13'd4096, 15'd12288, 8'h20, 1'b0);
+        run_gate(13'd2048, 15'd6144, 8'h84, 1'b0, 9'd128);
+        run_gate(13'd4096, 15'd12288, 8'h20, 1'b0, 9'd128);
+        reject_gate_destination(15'd6144, 9'd321);
+        reject_gate_destination(15'd12288, 9'd129);
+        run_gate(13'd2048, 15'd6144, 8'h84, 1'b0, 9'd320);
+        run_gate(13'd2048, 15'd6144, 8'h01, 1'b0, 9'd0);
 
         if (head_stall_count == 0)
             $fatal(1, "head response pipeline was never backpressured");

@@ -5,7 +5,7 @@
 // Clean EXEC_TILE control plane. Arithmetic leaves are explicit registered
 // services; this module executes an installed command list and owns model_spec
 // immutability, resident arenas, and the sole KV commit boundary. The initial
-// command ABI retains the existing fused services and fixed arena routing.
+// command ABI retains the existing fused services and selects Q8 scratch views.
 module engine_core (
     input  wire          clk,
     input  wire          rst_n,
@@ -160,6 +160,8 @@ module engine_core (
     output wire [5:0]    gemm_req_layer,
     output wire [3:0]    gemm_req_token_count,
     output wire [7:0]    gemm_req_lane_mask,
+    output wire [8:0]    gemm_req_q8_source_base,
+    output wire [8:0]    gemm_req_q8_dest_base,
     output reg  [63:0]   gemm_req_addr0,
     output reg  [63:0]   gemm_req_addr1,
     output reg  [63:0]   gemm_req_addr2,
@@ -184,6 +186,7 @@ module engine_core (
     output wire [5:0]    flash_req_layer,
     output wire [3:0]    flash_req_token_count,
     output wire [7:0]    flash_req_lane_mask,
+    output wire [8:0]    flash_req_q8_dest_base,
     output wire [5:0]    flash_req_q_heads,
     output wire [3:0]    flash_req_kv_heads,
     output wire [7:0]    flash_req_head_dim,
@@ -205,6 +208,7 @@ module engine_core (
     output wire [5:0]    vector_req_layer,
     output wire [3:0]    vector_req_token_count,
     output wire [7:0]    vector_req_lane_mask,
+    output wire [8:0]    vector_req_q8_dest_base,
     output wire [255:0]  vector_req_token_ids,
     output reg  [63:0]   vector_req_addr0,
     output reg  [63:0]   vector_req_addr1,
@@ -233,6 +237,8 @@ module engine_core (
     reg [3:0] state_q;
     reg [5:0] layer_q;
     reg [4:0] stage_q;
+    reg [8:0] q8_source_base_q;
+    reg [8:0] q8_dest_base_q;
     reg [2:0] desc_word_q;
     reg [63:0] layer_desc [0:`MODEL_LAYER_WORDS-1];
     reg [9:0] program_pc_q;
@@ -438,6 +444,8 @@ module engine_core (
     assign gemm_req_valid = (state_q == ST_ISSUE) && stage_is_gemm;
     assign gemm_req_layer = layer_q;
     assign gemm_req_token_count = token_count_q;
+    assign gemm_req_q8_source_base = q8_source_base_q;
+    assign gemm_req_q8_dest_base = q8_dest_base_q;
     // Prefill publishes logits only for the final prompt token.  The shared
     // projection datapath accepts arbitrary nonzero masks, so LM-head work is
     // not repeated across all eight resident contexts.
@@ -460,6 +468,7 @@ module engine_core (
     assign flash_req_layer = layer_q;
     assign flash_req_token_count = token_count_q;
     assign flash_req_lane_mask = lane_mask_q;
+    assign flash_req_q8_dest_base = q8_dest_base_q;
     assign flash_req_q_heads = p_q_heads;
     assign flash_req_kv_heads = p_kv_heads;
     assign flash_req_head_dim = p_head_dim;
@@ -480,6 +489,7 @@ module engine_core (
     assign vector_req_layer = layer_q;
     assign vector_req_token_count = token_count_q;
     assign vector_req_lane_mask = lane_mask_q;
+    assign vector_req_q8_dest_base = q8_dest_base_q;
     assign vector_req_token_ids = token_ids_q;
     assign vector_req_hidden_blocks = p_hidden_blocks;
     assign vector_req_ffn_blocks = p_ffn_blocks;
@@ -613,6 +623,10 @@ module engine_core (
         .begin_valid(installation_begin), .begin_ready(program_begin_ready),
         .begin_count(model_spec_begin_program_count),
         .begin_layer_count(model_spec_begin_layer_count),
+        .begin_hidden_blocks(model_spec_begin_hidden_blocks),
+        // Sealed model specs require head_dim=128: four Q8 blocks per head.
+        .begin_attention_blocks({model_spec_begin_q_heads, 2'b00}),
+        .begin_ffn_blocks(model_spec_begin_ffn_blocks),
         .wr_valid(model_program_wr_valid && model_program_wr_ready),
         .wr_ready(program_wr_ready), .wr_index(model_program_wr_index),
         .wr_data(model_program_wr_data),
@@ -686,6 +700,8 @@ module engine_core (
             state_q <= ST_IDLE;
             layer_q <= 6'd0;
             stage_q <= `ENGINE_STAGE_EMBED;
+            q8_source_base_q <= 9'd0;
+            q8_dest_base_q <= 9'd0;
             desc_word_q <= 3'd0;
             program_pc_q <= 10'd0;
             cached_layer_valid_q <= 1'b0;
@@ -712,6 +728,8 @@ module engine_core (
             state_q <= ST_IDLE;
             layer_q <= 6'd0;
             stage_q <= `ENGINE_STAGE_EMBED;
+            q8_source_base_q <= 9'd0;
+            q8_dest_base_q <= 9'd0;
             desc_word_q <= 3'd0;
             program_pc_q <= 10'd0;
             cached_layer_valid_q <= 1'b0;
@@ -811,6 +829,8 @@ module engine_core (
                         end else begin
                             stage_q <= fetched_stage;
                             layer_q <= fetched_layer;
+                            q8_source_base_q <= program_rd_rsp_data[22:14];
+                            q8_dest_base_q <= program_rd_rsp_data[31:23];
                             if (!fetched_global &&
                                 (!cached_layer_valid_q || fetched_layer != cached_layer_q)) begin
                                 // The installation checker guarantees layer0,

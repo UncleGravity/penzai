@@ -508,7 +508,7 @@ test "inference transports a complete recorded model install larger than an exec
         .model_slot = 0,
         .spec_id = model.id,
         .weight_format = .q2_0,
-        .program = try shared.engine.program.testing.qwen3(model.layers),
+        .program = try shared.engine.program.testing.qwen3(try shared.engine.program.Shape.fromModel(model)),
     };
     var link = Link(TestTransport).from(std.testing.allocator, .{});
     const reply = try link.inference(.{ .install_model = install });

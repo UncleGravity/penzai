@@ -79,6 +79,10 @@ module axi_read128 #(
     reg out_valid_q;
     reg out_last_q;
     reg out_error_q;
+    reg [127:0] spill_data_q;
+    reg spill_valid_q;
+    reg spill_last_q;
+    reg spill_error_q;
     reg done_error_q;
     reg [7:0] done_status_q;
 
@@ -114,7 +118,11 @@ module axi_read128 #(
     wire ar_state = (state_q == ST_AR) || (state_q == ST_DRAIN_AR);
     wire ar_fire = m_axi_arvalid && m_axi_arready;
     wire out_fire = out_valid_q && out_ready;
-    wire out_capacity = !out_valid_q || out_ready;
+    // Two registered entries absorb one extra beat after the consumer stalls.
+    // Capacity depends only on occupancy, breaking the consumer-ready chain
+    // at the AXI boundary. A full queue starts accepting again one cycle after
+    // its head drains; the retained second beat keeps output continuous.
+    wire out_capacity = !spill_valid_q;
     // RREADY is never asserted before AR ownership is established. In
     // particular, a canceled stalled AR may see a zero-latency RVALID in its
     // eventual handshake cycle; ST_DRAIN consumes it on the following cycle.
@@ -128,6 +136,43 @@ module axi_read128 #(
         (segment_remaining_q == 32'd1);
     wire beat_resp_error = m_axi_rresp != 2'b00;
     wire beat_last_error = m_axi_rlast != expected_rlast;
+    wire enqueue = (state_q == ST_R) && r_fire;
+
+    always @(posedge clk) begin
+        if (!rst_n || clear || abort_run) begin
+            out_data_q <= 128'd0;
+            out_valid_q <= 1'b0;
+            out_last_q <= 1'b0;
+            out_error_q <= 1'b0;
+            spill_data_q <= 128'd0;
+            spill_valid_q <= 1'b0;
+            spill_last_q <= 1'b0;
+            spill_error_q <= 1'b0;
+        end else begin
+            if (out_fire) begin
+                out_valid_q <= spill_valid_q;
+                if (spill_valid_q) begin
+                    out_data_q <= spill_data_q;
+                    out_last_q <= spill_last_q;
+                    out_error_q <= spill_error_q;
+                end
+                spill_valid_q <= 1'b0;
+            end
+            if (enqueue) begin
+                if (out_valid_q && !out_fire) begin
+                    spill_data_q <= m_axi_rdata;
+                    spill_valid_q <= 1'b1;
+                    spill_last_q <= final_input_beat || beat_last_error;
+                    spill_error_q <= beat_resp_error || beat_last_error;
+                end else begin
+                    out_data_q <= m_axi_rdata;
+                    out_valid_q <= 1'b1;
+                    out_last_q <= final_input_beat || beat_last_error;
+                    out_error_q <= beat_resp_error || beat_last_error;
+                end
+            end
+        end
+    end
 
     assign cmd_ready = rst_n && !clear && !abort_run &&
                        (state_q == ST_IDLE);
@@ -169,18 +214,10 @@ module axi_read128 #(
             issue_beats_q <= 9'd0;
             burst_beats_q <= 9'd0;
             burst_left_q <= 9'd0;
-            out_data_q <= 128'd0;
-            out_valid_q <= 1'b0;
-            out_last_q <= 1'b0;
-            out_error_q <= 1'b0;
             done_error_q <= 1'b0;
             done_status_q <= STATUS_OK;
         end else begin
-            if (out_fire)
-                out_valid_q <= 1'b0;
-
             if (clear || abort_run) begin
-                out_valid_q <= 1'b0;
                 done_error_q <= 1'b0;
                 done_status_q <= STATUS_OK;
                 if ((state_q == ST_AR) || (state_q == ST_DRAIN_AR)) begin
@@ -226,9 +263,6 @@ module axi_read128 #(
                         done_error_q <= !cmd_ok_stage_q;
                         done_status_q <= cmd_ok_stage_q ? STATUS_OK :
                                                           STATUS_BAD_CMD;
-                        out_valid_q <= 1'b0;
-                        out_last_q <= 1'b0;
-                        out_error_q <= 1'b0;
                         state_q <= cmd_ok_stage_q ? ST_AR : ST_DONE;
                     end
 
@@ -245,12 +279,6 @@ module axi_read128 #(
                     end
 
                     ST_R: if (r_fire) begin
-                        out_data_q <= m_axi_rdata;
-                        out_valid_q <= 1'b1;
-                        out_last_q <= final_input_beat ||
-                                      (m_axi_rlast && !expected_rlast);
-                        out_error_q <= beat_resp_error || beat_last_error;
-
                         if (beat_resp_error) begin
                             done_error_q <= 1'b1;
                             if (done_status_q == STATUS_OK)
@@ -272,7 +300,6 @@ module axi_read128 #(
                             // The requested burst count is complete but RLAST
                             // is late.  Publish the expected terminal record,
                             // then quarantine and drain until the bus closes.
-                            out_last_q <= 1'b1;
                             state_q <= ST_ERR_DRAIN;
                         end else if (expected_rlast) begin
                             if (segment_remaining_q == 32'd1) begin
@@ -297,7 +324,8 @@ module axi_read128 #(
                         end
                     end
 
-                    ST_FINISH: if (!out_valid_q || out_fire)
+                    ST_FINISH: if (!out_valid_q ||
+                                   (out_fire && !spill_valid_q))
                         state_q <= ST_DONE;
 
                     ST_DONE: if (done_ready)
@@ -317,6 +345,10 @@ module axi_read128 #(
 
 `ifdef FORMAL
     always @(posedge clk) begin
+        if (rst_n) begin
+            assert(!spill_valid_q || out_valid_q);
+            assert(clear || abort_run || !enqueue || !spill_valid_q);
+        end
         if (rst_n && m_axi_arvalid) begin
             assert(issue_beats_q >= 9'd1);
             assert(issue_beats_q <= 9'd256);

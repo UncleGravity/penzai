@@ -113,6 +113,7 @@ module tb;
     integer slave_left = 0;
     integer slave_beat = 0;
     integer inject_error_beat = -1;
+    integer response_length_delta = 0;
     integer ar_count = 0;
     reg [39:0] expected_araddr[$];
     reg [8:0] expected_arbeats[$];
@@ -158,7 +159,7 @@ module tb;
                     $fatal(1, "burst crossed 4 KiB boundary");
                 slave_active <= 1'b1;
                 slave_addr <= m_axi_araddr;
-                slave_left <= m_axi_arlen + 1;
+                slave_left <= m_axi_arlen + 1 + response_length_delta;
                 ar_count <= ar_count + 1;
             end
 
@@ -190,7 +191,42 @@ module tb;
     reg [39:0] expected_addr[$];
     reg expected_error[$];
     integer accepted_outputs = 0;
+    integer accepted_inputs = 0;
+    integer cycle_count = 0;
+    integer last_input_cycle = -1;
+    integer last_output_cycle = -1;
+    integer streaming_inputs = 0;
+    integer streaming_outputs = 0;
+    reg check_streaming = 1'b0;
     reg random_ready = 1'b1;
+    reg held_output = 1'b0;
+    reg [129:0] held_record;
+
+    always @(posedge clk) begin
+        cycle_count <= cycle_count + 1;
+        if (rst_n) begin
+            if (held_output && !clear && !abort_run &&
+                (!out_valid || {out_error, out_last, out_data} !== held_record))
+                $fatal(1, "buffered record changed under backpressure");
+            held_output <= out_valid && !out_ready && !clear && !abort_run;
+            held_record <= {out_error, out_last, out_data};
+            if (m_axi_rvalid && m_axi_rready) begin
+                accepted_inputs <= accepted_inputs + 1;
+                if (check_streaming) begin
+                    if (streaming_inputs != 0 && cycle_count != last_input_cycle + 1)
+                        $fatal(1, "input throughput below one beat per cycle");
+                    streaming_inputs <= streaming_inputs + 1;
+                    last_input_cycle <= cycle_count;
+                end
+            end
+            if (out_valid && out_ready && check_streaming) begin
+                if (streaming_outputs != 0 && cycle_count != last_output_cycle + 1)
+                    $fatal(1, "output throughput below one beat per cycle");
+                streaming_outputs <= streaming_outputs + 1;
+                last_output_cycle <= cycle_count;
+            end
+        end
+    end
 
     always @(negedge clk) begin
         if (!rst_n)
@@ -292,14 +328,122 @@ module tb;
     initial begin
         integer before_ar;
         integer before_outputs;
+        integer before_inputs;
         reg [39:0] held_araddr;
         reg [7:0] held_arlen;
         repeat (5) @(posedge clk);
         rst_n = 1'b1;
 
+        // An unstalled burst retains one beat/cycle on both interfaces.
+        @(negedge clk);
+        random_ready = 1'b0;
+        out_ready = 1'b1;
+        check_streaming = 1'b1;
+        expect_burst(40'h0000004000, 9'd64);
+        expect_records(40'h0000004000, 64, 0, 1, -1);
+        launch(64'h4000, 64, 0, 1);
+        wait_done(1'b0, 8'h00);
+        @(negedge clk);
+        check_streaming = 1'b0;
+        if (streaming_inputs != 64 || streaming_outputs != 64)
+            $fatal(1, "streaming count mismatch");
+
+        // A stalled consumer can retain exactly two beats. Toggling READY
+        // while full must not change AXI RREADY before an occupancy clock edge.
+        out_ready = 1'b0;
+        expect_burst(40'h0000006000, 9'd8);
+        expect_records(40'h0000006000, 8, 0, 1, -1);
+        before_inputs = accepted_inputs;
+        launch(64'h6000, 8, 0, 1);
+        wait(dut.spill_valid_q);
+        repeat (3) begin
+            @(negedge clk);
+            if (accepted_inputs - before_inputs != 2 || m_axi_rready)
+                $fatal(1, "reader did not stop at two buffered records");
+        end
+        out_ready = 1'b1;
+        #0.1;
+        if (m_axi_rready)
+            $fatal(1, "consumer READY leaked combinationally to AXI RREADY");
+        @(posedge clk); #0.1;
+        if (!out_valid || !m_axi_rready || accepted_inputs - before_inputs != 2)
+            $fatal(1, "full-buffer drain failed to retain its second record");
+        wait_done(1'b0, 8'h00);
+
+        // The final two records can both be buffered. DONE must wait for both,
+        // and remain stable until its own consumer acknowledges completion.
+        @(negedge clk);
+        out_ready = 1'b0;
+        done_ready = 1'b0;
+        expect_burst(40'h0000006800, 9'd2);
+        expect_records(40'h0000006800, 2, 0, 1, -1);
+        launch(64'h6800, 2, 0, 1);
+        wait(dut.spill_valid_q);
+        repeat (3) begin
+            @(negedge clk);
+            if (done_valid) $fatal(1, "DONE escaped a full final buffer");
+        end
+        out_ready = 1'b1;
+        @(posedge clk); #0.1;
+        if (done_valid || !out_valid || !out_last)
+            $fatal(1, "first drain incorrectly retired final buffer");
+        @(posedge clk); #0.1;
+        if (!done_valid || out_valid || done_error)
+            $fatal(1, "last drain did not complete cleanly");
+        repeat (3) begin
+            @(posedge clk); #0.1;
+            if (!done_valid || done_error || done_status != 0)
+                $fatal(1, "completion changed under stall");
+        end
+        @(negedge clk);
+        done_ready = 1'b1;
+        random_ready = 1'b1;
+
+        inject_error_beat = -1;
+
+        // Early RLAST publishes its terminal error record, and late RLAST
+        // publishes only the requested records while quarantining the excess.
+        for (integer late = 0; late < 2; late = late + 1) begin
+            slave_beat = 0;
+            response_length_delta = late ? 2 : -2;
+            expect_burst(40'h0000005800, 9'd8);
+            expect_records(40'h0000005800, late ? 8 : 6, 0, 1, late ? 7 : 5);
+            before_inputs = accepted_inputs;
+            launch(64'h5800, 8, 0, 1);
+            wait_done(1'b1, 8'h03);
+            if (accepted_inputs - before_inputs != (late ? 10 : 6))
+                $fatal(1, "malformed RLAST burst did not drain exact responses");
+        end
+        response_length_delta = 0;
+
+        // Clear and abort both discard a completely full buffer, then drain
+        // the accepted burst without publishing stale data or completion.
+        for (integer use_clear = 0; use_clear < 2; use_clear = use_clear + 1) begin
+            @(negedge clk);
+            random_ready = 1'b0;
+            out_ready = 1'b0;
+            expect_burst(40'h0000007000, 9'd8);
+            launch(64'h7000, 8, 0, 1);
+            wait(dut.spill_valid_q);
+            @(negedge clk);
+            clear = use_clear != 0;
+            abort_run = use_clear == 0;
+            @(posedge clk); #0.1;
+            if (out_valid || dut.spill_valid_q)
+                $fatal(1, "cancellation retained buffered data");
+            @(negedge clk);
+            clear = 1'b0;
+            abort_run = 1'b0;
+            while (!cmd_ready) begin
+                @(posedge clk);
+                if (out_valid || done_valid)
+                    $fatal(1, "cancelled accepted burst leaked output/completion");
+            end
+        end
+        random_ready = 1'b1;
+
         // A 600-beat segment starts one beat before a 4 KiB boundary.  It must
         // issue 1, 256, 256, and 87-beat legal bursts.
-        inject_error_beat = -1;
         slave_beat = 0;
         before_ar = ar_count;
         expect_burst(40'h0000000ff0, 9'd1);
@@ -469,7 +613,7 @@ module tb;
             (expected_arbeats.size() != 0))
             $fatal(1, "unconsumed exact AXI burst expectations");
 
-        $display(" axi_read128: boundary/stride/error/abort/clear PASS outputs=%0d",
+        $display(" axi_read128: two-entry/64-beat-1-per-cycle/boundary/stride/early-late-last/error/abort/clear PASS outputs=%0d",
                  accepted_outputs);
         $finish;
     end

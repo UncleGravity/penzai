@@ -37,7 +37,18 @@ module scratch_fusion_engine (
 
     output wire q8_wr_valid, input wire q8_wr_ready,
     output wire q8_wr_wave, output wire [8:0] q8_wr_addr,
-    output wire [3:0] q8_wr_lane_mask, output wire [1087:0] q8_wr_data
+    output wire [3:0] q8_wr_lane_mask, output wire [1087:0] q8_wr_data,
+
+    // The enclosing runner reuses the same physical packer for Gate/Up.
+    // Normalization and standalone packing own clients 0 and 1; this is client 2.
+    input wire aux_q8_cfg_valid, output wire aux_q8_cfg_ready,
+    input wire [14:0] aux_q8_cfg_rows, input wire [3:0] aux_q8_cfg_lane_mask,
+    output wire aux_q8_busy, input wire aux_q8_abort,
+    input wire aux_q8_in_valid, output wire aux_q8_in_ready,
+    input wire [127:0] aux_q8_in_data,
+    output wire aux_q8_out_valid, input wire aux_q8_out_ready,
+    output wire [8:0] aux_q8_out_block, output wire [1087:0] aux_q8_out_data,
+    output wire [7:0] aux_q8_out_status, output wire aux_q8_out_last
 );
     localparam [2:0] OP_END = 3'd0, OP_NORM_Q8 = 3'd1,
                      OP_NORM_F32 = 3'd2, OP_PACK_Q8 = 3'd3;
@@ -131,6 +142,7 @@ module scratch_fusion_engine (
     wire [1087:0] n_out_data;
     wire [7:0] n_out_status;
     wire q8_busy, q8_collision;
+    assign aux_q8_busy = q8_busy;
 
     vector_service u_norm (
         .clk(clk), .rst_n(rst_n), .clear(clear), .abort_run(1'b0),
@@ -199,11 +211,13 @@ module scratch_fusion_engine (
         .c1_out_ready(packing && q8_wr_ready), .c1_out_block(p_out_block),
         .c1_out_data(p_out_data), .c1_out_status(p_out_status),
         .c1_out_last(p_out_last), .c1_abort(1'b0),
-        .c2_cfg_valid(1'b0), .c2_cfg_ready(), .c2_cfg_rows(15'd0),
-        .c2_cfg_lane_mask(4'd0), .c2_in_valid(1'b0), .c2_in_ready(),
-        .c2_in_data(128'd0), .c2_out_valid(), .c2_out_ready(1'b0),
-        .c2_out_block(), .c2_out_data(), .c2_out_status(), .c2_out_last(),
-        .c2_abort(1'b0)
+        .c2_cfg_valid(aux_q8_cfg_valid), .c2_cfg_ready(aux_q8_cfg_ready),
+        .c2_cfg_rows(aux_q8_cfg_rows), .c2_cfg_lane_mask(aux_q8_cfg_lane_mask),
+        .c2_in_valid(aux_q8_in_valid), .c2_in_ready(aux_q8_in_ready),
+        .c2_in_data(aux_q8_in_data), .c2_out_valid(aux_q8_out_valid),
+        .c2_out_ready(aux_q8_out_ready), .c2_out_block(aux_q8_out_block),
+        .c2_out_data(aux_q8_out_data), .c2_out_status(aux_q8_out_status),
+        .c2_out_last(aux_q8_out_last), .c2_abort(aux_q8_abort)
     );
 
     // The program survives a run clear, just like the installed-model engine.

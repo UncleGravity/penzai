@@ -4,7 +4,7 @@
 //! is `inference`, whose payload is defined by `shared/engine/rpc.zig`.
 const std = @import("std");
 
-pub const version: u16 = 19;
+pub const version: u16 = 20;
 pub const response_meta_len: usize = 64;
 pub const device_encode_ns_offset: usize = response_meta_len - @sizeOf(u64);
 
@@ -422,6 +422,10 @@ test "inference request carries a bounded action and opaque payload" {
         error.InvalidFlags,
         decodeRequest(invalid[0..metadata_len], &payload),
     );
+    // Pre-operand command streams must never be interpreted using the new ABI.
+    invalid = metadata;
+    std.mem.writeInt(u16, invalid[0..2], 19, .little);
+    try std.testing.expectError(error.UnsupportedVersion, decodeRequest(invalid[0..metadata_len], &payload));
 }
 
 test "unknown request tag is rejected" {

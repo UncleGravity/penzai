@@ -9,6 +9,7 @@
 #   ./build.sh f225                         # clean build at an explicit clock
 #   ./build.sh --incremental                # reuse the last timing-clean checkpoint
 #   ./build.sh f225 --incremental           # explicit clock + checkpoint reuse
+#   ./build.sh f225 --route-only            # reports + checkpoint; no bitstream
 #
 # Regenerate the generated inputs first if the regmaps changed:
 #   (cd ../.. && zig build regmap)
@@ -41,11 +42,12 @@ write_source_manifest() {
 
 write_run_status() {
   local result="$1" host_status="$2"
-  printf 'key\tvalue\ndriver_exit_code\t%s\nhost_status\t%s\n' \
-    "$build_status" "$host_status" > "$LOCAL_RUN_DIR/driver_status.tsv"
+  printf 'key\tvalue\ndriver_exit_code\t%s\nhost_status\t%s\nbuild_intent\t%s\nvm_dir\t%s\n' \
+    "$build_status" "$host_status" "$BUILD_INTENT" "$VM_DIR" > "$LOCAL_RUN_DIR/driver_status.tsv"
   {
     printf 'FPGA_RUN %s\n' "$result"
-    printf 'driver_exit_code=%s host_status=%s\n' "$build_status" "$host_status"
+    printf 'driver_exit_code=%s host_status=%s build_intent=%s\n' \
+      "$build_status" "$host_status" "$BUILD_INTENT"
     if [[ -f "$LOCAL_RUN_DIR/vivado_summary.txt" ]]; then
       printf '\n'
       cat "$LOCAL_RUN_DIR/vivado_summary.txt"
@@ -57,6 +59,7 @@ write_run_status() {
 set -a; source config.env; set +a
 
 : "${VM:?config.env must set VM (Windows Vivado host)}"
+VM_DIR="${PENZAI_FPGA_VM_DIR:-${VM_DIR:-}}"
 : "${VM_DIR:?config.env must set VM_DIR (build dir on the VM)}"
 [[ "$VM_DIR" =~ ^[A-Za-z0-9._/:-]+$ ]] || {
   echo "ERROR: VM_DIR contains unsupported characters: $VM_DIR" >&2
@@ -64,6 +67,7 @@ set -a; source config.env; set +a
 }
 VARIANT="${VARIANT:-f225}"
 INCREMENTAL="${INCREMENTAL:-0}"
+BUILD_INTENT=bitstream
 QUALIFIED_VARIANT=f225
 
 SSH_ARGS=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10)
@@ -77,6 +81,7 @@ fi
 for arg in "$@"; do
   case "$arg" in
     --incremental) INCREMENTAL=1 ;;
+    --route-only) BUILD_INTENT=route-only ;;
     f[0-9]*) VARIANT="$arg" ;;
     *) echo "ERROR: unknown argument '$arg'" >&2; exit 1 ;;
   esac
@@ -170,7 +175,7 @@ fi
 HASH_FILES=(build.sh build.tcl build.bat "$RTL_MANIFEST" "$METRICS_TCL" \
   "$ENGINE_ADDR" "${RTL_FILES[@]}")
 SOURCE_HASH="$(write_source_manifest | shasum -a 256 | awk '{print $1}')"
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-${GIT_COMMIT}${DIRTY_TAG}-${VARIANT}-${BUILD_MODE}"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-${GIT_COMMIT}${DIRTY_TAG}-${VARIANT}-${BUILD_MODE}-${BUILD_INTENT}"
 LOCAL_RUN_DIR="$LOCAL_OUT_ROOT/runs/$RUN_ID"
 mkdir -p "$LOCAL_RUN_DIR"
 write_source_manifest > "$LOCAL_RUN_DIR/source_files.tsv"
@@ -202,9 +207,9 @@ if [[ "$REMOTE_RTL_HASHES" != "$EXPECTED_RTL_HASHES" ]]; then
 fi
 echo "Verified ${#RTL_FILES[@]} remote RTL files"
 
-echo "== Vivado build run=$RUN_ID variant=$VARIANT mode=$BUILD_MODE on $VM =="
+echo "== Vivado build run=$RUN_ID variant=$VARIANT mode=$BUILD_MODE intent=$BUILD_INTENT on $VM =="
 set +e
-ssh "${SSH_ARGS[@]}" "$VM" "cd $VM_DIR && build.bat $VARIANT $BUILD_MODE $RUN_ID $GIT_COMMIT $GIT_DIRTY $SOURCE_HASH"
+ssh "${SSH_ARGS[@]}" "$VM" "cd $VM_DIR && build.bat $VARIANT $BUILD_MODE $RUN_ID $GIT_COMMIT $GIT_DIRTY $SOURCE_HASH $BUILD_INTENT"
 build_status=$?
 set -e
 
@@ -220,6 +225,22 @@ if (( build_status != 0 )); then
   write_run_status FAIL remote_driver_failed
   echo "ERROR: Vivado build failed (status $build_status); artifacts are in $LOCAL_RUN_DIR" >&2
   exit "$build_status"
+fi
+
+if [[ "$BUILD_INTENT" == route-only ]]; then
+  echo "== validate fetched routed checkpoint =="
+  if [[ ! -s "$LOCAL_RUN_DIR/routed.dcp" || ! -f "$LOCAL_RUN_DIR/manifest.tsv" ]] ||
+     ! awk -F '\t' '$1 == "build_intent" { intent = $2; intents++ }
+       $1 == "status" { status = $2; statuses++ }
+       END { exit !(intents == 1 && intent == "route-only" && statuses == 1 && status == "vivado_pass") }' \
+       "$LOCAL_RUN_DIR/manifest.tsv"; then
+    write_run_status FAIL invalid_route_artifacts
+    echo "ERROR: successful route-only build did not fetch a valid checkpoint bundle" >&2
+    exit 1
+  fi
+  write_run_status PASS complete_route_only
+  echo "Timing-only run completed; no bitstream or promotion. Run artifacts: $LOCAL_RUN_DIR"
+  exit 0
 fi
 
 echo "== validate fetched bitstream artifacts =="

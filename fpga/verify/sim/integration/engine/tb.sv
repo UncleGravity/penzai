@@ -147,6 +147,8 @@ module engine_core_tb;
     wire gemm_req_valid;
     wire gemm_req_ready;
     wire [2:0] gemm_req_op;
+    wire [8:0] gemm_req_q8_source_base, gemm_req_q8_dest_base;
+    wire [8:0] vector_req_q8_dest_base, flash_req_q8_dest_base;
     wire [5:0] gemm_req_layer;
     wire [3:0] gemm_req_token_count;
     wire [7:0] gemm_req_lane_mask;
@@ -226,6 +228,14 @@ module engine_core_tb;
     integer program_nop_index = -1;
     integer program_count_override = 0;
     reg load_program_enabled = 1'b1;
+    reg view_program_enabled = 1'b0;
+    reg operand_test = 1'b0;
+    integer view_hidden_base = 0, view_attention_base = 0;
+    wire gemm_stub_ready, flash_stub_ready, vector_stub_ready;
+    wire leaf_stall = operand_test && (cycle % 5 != 0);
+    assign gemm_req_ready = gemm_stub_ready && !leaf_stall;
+    assign flash_req_ready = flash_stub_ready && !leaf_stall;
+    assign vector_req_ready = vector_stub_ready && !leaf_stall;
 
     `include "program_load_tasks.vh"
 
@@ -314,7 +324,7 @@ module engine_core_tb;
 
     leaf_stub #(.LATENCY(2)) gemm_stub (
         .clk(clk), .rst_n(rst_n && !run_clear),
-        .req_valid(gemm_req_valid), .req_ready(gemm_req_ready),
+        .req_valid(gemm_req_valid && !leaf_stall), .req_ready(gemm_stub_ready),
         .req_stage(debug_stage), .fail_enable(gemm_fail_enable),
         .fail_stage(fail_stage), .fail_status(fail_status),
         .done_valid(gemm_done_valid), .done_ready(gemm_done_ready),
@@ -322,7 +332,7 @@ module engine_core_tb;
     );
     leaf_stub #(.LATENCY(3)) flash_stub (
         .clk(clk), .rst_n(rst_n && !run_clear),
-        .req_valid(flash_req_valid), .req_ready(flash_req_ready),
+        .req_valid(flash_req_valid && !leaf_stall), .req_ready(flash_stub_ready),
         .req_stage(debug_stage), .fail_enable(flash_fail_enable),
         .fail_stage(fail_stage), .fail_status(fail_status),
         .done_valid(flash_done_valid), .done_ready(flash_done_ready),
@@ -330,7 +340,7 @@ module engine_core_tb;
     );
     leaf_stub #(.LATENCY(1)) vector_stub (
         .clk(clk), .rst_n(rst_n && !run_clear),
-        .req_valid(vector_req_valid), .req_ready(vector_req_ready),
+        .req_valid(vector_req_valid && !leaf_stall), .req_ready(vector_stub_ready),
         .req_stage(debug_stage), .fail_enable(vector_fail_enable),
         .fail_stage(fail_stage), .fail_status(fail_status),
         .done_valid(vector_done_valid), .done_ready(vector_done_ready),
@@ -371,8 +381,12 @@ module engine_core_tb;
             end
             @(negedge clk);
             model_spec_layer_wr_valid = 1'b0;
-            if (load_program_enabled)
-                load_canonical_program(layers, program_nop_index);
+            if (load_program_enabled) begin
+                if (view_program_enabled) begin
+                    for (word_index = 0; word_index < 3+8*layers; word_index = word_index+1)
+                        send_program_word(word_index, q8_view_program_word(word_index,layers,view_hidden_base,view_attention_base,384,0,view_hidden_base));
+                end else load_canonical_program(layers, program_nop_index);
+            end
         end
     endtask
 
@@ -523,6 +537,139 @@ module engine_core_tb;
         end
     endtask
 
+    task automatic exercise_program_write_staging;
+        integer index;
+        reg [31:0] saved_word;
+        reg [31:0] norm_word;
+        reg [31:0] consume_word;
+        begin
+            // Acceptance owns the complete instruction, including its range
+            // ends. Changing the input pins cannot change the later commit.
+            begin_model_spec_only();
+            send_program_word(0, canonical_program_word(0, 28));
+            if (dut.u_program.written_q != 10'd0 || model_program_wr_ready ||
+                model_spec_seal_ready || cmd_ready)
+                $fatal(1, "accepted program word bypassed validation staging");
+            model_program_wr_index = 9'd9;
+            model_program_wr_data = 32'hffff_ffff;
+            @(posedge clk);
+            #0.1;
+            if (dut.u_program.words[0] != canonical_program_word(0, 28) ||
+                dut.u_program.written_q != 10'd1 || model_spec_cfg_error_valid)
+                $fatal(1, "program commit followed live input pins");
+
+            // Keep VALID asserted across consecutive writes. The second word
+            // must wait, then observe the first word's committed live Q8 view.
+            norm_word = canonical_program_word(1, 28) | (32'd448 << 23);
+            consume_word = canonical_program_word(2, 28) | (32'd448 << 14);
+            @(negedge clk);
+            model_program_wr_valid = 1'b1;
+            model_program_wr_index = 9'd1;
+            model_program_wr_data = norm_word;
+            if (!model_program_wr_ready)
+                $fatal(1, "program write did not become ready after commit");
+            @(posedge clk);
+            #0.1;
+            if (model_program_wr_ready || model_spec_seal_ready)
+                $fatal(1, "pending program word did not block write/seal");
+            @(negedge clk);
+            model_program_wr_index = 9'd2;
+            model_program_wr_data = consume_word;
+            @(posedge clk);
+            #0.1;
+            if (dut.u_program.written_q != 10'd2 ||
+                dut.u_program.words[1] != norm_word || model_spec_cfg_error_valid)
+                $fatal(1, "held next write changed producer commit");
+            @(posedge clk);
+            #0.1;
+            if (dut.u_program.written_q != 10'd2 || model_program_wr_ready)
+                $fatal(1, "back-to-back program write skipped its check cycle");
+            @(negedge clk);
+            model_program_wr_valid = 1'b0;
+            model_program_wr_index = 9'd7;
+            model_program_wr_data = 32'hffff_ffff;
+            @(posedge clk);
+            #0.1;
+            if (dut.u_program.written_q != 10'd3 ||
+                dut.u_program.words[2] != consume_word ||
+                dut.u_program.q8_live_q || model_spec_cfg_error_valid)
+                $fatal(1, "back-to-back Q8 dependency/range commit failed");
+            clear_model_spec();
+
+            // Clear cancels an accepted invalid word before it can write RAM
+            // or publish an error belonging to the discarded installation.
+            saved_word = dut.u_program.words[0];
+            begin_model_spec_only();
+            send_program_word(0, 32'hffff_ffff);
+            model_spec_clear_valid = 1'b1;
+            #0.1;
+            if (!model_spec_clear_ready)
+                $fatal(1, "pending instruction blocked installation clear");
+            @(negedge clk);
+            model_spec_clear_valid = 1'b0;
+            repeat (2) @(negedge clk);
+            if (model_spec_cfg_error_valid || model_spec_loading ||
+                model_spec_sealed || dut.u_program.written_q != 10'd0 ||
+                dut.u_program.words[0] != saved_word)
+                $fatal(1, "canceled program word committed or leaked an error");
+
+            // A completed rejection preserves RAM and reports captured index
+            // coordinates until acknowledged. Clear then permits a clean retry.
+            begin_model_spec_only();
+            send_program_word(0, 32'd31);
+            saved_word = dut.u_program.words[1];
+            send_program_word(1, 32'hffff_ffff);
+            model_program_wr_index = 9'd0;
+            model_program_wr_data = canonical_program_word(0, 28);
+            @(posedge clk);
+            #0.1;
+            if (!model_spec_cfg_error_valid ||
+                model_spec_cfg_error_code != `MODEL_SPEC_ERROR_BAD_PROGRAM_WORD ||
+                {model_spec_cfg_error_layer, model_spec_cfg_error_word} != 9'd1 ||
+                dut.u_program.written_q != 10'd1 ||
+                dut.u_program.words[1] != saved_word || model_spec_loading || cmd_ready)
+                $fatal(1, "invalid staged word lost its diagnosis or changed RAM");
+            @(negedge clk);
+            model_spec_clear_valid = 1'b1;
+            repeat (2) begin
+                #0.1;
+                if (model_spec_clear_ready || !model_spec_cfg_error_valid ||
+                    {model_spec_cfg_error_layer, model_spec_cfg_error_word} != 9'd1)
+                    $fatal(1, "clear overtook an unacknowledged program error");
+                @(negedge clk);
+            end
+            model_spec_cfg_error_ready = 1'b1;
+            @(negedge clk);
+            model_spec_cfg_error_ready = 1'b0;
+            if (!model_spec_clear_ready || model_spec_cfg_error_valid)
+                $fatal(1, "program error acknowledgment did not permit clear");
+            @(negedge clk);
+            model_spec_clear_valid = 1'b0;
+
+            // Seal offered immediately after the last write must wait for
+            // validation, then atomically publish the complete installation.
+            load_program_enabled = 1'b0;
+            load_model_spec(28, 8);
+            load_program_enabled = 1'b1;
+            for (index = 0; index < 227; index = index + 1)
+                send_program_word(index, canonical_program_word(index, 28));
+            model_spec_seal_valid = 1'b1;
+            #0.1;
+            if (model_spec_seal_ready || model_spec_sealed || cmd_ready)
+                $fatal(1, "seal overtook the accepted final instruction");
+            @(negedge clk);
+            if (!model_spec_seal_ready || model_spec_sealed ||
+                dut.u_program.words[226] != canonical_program_word(226, 28))
+                $fatal(1, "final instruction did not commit before seal");
+            @(negedge clk);
+            model_spec_seal_valid = 1'b0;
+            if (!model_spec_sealed || !cmd_ready || model_spec_cfg_error_valid)
+                $fatal(1, "staged installation did not recover and seal");
+            clear_model_spec();
+            $display("PASS program acceptance, pending writes/seal, captured Q8 views, clear and rejection rollback");
+        end
+    endtask
+
     task automatic submit_command;
         begin
             @(negedge clk);
@@ -563,17 +710,163 @@ module engine_core_tb;
         end
     endtask
 
+    reg gemm_held = 0, vector_held = 0, flash_held = 0;
+    reg [17:0] held_gemm_views;
+    reg [8:0] held_vector_view, held_flash_view;
+    integer expected_source, expected_destination, operand_accepts = 0;
+    always @(posedge clk) begin
+        if (!rst_n || run_clear) begin
+            gemm_held <= 0; vector_held <= 0; flash_held <= 0;
+        end else begin
+            if (gemm_held && (!gemm_req_valid || {gemm_req_q8_dest_base,gemm_req_q8_source_base} !== held_gemm_views))
+                $fatal(1,"GEMM views changed under request backpressure");
+            if (vector_held && (!vector_req_valid || vector_req_q8_dest_base !== held_vector_view))
+                $fatal(1,"normalization view changed under request backpressure");
+            if (flash_held && (!flash_req_valid || flash_req_q8_dest_base !== held_flash_view))
+                $fatal(1,"attention view changed under request backpressure");
+            gemm_held <= gemm_req_valid && !gemm_req_ready;
+            vector_held <= vector_req_valid && !vector_req_ready;
+            flash_held <= flash_req_valid && !flash_req_ready;
+            held_gemm_views <= {gemm_req_q8_dest_base,gemm_req_q8_source_base};
+            held_vector_view <= vector_req_q8_dest_base;
+            held_flash_view <= flash_req_q8_dest_base;
+            if (gemm_req_valid && gemm_req_ready) begin
+                expected_source = 0; expected_destination = 0;
+                case (debug_stage)
+                    `ENGINE_STAGE_QKV_ROPE, `ENGINE_STAGE_LM_HEAD:
+                        expected_source = view_program_enabled ? view_hidden_base : 0;
+                    `ENGINE_STAGE_O_PROJ_RESID:
+                        expected_source = view_program_enabled ? view_attention_base : 0;
+                    `ENGINE_STAGE_GATE_UP_SWIGLU_Q8: begin
+                        expected_source = view_program_enabled ? 384 : 0;
+                        expected_destination = view_program_enabled ? 0 : 128;
+                    end
+                    `ENGINE_STAGE_DOWN_RESID: expected_source = view_program_enabled ? 0 : 128;
+                    default: $fatal(1,"unexpected GEMM stage");
+                endcase
+                if (integer'(gemm_req_q8_source_base) != expected_source || integer'(gemm_req_q8_dest_base) != expected_destination)
+                    $fatal(1,"accepted GEMM operands disagree with installed program stage=%0d",debug_stage);
+                operand_accepts = operand_accepts+1;
+            end
+            if (vector_req_valid && vector_req_ready) begin
+                expected_destination = 0;
+                if (view_program_enabled) case (debug_stage)
+                    `ENGINE_STAGE_ATTN_NORM, `ENGINE_STAGE_FINAL_NORM: expected_destination = view_hidden_base;
+                    `ENGINE_STAGE_FFN_NORM: expected_destination = 384;
+                    default: ;
+                endcase
+                if (integer'(vector_req_q8_dest_base) != expected_destination)
+                    $fatal(1,"accepted vector operand disagrees with installed program");
+            end
+            if (flash_req_valid && flash_req_ready && integer'(flash_req_q8_dest_base) != (view_program_enabled ? view_attention_base : 0))
+                $fatal(1,"accepted attention operand disagrees with installed program");
+        end
+    end
+
+    task automatic reject_view_word(input integer index, input [31:0] word);
+        integer i;
+        integer deadline;
+        begin
+            begin_model_spec_only();
+            for (i = 0; i < index; i = i+1) send_program_word(i,canonical_program_word(i,28));
+            send_program_word(index,word);
+            deadline = 0;
+            while (!model_spec_cfg_error_valid && deadline < 20) begin
+                @(negedge clk);
+                deadline = deadline + 1;
+            end
+            if (!model_spec_cfg_error_valid || {model_spec_cfg_error_layer,model_spec_cfg_error_word} != 9'(index))
+                $fatal(1,"bad Q8 operand diagnostic lost instruction index");
+            expect_program_error(8'h05);
+        end
+    endtask
+
+    task automatic exercise_q8_views;
+        integer shape, wait_cycles;
+        begin
+            // The preceding incomplete-program case acknowledged and cleared.
+            program_count_override = 0; load_program_enabled = 1;
+            model_spec_begin_id = `MODEL_BONSAI_1_7B;
+            model_spec_begin_layer_count = 28; model_spec_begin_program_count = 227;
+            model_spec_begin_hidden_blocks = 64; model_spec_begin_ffn_blocks = 192;
+            model_spec_begin_q_heads = 16; model_spec_begin_context_limit = 32768;
+            reject_view_word(0,32'd31 | (32'd1 << 14));
+            reject_view_word(0,32'd0 | (32'd1 << 23));
+            reject_view_word(1,32'd1 | (32'd1 << 5));
+            reject_view_word(1,32'd1 | (32'd449 << 23));
+            reject_view_word(2,32'd2 | (32'd1 << 14));
+            reject_view_word(4,32'd5 | (32'd449 << 23));
+            reject_view_word(5,32'd6 | (32'd1 << 14));
+            reject_view_word(6,32'd8 | (32'd449 << 23));
+            reject_view_word(7,32'd9);
+            reject_view_word(7,32'd9 | (32'd321 << 23));
+            reject_view_word(7,32'd9 | (32'd1 << 14) | (32'd128 << 23));
+            reject_view_word(8,32'd11 | (32'd129 << 14));
+            reject_view_word(223,canonical_program_word(223,28) | (32'd1 << 14));
+            reject_view_word(225,32'd13 | (32'd27 << 8) | (32'd449 << 23));
+            reject_view_word(226,32'd14 | (32'd27 << 8) | (32'd1 << 14));
+            // 4B attention produces128 blocks despite its hidden extent80.
+            model_spec_begin_id = `MODEL_BONSAI_4B; model_spec_begin_layer_count = 36;
+            model_spec_begin_program_count = 291; model_spec_begin_hidden_blocks = 80;
+            model_spec_begin_ffn_blocks = 304; model_spec_begin_q_heads = 32;
+            begin_model_spec_only();
+            for (shape=0;shape<4;shape=shape+1) send_program_word(shape,canonical_program_word(shape,36));
+            send_program_word(4,32'd5 | (32'd432 << 23));
+            expect_program_error(8'h05);
+            view_program_enabled = 1; operand_test = 1;
+            for (shape = 0; shape < 3; shape = shape+1) begin
+                case (shape)
+                    0: begin
+                        model_spec_begin_id = `MODEL_BONSAI_1_7B; model_spec_begin_layer_count = 28;
+                        model_spec_begin_hidden_blocks = 64; model_spec_begin_ffn_blocks = 192;
+                        model_spec_begin_q_heads = 16; model_spec_begin_context_limit = 32768;
+                        view_hidden_base = 448; view_attention_base = 448;
+                    end
+                    1: begin
+                        model_spec_begin_id = `MODEL_BONSAI_4B; model_spec_begin_layer_count = 36;
+                        model_spec_begin_hidden_blocks = 80; model_spec_begin_ffn_blocks = 304;
+                        model_spec_begin_q_heads = 32; model_spec_begin_context_limit = 32768;
+                        view_hidden_base = 432; view_attention_base = 384;
+                    end
+                    default: begin
+                        model_spec_begin_id = `MODEL_BONSAI_8B; model_spec_begin_layer_count = 36;
+                        model_spec_begin_hidden_blocks = 128; model_spec_begin_ffn_blocks = 384;
+                        model_spec_begin_q_heads = 32; model_spec_begin_context_limit = 65536;
+                        view_hidden_base = 384; view_attention_base = 384;
+                    end
+                endcase
+                load_model_spec(integer'(model_spec_begin_layer_count),8); seal_model_spec();
+                if (!model_spec_sealed) $fatal(1,"valid boundary Q8 views rejected shape=%0d",shape);
+                cmd_model_spec_id = model_spec_begin_id;
+                cmd_tag = 32'hbaff0000 + 32'(shape); cmd_position_base = 0;
+                cmd_kv_capacity = model_spec_begin_context_limit;
+                cmd_token_count = 1; cmd_lane_mask = 1; cmd_emit_logits = 1;
+                trace_count = 0; expected_layer = 0; expected_stage = `ENGINE_STAGE_EMBED; trace_check = 1;
+                submit_command(); wait_cycles = 0;
+                while (!commit_valid && !error_valid && wait_cycles < 10000) begin @(negedge clk); wait_cycles = wait_cycles+1; end
+                trace_check = 0;
+                if (!commit_valid || error_valid || trace_count != 3+8*integer'(model_spec_begin_layer_count))
+                    $fatal(1,"relocated Q8 full program failed shape=%0d",shape);
+                @(negedge clk); commit_ready = 1; @(negedge clk); commit_ready = 0;
+                clear_model_spec();
+            end
+            operand_test = 0; view_program_enabled = 0;
+            $display("PASS installed Q8 operand admission, three model extents, accepted requests and backpressure accepts=%0d",operand_accepts);
+        end
+    endtask
+
     integer timeout;
     integer canonical_decode_cycles;
     integer program_index;
     initial begin
         repeat (4) @(negedge clk);
         rst_n = 1'b1;
-        if ((interface_version != 32'h0001_0008) ||
+        if ((interface_version != 32'h0001_0009) ||
             (layer_layout_hash != `MODEL_LAYOUT_HASH))
             $fatal(1, "interface identity mismatch");
 
         exercise_layer_write_staging();
+        exercise_program_write_staging();
 
         // Every arena preserves lane isolation across both tile-8 waves.
         @(negedge clk);
@@ -1214,6 +1507,7 @@ module engine_core_tb;
             $fatal(1, "full incomplete program diagnostic did not saturate at index 511");
         expect_program_error(8'h06);
 
+        exercise_q8_views();
         $display("engine_core_tb PASS cycles=%0d trace=%0d", cycle, trace_count);
         $finish;
     end

@@ -44,7 +44,13 @@ module scratch_fusion_tb;
     wire [3:0] q8_wr_lane_mask;
     wire [1087:0] q8_wr_data;
 
-    scratch_fusion_engine dut (.*);
+    scratch_fusion_engine dut (
+        .aux_q8_cfg_valid(1'b0), .aux_q8_cfg_ready(), .aux_q8_cfg_rows(15'd0),
+        .aux_q8_cfg_lane_mask(4'd0), .aux_q8_busy(), .aux_q8_abort(1'b0),
+        .aux_q8_in_valid(1'b0), .aux_q8_in_ready(), .aux_q8_in_data(128'd0),
+        .aux_q8_out_valid(), .aux_q8_out_ready(1'b0), .aux_q8_out_block(),
+        .aux_q8_out_data(), .aux_q8_out_status(), .aux_q8_out_last(), .*
+    );
 
     reg initializing = 0;
     reg init_valid = 0, init_wave = 0;

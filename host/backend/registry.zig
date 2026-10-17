@@ -15,7 +15,7 @@ const engine_metrics = shared.engine.metrics;
 const model_spec = shared.engine.model_spec;
 
 pub const inference_engine_id: u32 = 0xB05A_4000;
-pub const inference_interface_version: u32 = 0x0001_0008;
+pub const inference_interface_version: u32 = 0x0001_0009;
 const resident_model_slot: u16 = 0;
 const resident_session_slot: u16 = 0;
 const inference_features: u64 = (1 << 0) | (1 << 1) | (1 << 2);
@@ -82,12 +82,23 @@ pub const Device = struct {
     engine_clock_hz: u32,
     metrics_level: engine_metrics.Level = .none,
     metrics_aggregate: MetricsAggregate = .{},
+    // Captured by value at creation; there is no layout mutator. An installed
+    // model keeps the exact recorded program included in its identity.
+    buffers: engine.runner.Buffers = .{},
     mock_executor: bool = false,
     residency: Residency = .{},
     name: [*:0]const u8 = "penzai",
     description: [*:0]const u8 = "Penzai whole-token accelerator",
 
     pub fn create(allocator: std.mem.Allocator, link: link_mod.Client) BackendError!*Self {
+        return createWithBuffers(allocator, link, .{});
+    }
+
+    pub fn createWithBuffers(
+        allocator: std.mem.Allocator,
+        link: link_mod.Client,
+        buffers: engine.runner.Buffers,
+    ) BackendError!*Self {
         link.hello() catch return error.HandshakeFailed;
         const report = link.capabilities() catch return error.HandshakeFailed;
         const self = try allocator.create(Self);
@@ -98,6 +109,7 @@ pub const Device = struct {
             .inference_format_mask = report.format_mask,
             .feature_mask = report.feature_mask,
             .engine_clock_hz = report.engine.clock_hz,
+            .buffers = buffers,
         };
         self.reg = .{
             .api_version = c.GGML_BACKEND_API_VERSION,
@@ -259,7 +271,7 @@ fn installModel(self: *Device, sources: engine.model.ModelSources) !void {
         return error.UnsupportedWeightFormat;
 
     const spec = try sources.validate();
-    const program = try engine.runner.qwen3(spec);
+    const program = try engine.runner.qwen3WithBuffers(spec, self.buffers);
     const plan = try engine.model.planImage(spec, sources.weight_format, 0);
     const allocation = try self.link.alloc(plan.image_bytes, @intCast(model_spec.ddr_alignment));
     const image = allocation.range;
@@ -294,6 +306,7 @@ fn installModel(self: *Device, sources: engine.model.ModelSources) !void {
         .program = program,
     } });
     self.residency.phase = .installed;
+    auditProgram(self.residency.model_hash, &program);
 }
 
 fn freeQuietly(device: *Device, range: wire.TensorRange) void {
@@ -449,6 +462,22 @@ fn appendAudit(line: []const u8) void {
 
 fn auditSimple(comptime event: []const u8) void {
     appendAudit("{\"event\":\"" ++ event ++ "\"}\n");
+}
+
+// Record the actual successfully installed words, not merely the requested
+// layout. The existing audit sink is optional and does not select behavior.
+fn auditProgram(hash: u64, program: *const shared.engine.program.Program) void {
+    if (std.c.getenv("PENZAI_EXECUTOR_AUDIT") == null) return;
+    var buffer: [128 + 14 * shared.engine.program.max_words]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    writer.print("{{\"event\":\"model.program\",\"model_hash\":\"0x{X:0>16}\",\"count\":{d},\"words\":[", .{
+        hash, program.len,
+    }) catch return;
+    for (program.slice(), 0..) |word, index| {
+        writer.print("{s}\"0x{X:0>8}\"", .{ if (index == 0) "" else ",", word }) catch return;
+    }
+    writer.writeAll("]}\n") catch return;
+    appendAudit(writer.buffered());
 }
 
 fn auditSessionOpen(capacity_tokens: u32) void {
@@ -845,6 +874,42 @@ const registry_interface = c.ggml_backend_reg_i{
     .get_proc_address = &registryProcedure,
 };
 
+test "device captures scratch views by value before model installation" {
+    const HandshakeLink = struct {
+        pub fn hello(_: *@This()) link_mod.LinkError!void {}
+        pub fn capabilities(_: *@This()) link_mod.LinkError!shared.capabilities.Report {
+            return .{};
+        }
+        pub fn alloc(_: *@This(), _: u64, _: u32) link_mod.LinkError!link_mod.AllocResult {
+            return error.RemoteUnsupportedOp;
+        }
+        pub fn free(_: *@This(), _: wire.TensorRange) link_mod.LinkError!link_mod.OpTiming {
+            return error.RemoteUnsupportedOp;
+        }
+        pub fn upload(_: *@This(), _: wire.TensorRange, _: []const u8) link_mod.LinkError!link_mod.OpTiming {
+            return error.RemoteUnsupportedOp;
+        }
+        pub fn inference(_: *@This(), _: shared.engine.rpc.Payload) link_mod.LinkError!link_mod.InferenceReply {
+            return error.RemoteUnsupportedOp;
+        }
+    };
+    var link: HandshakeLink = .{};
+    var buffers: engine.runner.Buffers = .{
+        .ffn_norm = .{ .block_base = 384 },
+        .ffn_intermediate = .{ .block_base = 0 },
+    };
+    const device = try Device.createWithBuffers(std.testing.allocator, link_mod.Client.init(&link), buffers);
+    defer device.destroy();
+    buffers.ffn_norm.block_base = 0;
+    buffers.ffn_intermediate.block_base = 128;
+    try std.testing.expectEqual(@as(u16, 384), device.buffers.ffn_norm.block_base);
+    try std.testing.expectEqual(@as(u16, 0), device.buffers.ffn_intermediate.block_base);
+    const spec = model_spec.bonsai_8b;
+    const captured = try engine.runner.qwen3WithBuffers(spec, device.buffers);
+    const changed = try engine.runner.qwen3WithBuffers(spec, buffers);
+    try std.testing.expect(modelHash(spec, .q1_0, &captured) != modelHash(spec, .q1_0, &changed));
+}
+
 test "installed model identity includes the recorded command stream" {
     const spec = model_spec.bonsai_1_7b;
     const original = try engine.runner.qwen3(spec);
@@ -856,9 +921,16 @@ test "installed model identity includes the recorded command stream" {
     );
     with_nop.words[0] = @intFromEnum(shared.engine.program.Stage.nop);
     with_nop.len += 1;
-    try with_nop.validate(spec.layers);
+    try with_nop.validate(try shared.engine.program.Shape.fromModel(spec));
     try std.testing.expect(modelHash(spec, .q1_0, &original) !=
         modelHash(spec, .q1_0, &with_nop));
+    const relocated = try engine.runner.qwen3WithBuffers(spec, .{
+        .ffn_norm = .{ .block_base = 384 },
+        .ffn_intermediate = .{ .block_base = 0 },
+    });
+    try std.testing.expectEqual(original.len, relocated.len);
+    try std.testing.expect(modelHash(spec, .q1_0, &original) !=
+        modelHash(spec, .q1_0, &relocated));
 }
 
 test "full metrics remains host-reserved despite a reported hardware bit" {

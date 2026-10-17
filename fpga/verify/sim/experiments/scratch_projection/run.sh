@@ -20,7 +20,14 @@ else
     -Mshared="$repo/shared/root.zig" \
     > "$recipe_file"
 fi
-[[ "$(wc -l < "$recipe_file")" -eq 112 ]]
+scratch_mode="${PENZAI_SCRATCH_MODE:-projection}"
+simulation_args=(+recipes="$recipe_file")
+case "$scratch_mode" in
+  projection) expected_words=112 ;;
+  ffn) expected_words=80; simulation_args+=(+ffn) ;;
+  *) echo "unknown scratch experiment mode: $scratch_mode" >&2; exit 2 ;;
+esac
+[[ "$(wc -l < "$recipe_file")" -eq "$expected_words" ]]
 
 verilator --binary --timing --assert -Wall -Wno-fatal \
   -Wno-DECLFILENAME -Wno-PROCASSINIT -Wno-UNUSEDSIGNAL \
@@ -54,6 +61,6 @@ verilator --binary --timing --assert -Wall -Wno-fatal \
   "$repo/fpga/rtl/lib/fma.v" \
   "$repo/fpga/rtl/lib/fmul.v" \
   "$repo/fpga/rtl/lib/fadd.v"
-results_dir="$repo/.zig-cache/fpga-verify/scratch-projection"
+results_dir="$repo/.zig-cache/fpga-verify/scratch-$scratch_mode"
 mkdir -p "$results_dir"
-"$work/obj/Vscratch_projection_tb" +recipes="$recipe_file" | tee "$results_dir/results.log"
+"$work/obj/Vscratch_projection_tb" "${simulation_args[@]}" | tee "$results_dir/results.log"

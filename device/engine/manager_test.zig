@@ -78,7 +78,7 @@ test "manager derives immutable image addresses and owns session KV" {
         .model_slot = 0,
         .spec_id = .bonsai_1_7b,
         .weight_format = .q1_0,
-        .program = try shared.engine.program.testing.qwen3(plan.layer_count),
+        .program = try shared.engine.program.testing.qwen3(try shared.engine.program.Shape.fromModel(plan.spec())),
     });
     try std.testing.expect(manager.ownsHandle(image.handle));
     const model = try manager.registry.model(0);
@@ -121,7 +121,7 @@ test "manager failures do not leak KV or publish bad images" {
         .model_slot = 0,
         .spec_id = .bonsai_4b,
         .weight_format = .q2_0,
-        .program = try shared.engine.program.testing.qwen3(plan.layer_count),
+        .program = try shared.engine.program.testing.qwen3(try shared.engine.program.Shape.fromModel(plan.spec())),
     }));
     try std.testing.expect(!manager.ownsHandle(wrong.handle));
 
@@ -132,7 +132,7 @@ test "manager failures do not leak KV or publish bad images" {
         .model_slot = 0,
         .spec_id = .bonsai_4b,
         .weight_format = .q2_0,
-        .program = try shared.engine.program.testing.qwen3(plan.layer_count),
+        .program = try shared.engine.program.testing.qwen3(try shared.engine.program.Shape.fromModel(plan.spec())),
     });
     const live_before = heap.slot_count;
     try std.testing.expectError(error.InvalidKvCapacity, manager.open(&heap, .{
@@ -156,7 +156,7 @@ test "failed KV release leaves session published and protected" {
         .model_slot = 0,
         .spec_id = .bonsai_1_7b,
         .weight_format = .q1_0,
-        .program = try shared.engine.program.testing.qwen3(plan.layer_count),
+        .program = try shared.engine.program.testing.qwen3(try shared.engine.program.Shape.fromModel(plan.spec())),
     });
     _ = try manager.open(&heap, .{
         .model_slot = 0,
@@ -181,7 +181,7 @@ test "program validation failure leaves image caller-owned and allows a correcte
     var heap: FakeHeap = .{};
     const plan = try model_spec.planModelImage(.bonsai_1_7b, .q1_0, 0);
     const image = try heap.add(plan.image_bytes, model_spec.ddr_alignment);
-    const original_program = try shared.engine.program.testing.qwen3(plan.layer_count);
+    const original_program = try shared.engine.program.testing.qwen3(try shared.engine.program.Shape.fromModel(plan.spec()));
     var request: rpc.ModelInstall = .{
         .image = image,
         .model_hash = 27,

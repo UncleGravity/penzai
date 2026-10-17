@@ -46,6 +46,7 @@ pub const Options = struct {
     device_label: []const u8 = "tcp:127.0.0.1:29092",
     exact_tokens: bool = false,
     token_ids: bool = false,
+    buffers: backend_mod.engine.runner.Buffers = .{},
 };
 
 const PreparedPrompt = struct {
@@ -99,7 +100,7 @@ pub fn runPrompt(
 ) Error!void {
     if (options.model_path.len == 0) return error.MissingModel;
 
-    const device = backend_mod.Device.create(allocator, link) catch
+    const device = backend_mod.Device.createWithBuffers(allocator, link, options.buffers) catch
         return error.BackendHandshakeFailed;
     defer device.destroy();
     device.setMetricsLevel(options.metrics) catch |err| switch (err) {
@@ -259,7 +260,7 @@ pub fn runLogitsCheck(
         return error.ModelLoadFailed;
     defer c.llama_model_free(cpu_model);
 
-    const device = backend_mod.Device.create(allocator, link) catch
+    const device = backend_mod.Device.createWithBuffers(allocator, link, options.buffers) catch
         return error.BackendHandshakeFailed;
     defer device.destroy();
     device.setMetricsLevel(options.metrics) catch |err| switch (err) {

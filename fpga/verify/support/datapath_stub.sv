@@ -139,7 +139,7 @@ module engine_datapath #(
     reg [31:0] program_last_data_q;
     reg [8:0] program_last_index_q;
 
-    assign interface_version = 32'h0001_0008;
+    assign interface_version = 32'h0001_0009;
     assign layer_layout_hash = 64'hc255_c7a5_2fc1_4a79;
     assign clear_done = !run_clear || (clear_cycles_q == 3'd4);
     assign model_spec_clear_ready = !busy && !model_spec_cfg_error_valid;

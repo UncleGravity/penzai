@@ -10,7 +10,8 @@ puts "==> Vivado general.maxThreads=[get_param general.maxThreads]"
 
 set variant    [expr {$argc >= 1 ? [lindex $argv 0] : "f225"}]
 set build_mode [expr {$argc >= 2 ? [lindex $argv 1] : "clean"}]
-set run_id     [expr {$argc >= 3 ? [lindex $argv 2] : "manual-$variant"}]
+set build_intent [expr {$argc >= 7 ? [lindex $argv 6] : "bitstream"}]
+set run_id     [expr {$argc >= 3 ? [lindex $argv 2] : "manual-$variant-$build_mode-$build_intent"}]
 set git_commit [expr {$argc >= 4 ? [lindex $argv 3] : "unknown"}]
 set git_dirty  [expr {$argc >= 5 ? [lindex $argv 4] : "unknown"}]
 set source_hash [expr {$argc >= 6 ? [lindex $argv 5] : "unknown"}]
@@ -21,6 +22,9 @@ if {![regexp {^f([0-9]+)$} $variant -> fclk_mhz]} {
 }
 if {$build_mode ni {clean incremental}} {
     error "unknown build mode '$build_mode'; expected clean or incremental"
+}
+if {$build_intent ni {bitstream route-only}} {
+    error "unknown build intent '$build_intent'; expected bitstream or route-only"
 }
 if {![regexp {^[A-Za-z0-9._-]+$} $run_id]} {
     error "invalid run ID '$run_id'"
@@ -53,6 +57,8 @@ set expected_uram288 $::penzai_analysis::expected_uram288
     run_id $run_id \
     variant $variant \
     build_mode $build_mode \
+    build_intent $build_intent \
+    build_directory [pwd] \
     requested_fclk_mhz $fclk_mhz \
     git_commit $git_commit \
     git_dirty $git_dirty \
@@ -119,6 +125,7 @@ create_project $proj [file normalize ./$proj] -part $part -force
 config_ip_cache -use_cache_location $ip_cache
 puts "==> persistent IP cache: $ip_cache"
 puts "==> build mode: $build_mode"
+puts "==> build intent: $build_intent"
 puts "==> run ID: $run_id"
 if {[catch {set_property board_part $board [current_project]} err]} {
     puts "WARNING: could not set board_part '$board': $err"
@@ -496,9 +503,23 @@ if {$incremental_active} {
         puts "WARNING: incremental reuse report failed: $reuse_err"
     }
 }
+if {$build_intent eq "route-only"} {
+    # Keep the actual routed design even if a strict report gate rejects it.
+    # A timing experiment must never replace the shared incremental reference.
+    set phase_started [clock milliseconds]
+    write_checkpoint -force $outdir/routed.dcp
+    record_phase checkpoint_save $phase_started
+}
 set phase_started [clock milliseconds]
 ::penzai_analysis::collect_routed 1
 record_phase routed_reports $phase_started
+
+if {$build_intent eq "route-only"} {
+    ::penzai_analysis::finalize vivado_pass
+    puts "==> Timing-only run complete: $outdir/routed.dcp"
+    puts "RUN_OUTPUT $outdir"
+    exit 0
+}
 
 set phase_started [clock milliseconds]
 write_bitstream -force $outdir/$bit_name.bit

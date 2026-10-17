@@ -115,6 +115,10 @@ module engine_ooc (
     reg [4:0] load_program_stage;
     wire [5:0] load_program_layer = (load_program_q == 9'd0) ? 6'd0 :
         (load_program_q >= 9'd225) ? 6'd27 : local_program_index[8:3];
+    wire [8:0] load_program_source =
+        load_program_stage == `ENGINE_STAGE_DOWN_RESID ? 9'd128 : 9'd0;
+    wire [8:0] load_program_dest =
+        load_program_stage == `ENGINE_STAGE_GATE_UP_SWIGLU_Q8 ? 9'd128 : 9'd0;
     always @* begin
         if (load_program_q == 9'd0)
             load_program_stage = `ENGINE_STAGE_EMBED;
@@ -175,7 +179,8 @@ module engine_ooc (
         .model_program_wr_valid(state_q == H_PROGRAM),
         .model_program_wr_ready(model_program_wr_ready),
         .model_program_wr_index(load_program_q),
-        .model_program_wr_data({18'd0, load_program_layer, 3'd0, load_program_stage}),
+        .model_program_wr_data({load_program_dest, load_program_source,
+                               load_program_layer, 3'd0, load_program_stage}),
         .model_spec_seal_valid(state_q == H_SEAL),
         .model_spec_seal_ready(model_spec_seal_ready),
         .model_spec_cfg_error_valid(model_spec_cfg_error_valid),

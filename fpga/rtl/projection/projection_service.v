@@ -7,8 +7,8 @@
 //
 // The activation source is a captured Q8 block view. Production callers retain
 // base0 for normalized input and base128 for DOWN; experiment callers may place
-// a view elsewhere within the existing 512-block arena. Gate/Up input must stay
-// disjoint from its concurrently produced, fixed-base128 output.
+// views elsewhere within the existing 512-block arena. Gate/Up's captured output
+// view must stay disjoint from its input while GEMM is still consuming it.
 
 `default_nettype none
 
@@ -26,6 +26,7 @@ module projection_service (
     input  wire [3:0]    cmd_token_count,
     input  wire [7:0]    cmd_token_mask,
     input  wire [8:0]    cmd_q8_source_base,
+    input  wire [8:0]    cmd_q8_dest_base,
     input  wire [63:0]   cmd_addr0,
     input  wire [63:0]   cmd_addr1,
     input  wire [63:0]   cmd_addr2,
@@ -76,6 +77,7 @@ module projection_service (
     output wire [7:0]    sink_cfg_token_mask,
     output wire [12:0]   sink_cfg_hidden_dim,
     output wire [14:0]   sink_cfg_ffn_dim,
+    output wire [8:0]    sink_cfg_q8_dest_base,
     output wire [5:0]    sink_cfg_q_heads,
     output wire [3:0]    sink_cfg_kv_heads,
     output wire [16:0]   sink_cfg_position_base,
@@ -142,7 +144,6 @@ module projection_service (
     localparam [1:0] WEIGHT_Q1 = 2'd1;
     localparam [1:0] WEIGHT_Q2 = 2'd2;
     localparam [9:0] Q8_INPUT_BLOCK_LIMIT = 10'd128;
-    localparam [9:0] Q8_FFN_BASE = 10'd128;
     localparam [9:0] Q8_FFN_BLOCK_LIMIT = 10'd384;
     localparam [9:0] Q8_ARENA_BLOCKS = 10'd512;
 
@@ -150,6 +151,9 @@ module projection_service (
     reg [2:0] op_q;
     reg [7:0] token_mask_q;
     reg [8:0] q8_source_base_q;
+    reg [8:0] q8_dest_base_q;
+    reg [16:0] q8_source_end_q;
+    reg [16:0] q8_dest_end_q;
     reg [63:0] weight_addr_q;
     reg [15:0] k_q;
     reg [17:0] m_q;
@@ -157,6 +161,7 @@ module projection_service (
     reg [15:0] k_blocks_q;
     (* use_dsp = "yes" *) reg [31:0] rowblock_k_product_q;
     reg [31:0] port_beats_q;
+    reg [31:0] weight_last_index_q;
     reg [1:0] weight_fmt_q;
     reg semantic_q;
     reg child_configured_q;
@@ -290,15 +295,25 @@ module projection_service (
     wire [16:0] q8_source_end = {8'd0, cmd_q8_source_base} +
                                 {1'b0, shape_q8_blocks};
     wire [16:0] gate_up_output_end = {7'd0, cmd_ffn_blocks} +
-                                     {7'd0, Q8_FFN_BASE};
-    wire q8_source_ok = (q8_source_end <= 17'd512) &&
-        (!op_gate_up || (q8_source_end <= {7'd0, Q8_FFN_BASE}) ||
-         ({8'd0, cmd_q8_source_base} >= gate_up_output_end));
-    wire command_ok = op_valid && hidden_ok && ffn_ok && heads_ok &&
+                                     {8'd0, cmd_q8_dest_base};
+    // Header admission uses live command pins only at acceptance. Capture the
+    // wide endpoints there; bounds and alias checks use only owned registers
+    // in PREP, before either child configuration or external memory traffic.
+    wire command_header_ok = op_valid && hidden_ok && ffn_ok && heads_ok &&
                       token_ok && address_ok && aux_ok && vocab_ok &&
-                      format_ok && partition_ok && q8_source_ok && (shape_k != 16'd0) &&
+                      format_ok && partition_ok &&
+                      (shape_k != 16'd0) &&
                       (shape_k[6:0] == 7'd0) &&
                       (shape_m != 18'd0);
+    wire command_range_ok = (q8_source_end_q <= 17'd512) &&
+        ((op_q != `PROJECTION_OP_GATE_UP) ||
+         ((q8_dest_end_q <= 17'd512) &&
+          ((q8_source_end_q <= {8'd0, q8_dest_base_q}) ||
+           ({8'd0, q8_source_base_q} >= q8_dest_end_q))));
+
+    wire [31:0] prepared_port_beats = weight_fmt_q == WEIGHT_Q1 ?
+        (rowblock_k_product_q + (rowblock_k_product_q << 2)) :
+        (rowblock_k_product_q + (rowblock_k_product_q << 3));
 
     // Admission owns and captures one complete command locally. Child setup is
     // a later registered transaction, so model_spec validation cannot reach child
@@ -322,6 +337,7 @@ module projection_service (
     assign sink_cfg_token_mask = token_mask_q;
     assign sink_cfg_hidden_dim = cfg_hidden_dim_q;
     assign sink_cfg_ffn_dim = cfg_ffn_dim_q;
+    assign sink_cfg_q8_dest_base = q8_dest_base_q;
     assign sink_cfg_q_heads = cfg_q_heads_q;
     assign sink_cfg_kv_heads = cfg_kv_heads_q;
     assign sink_cfg_position_base = cfg_position_base_q;
@@ -536,6 +552,9 @@ module projection_service (
             op_q <= `PROJECTION_OP_QKV;
             token_mask_q <= 8'd0;
             q8_source_base_q <= 9'd0;
+            q8_dest_base_q <= 9'd0;
+            q8_source_end_q <= 17'd0;
+            q8_dest_end_q <= 17'd0;
             weight_addr_q <= 64'd0;
             k_q <= 16'd0;
             m_q <= 18'd0;
@@ -543,6 +562,7 @@ module projection_service (
             k_blocks_q <= 16'd0;
             rowblock_k_product_q <= 32'd0;
             port_beats_q <= 32'd0;
+            weight_last_index_q <= 32'd0;
             weight_fmt_q <= WEIGHT_Q1;
             semantic_q <= 1'b1;
             child_configured_q <= 1'b0;
@@ -589,6 +609,9 @@ module projection_service (
                         op_q <= cmd_op;
                         token_mask_q <= cmd_token_mask;
                         q8_source_base_q <= cmd_q8_source_base;
+                        q8_dest_base_q <= cmd_q8_dest_base;
+                        q8_source_end_q <= q8_source_end;
+                        q8_dest_end_q <= gate_up_output_end;
                         weight_addr_q <= cmd_addr0;
                         k_q <= shape_k;
                         m_q <= shape_m;
@@ -612,22 +635,27 @@ module projection_service (
                         reader_done_seen_q <= 1'b0;
                         child_done_seen_q <= 1'b0;
                         weight_stream_count_q <= 32'd0;
-                        done_status_q <= command_ok ? STATUS_OK :
+                        done_status_q <= command_header_ok ? STATUS_OK :
                                                       STATUS_BAD_CMD;
-                        state_q <= command_ok ? ST_PREP : ST_DONE;
+                        state_q <= command_header_ok ? ST_PREP : ST_DONE;
                     end
 
                     ST_PREP: begin
                         rowblock_k_product_q <= rowblocks_q * k_blocks_q;
-                        state_q <= ST_CONFIG;
+                        if (command_range_ok) begin
+                            state_q <= ST_CONFIG;
+                        end else begin
+                            done_status_q <= STATUS_BAD_CMD;
+                            state_q <= ST_DONE;
+                        end
                     end
 
                     ST_CONFIG: begin
-                        port_beats_q <= weight_fmt_q == WEIGHT_Q1 ?
-                            (rowblock_k_product_q +
-                             (rowblock_k_product_q << 2)) :
-                            (rowblock_k_product_q +
-                             (rowblock_k_product_q << 3));
+                        port_beats_q <= prepared_port_beats;
+                        // Header admission guarantees positive dimensions and
+                        // a supported format. This setup-only subtraction keeps
+                        // the streamed last-beat decision to a direct compare.
+                        weight_last_index_q <= prepared_port_beats - 32'd1;
                         if (semantic_q && child_configured_q &&
                             sink_done_valid) begin
                             done_status_q <= sink_status_code(
@@ -662,7 +690,7 @@ module projection_service (
                             child_done_seen_q <= 1'b1;
 
                         if (weight_fire && read_last &&
-                            ((weight_stream_count_q + 1'b1) != port_beats_q)) begin
+                            (weight_stream_count_q != weight_last_index_q)) begin
                             done_status_q <= STATUS_WEIGHT_LEN;
                             local_abort_q <= 1'b1;
                             state_q <= ST_FAIL;
@@ -743,10 +771,10 @@ module projection_service (
             $fatal(1, " projection_service logits config on semantic command");
         if (rst_n && sink_proj_valid && !semantic_q)
             $fatal(1, " projection_service LM record reached semantic sink");
-        if (rst_n && command_fire && command_ok &&
+        if (rst_n && command_fire && command_header_ok &&
             ({2'd0, cmd_hidden_blocks} > Q8_INPUT_BLOCK_LIMIT))
             $fatal(1, " projection_service hidden Q8 partition overflow");
-        if (rst_n && command_fire && command_ok &&
+        if (rst_n && command_fire && command_header_ok &&
             (cmd_ffn_blocks > Q8_FFN_BLOCK_LIMIT))
             $fatal(1, " projection_service FFN Q8 partition overflow");
         if (rst_n && q8_rd_req_valid &&
@@ -773,6 +801,7 @@ module projection_service (
                 assert(sink_cfg_valid);
                 assert($stable({sink_cfg_mode, sink_cfg_token_mask,
                                 sink_cfg_hidden_dim, sink_cfg_ffn_dim,
+                                sink_cfg_q8_dest_base,
                                 sink_cfg_q_heads, sink_cfg_kv_heads,
                                 sink_cfg_position_base, sink_cfg_epsilon,
                                 sink_cfg_q_gamma_addr,
@@ -784,7 +813,8 @@ module projection_service (
                 assert($stable({logits_vocab_rows_q,
                                 logits_emit_full_q}));
             end
-            if ($past(command_fire && !command_ok)) begin
+            if ($past(command_fire && !command_header_ok) ||
+                $past((state_q == ST_PREP) && !command_range_ok)) begin
                 assert(state_q == ST_DONE);
                 assert(!sink_cfg_valid && !logits_start_valid);
             end

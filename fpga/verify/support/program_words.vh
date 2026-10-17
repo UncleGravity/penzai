@@ -26,6 +26,33 @@ function automatic [31:0] canonical_program_word(input integer index,
                 default: stage = 5'd11;
             endcase
         end
-        canonical_program_word = {18'd0, layer, 3'd0, stage};
+        canonical_program_word = {
+            (stage == 5'd9 ? 9'd128 : 9'd0),
+            (stage == 5'd11 ? 9'd128 : 9'd0), layer, 3'd0, stage};
+    end
+endfunction
+
+// Explicit Q8 views, independent of hardware admission and dispatch logic.
+function automatic [31:0] q8_view_program_word(
+    input integer index, layers, attn_norm_base, attention_base,
+    input integer ffn_norm_base, ffn_base, final_norm_base
+);
+    reg [31:0] word;
+    begin
+        word = canonical_program_word(index, layers);
+        word[31:14] = 18'd0;
+        case (word[4:0])
+            5'd1: word[31:23] = 9'(attn_norm_base);
+            5'd2: word[22:14] = 9'(attn_norm_base);
+            5'd5: word[31:23] = 9'(attention_base);
+            5'd6: word[22:14] = 9'(attention_base);
+            5'd8: word[31:23] = 9'(ffn_norm_base);
+            5'd9: begin word[22:14] = 9'(ffn_norm_base); word[31:23] = 9'(ffn_base); end
+            5'd11: word[22:14] = 9'(ffn_base);
+            5'd13: word[31:23] = 9'(final_norm_base);
+            5'd14: word[22:14] = 9'(final_norm_base);
+            default: ;
+        endcase
+        q8_view_program_word = word;
     end
 endfunction

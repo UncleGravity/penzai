@@ -3,7 +3,9 @@ set -euo pipefail
 
 verify_dir="$(cd "$(dirname "$0")"; while [[ ! -f production_sources.sh ]]; do cd ..; done; pwd)"
 repo="$(cd "$verify_dir/../.." && pwd)"
-mdir="${TMPDIR:-/tmp}/penzai-engine-datapath-verilator"
+work="$(mktemp -d "${TMPDIR:-/tmp}/penzai-engine-datapath.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+mdir="$work/obj"
 
 # shellcheck source=../../../verify/production_sources.sh
 source "$repo/fpga/verify/production_sources.sh"
@@ -14,16 +16,15 @@ for source in "${PENZAI_RTL_SOURCES[@]}"; do
     datapath_sources+=("$source")
 done
 
-rm -rf "$mdir"
 verilator --binary --timing --assert -Wall -Wno-fatal \
   -Wno-DECLFILENAME -Wno-PROCASSINIT -Wno-UNUSEDSIGNAL \
   -Wno-UNUSEDPARAM -Wno-PINCONNECTEMPTY -Wno-WIDTHEXPAND \
   -Wno-WIDTHTRUNC -Wno-BLKSEQ \
   --top-module engine_datapath_tb --Mdir "$mdir" \
-  -I"$repo/fpga/verify/support" -I"$repo/fpga/rtl/engine" -I"$repo/fpga/rtl/vector" \
+  -I"$repo/fpga/verify/support" -I"$repo/fpga/verify/sim/integration/datapath" -I"$repo/fpga/rtl/engine" -I"$repo/fpga/rtl/vector" \
   -I"$repo/fpga/rtl/lib" \
   -I"$repo/fpga/rtl/attention" \
   "$repo/fpga/verify/sim/integration/datapath/tb.sv" \
   "${datapath_sources[@]}"
 
-"$mdir/Vengine_datapath_tb"
+"$mdir/Vengine_datapath_tb" "$@"

@@ -72,7 +72,7 @@ pub fn encodedLen(payload: Payload) usize {
 
 pub fn encode(payload: Payload, out: []u8) Error![]u8 {
     if (payload == .install_model)
-        try payload.install_model.program.validate(spec.get(payload.install_model.spec_id).layers);
+        try payload.install_model.program.validate(try program.Shape.fromModel(spec.get(payload.install_model.spec_id)));
     const len = encodedLen(payload);
     if (out.len < len) return error.OutputTooSmall;
     const bytes = out[0..len];
@@ -141,7 +141,7 @@ pub fn decode(action: Action, bytes: []const u8) Error!Payload {
             var recorded: program.Program = .{ .len = program_len };
             var cursor: usize = install_header_len;
             for (recorded.words[0..program_len]) |*word| word.* = takeU32(bytes, &cursor);
-            try recorded.validate(spec.get(spec_id).layers);
+            try recorded.validate(try program.Shape.fromModel(spec.get(spec_id)));
             break :blk .{ .install_model = .{
                 .image = image,
                 .model_hash = std.mem.readInt(u64, bytes[24..32], .little),
@@ -424,7 +424,7 @@ test "direct model session and tile records are canonical" {
         .model_slot = 2,
         .spec_id = .bonsai_4b,
         .weight_format = .q1_0,
-        .program = try program.testing.qwen3(spec.bonsai_4b.layers),
+        .program = try program.testing.qwen3(try program.Shape.fromModel(spec.bonsai_4b)),
     } };
     var buffer: [max_payload_len]u8 = undefined;
     const install_bytes = try encode(install, &buffer);
@@ -475,7 +475,7 @@ test "install program wire payload rejects malformed length reserved fields and 
         .model_slot = 0,
         .spec_id = .bonsai_1_7b,
         .weight_format = .q1_0,
-        .program = try program.testing.qwen3(spec.bonsai_1_7b.layers),
+        .program = try program.testing.qwen3(try program.Shape.fromModel(spec.bonsai_1_7b)),
     } };
     var buffer: [max_payload_len]u8 = undefined;
     const bytes = try encode(payload, &buffer);
@@ -501,8 +501,36 @@ test "install program wire payload rejects malformed length reserved fields and 
     // A complete word stream that omits LM head still fails dependency validation.
     std.mem.writeInt(u16, bytes[38..40], length - 1, .little);
     try std.testing.expectError(error.InvalidProgramSequence, decode(.install_model, bytes[0 .. bytes.len - 4]));
-    payload.install_model.program.words[1] |= 0x8000;
+    payload.install_model.program.words[1] |= 0x20;
     try std.testing.expectError(error.InvalidProgramWord, encode(payload, &buffer));
+}
+
+test "install RPC owns selected Q8 views and rejects invalid producer links" {
+    const model = spec.bonsai_4b;
+    const plan = try spec.planModelImage(model.id, .q2_0, 0);
+    var recorded = try program.testing.qwen3(try program.Shape.fromModel(model));
+    recorded.words[6] = 0xc000_0008; // FFN norm -> block 384.
+    recorded.words[7] = 0x0060_0009; // GateUp reads 384, writes 0.
+    recorded.words[8] = 11; // Down reads 0.
+    const payload: Payload = .{ .install_model = .{
+        .image = .{ .handle = 1, .offset = 0, .nbytes = plan.image_bytes },
+        .model_hash = 7,
+        .model_slot = 0,
+        .spec_id = model.id,
+        .weight_format = .q2_0,
+        .program = recorded,
+    } };
+    var buffer: [max_payload_len]u8 = undefined;
+    const bytes = try encode(payload, &buffer);
+    try std.testing.expectEqual(@as(u32, 0x0060_0009), std.mem.readInt(u32, bytes[76..80], .little));
+    const decoded = try decode(.install_model, bytes);
+    try std.testing.expectEqualDeep(payload, decoded);
+    std.mem.writeInt(u32, bytes[76..80], 0x0060_4009, .little);
+    try std.testing.expectError(error.ProgramUninitializedQ8, decode(.install_model, bytes));
+    std.mem.writeInt(u32, bytes[76..80], 0xc060_0009, .little);
+    try std.testing.expectError(error.ProgramScratchOutOfBounds, decode(.install_model, bytes));
+    @memset(bytes, 0);
+    try std.testing.expectEqualDeep(recorded, decoded.install_model.program);
 }
 
 test "tile result distinguishes no-logit tiles from token publication" {

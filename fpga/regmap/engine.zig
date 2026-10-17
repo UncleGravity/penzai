@@ -96,9 +96,9 @@ pub fn emitAddrTcl(buf: []u8) std.fmt.BufPrintError![]const u8 {
     return buf[0..cursor];
 }
 
-test "engine interface v8 register contract is frozen" {
+test "engine interface v9 register contract is frozen" {
     try std.testing.expectEqual(@as(u32, 0xB05A_4000), resetOf("ID"));
-    try std.testing.expectEqual(@as(u32, 0x0001_0008), resetOf("VERSION"));
+    try std.testing.expectEqual(@as(u32, 0x0001_0009), resetOf("VERSION"));
     try std.testing.expectEqual(@as(u32, 0x2FC1_4A79), resetOf("LAYOUT_HASH_LO"));
     try std.testing.expectEqual(@as(u32, 0xC255_C7A5), resetOf("LAYOUT_HASH_HI"));
     try std.testing.expectEqual(@as(u32, 0x10), offsetOf("CTRL"));

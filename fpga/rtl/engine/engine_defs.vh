@@ -11,7 +11,7 @@
 `define ENGINE_MAX_VOCAB_ROWS      160000
 `define ENGINE_MAX_PROGRAM_WORDS   512
 
-`define ENGINE_INTERFACE_VERSION   32'h0001_0008
+`define ENGINE_INTERFACE_VERSION   32'h0001_0009
 // First 64 bits of SHA-256 over the canonical v5 model-spec/memory/attention contract.
 `define MODEL_LAYOUT_HASH   64'hc255_c7a5_2fc1_4a79
 
@@ -33,7 +33,10 @@
 `define MODEL_LAYER_FFN_NORM         3'd7
 
 // Fused service opcodes. Values remain the trace ABI; installed programs select
-// the services explicitly. The prototype validates their existing dependencies.
+// the services explicitly. A 32-bit command contains stage[4:0], reserved[7:5]=0,
+// layer[13:8], Q8 source block[22:14], and Q8 destination block[31:23].
+// Extents come from the sealed model; unused operands are zero. Installation
+// validates the existing service dependencies and live scratch views.
 `define ENGINE_STAGE_EMBED         5'd0
 `define ENGINE_STAGE_ATTN_NORM     5'd1
 `define ENGINE_STAGE_QKV_ROPE      5'd2

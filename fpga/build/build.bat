@@ -1,14 +1,16 @@
 @echo off
 REM build.bat - run on the Windows VM (Vivado). Invoked by build.sh over ssh, or
-REM directly:  build.bat f225 clean <run-id> <git> <dirty> <source-hash>
+REM directly:  build.bat f225 clean <run-id> <git> <dirty> <source-hash> [bitstream^|route-only]
 REM Produces out\runs\<run-id>\penzai-<variant>.bit(.bin)
 
 set "VARIANT=%~1"
 if "%VARIANT%"=="" set "VARIANT=f225"
 set "BUILD_MODE=%~2"
 if "%BUILD_MODE%"=="" set "BUILD_MODE=clean"
+set "BUILD_INTENT=%~7"
+if "%BUILD_INTENT%"=="" set "BUILD_INTENT=bitstream"
 set "RUN_ID=%~3"
-if "%RUN_ID%"=="" set "RUN_ID=manual-%VARIANT%"
+if "%RUN_ID%"=="" set "RUN_ID=manual-%VARIANT%-%BUILD_MODE%-%BUILD_INTENT%"
 set "GIT_COMMIT=%~4"
 if "%GIT_COMMIT%"=="" set "GIT_COMMIT=unknown"
 set "GIT_DIRTY=%~5"
@@ -17,6 +19,10 @@ set "SOURCE_HASH=%~6"
 if "%SOURCE_HASH%"=="" set "SOURCE_HASH=unknown"
 if not "%BUILD_MODE%"=="clean" if not "%BUILD_MODE%"=="incremental" (
   echo ERROR: build mode must be clean or incremental
+  exit /b 1
+)
+if not "%BUILD_INTENT%"=="bitstream" if not "%BUILD_INTENT%"=="route-only" (
+  echo ERROR: build intent must be bitstream or route-only
   exit /b 1
 )
 
@@ -34,9 +40,15 @@ if not exist "%VIVADO_SETTINGS%" (
 )
 call "%VIVADO_SETTINGS%"
 
-echo == [1/2] Vivado: synth/impl/bitstream variant=%VARIANT% mode=%BUILD_MODE% ==
-call vivado -mode batch -source build.tcl -tclargs %VARIANT% %BUILD_MODE% %RUN_ID% %GIT_COMMIT% %GIT_DIRTY% %SOURCE_HASH%
+echo == Vivado: variant=%VARIANT% mode=%BUILD_MODE% intent=%BUILD_INTENT% ==
+call vivado -mode batch -source build.tcl -tclargs %VARIANT% %BUILD_MODE% %RUN_ID% %GIT_COMMIT% %GIT_DIRTY% %SOURCE_HASH% %BUILD_INTENT%
 if errorlevel 1 ( echo Vivado build failed & exit /b 1 )
+
+if "%BUILD_INTENT%"=="route-only" (
+  if not exist "%OUT_DIR%\routed.dcp" ( echo ERROR: no routed checkpoint produced & exit /b 1 )
+  echo Done. Timing-only outputs in %OUT_DIR%\
+  exit /b 0
+)
 
 echo == [2/2] bootgen: %BIT_NAME%.bit -^> %BIT_NAME%.bit.bin ==
 > "%OUT_DIR%\bit.bif" echo all:

@@ -16,6 +16,7 @@ module projection_service_tb;
     reg [3:0] cmd_token_count = 4'd1;
     reg [7:0] cmd_token_mask = 8'h01;
     reg [8:0] cmd_q8_source_base = 9'd0;
+    reg [8:0] cmd_q8_dest_base = 9'd128;
     reg [63:0] cmd_addr0 = 64'h1000;
     reg [63:0] cmd_addr1 = 64'h2000;
     reg [63:0] cmd_addr2 = 64'h3000;
@@ -62,6 +63,7 @@ module projection_service_tb;
     wire [7:0] sink_cfg_token_mask;
     wire [12:0] sink_cfg_hidden_dim;
     wire [14:0] sink_cfg_ffn_dim;
+    wire [8:0] sink_cfg_q8_dest_base;
     wire [5:0] sink_cfg_q_heads;
     wire [3:0] sink_cfg_kv_heads;
     wire [16:0] sink_cfg_position_base;
@@ -113,10 +115,12 @@ module projection_service_tb;
     reg reader_stream_q = 1'b0;
     reg reader_done_q = 1'b0;
     reg [31:0] reader_left_q = 32'd0;
+    integer reader_length_delta = 0;
+    reg reader_omit_last = 0;
     assign read_cmd_ready = reader_enable && !reader_stream_q &&
                             !reader_done_q;
     assign read_valid = reader_stream_q;
-    assign read_last = reader_stream_q && (reader_left_q == 32'd1);
+    assign read_last = reader_stream_q && !reader_omit_last && (reader_left_q == 32'd1);
     assign read_busy = reader_stream_q;
     assign read_done_valid = reader_done_q;
 
@@ -132,7 +136,7 @@ module projection_service_tb;
         end else begin
             if (read_cmd_valid && read_cmd_ready) begin
                 reader_stream_q <= 1'b1;
-                reader_left_q <= read_cmd_port_beats;
+                reader_left_q <= read_cmd_port_beats + 32'(reader_length_delta);
             end
             if (read_valid && read_ready) begin
                 if (reader_left_q == 32'd1) begin
@@ -225,6 +229,7 @@ module projection_service_tb;
             cmd_token_count = 4'd1;
             cmd_token_mask = 8'h01;
             cmd_q8_source_base = 9'd0;
+            cmd_q8_dest_base = 9'd128;
             cmd_addr0 = 64'h1000;
             cmd_addr1 = 64'h2000;
             cmd_addr2 = 64'h3000;
@@ -289,6 +294,7 @@ module projection_service_tb;
         input [31:0] expected_beats;
         integer cfg_before;
         integer logits_before;
+        integer setup_cycles;
         begin
             set_common();
             cmd_op = op;
@@ -307,7 +313,10 @@ module projection_service_tb;
             if (read_cmd_valid)
                 $fatal(1, "projection reader skipped PREP op=%0d fmt=%0d",
                        op, fmt);
-            while (!read_cmd_valid) @(negedge clk);
+            setup_cycles = 0;
+            while (!read_cmd_valid) begin @(negedge clk); setup_cycles = setup_cycles+1; end
+            if (setup_cycles != (op == `PROJECTION_OP_LM_HEAD ? 2 : 3))
+                $fatal(1,"valid command gained setup cycles op=%0d cycles=%0d",op,setup_cycles);
             if (op == `PROJECTION_OP_LM_HEAD) begin
                 if ((logits_start_fire_count != logits_before + 1) ||
                     (sink_cfg_fire_count != cfg_before))
@@ -338,26 +347,42 @@ module projection_service_tb;
         input [9:0] ffn_blocks;
         input [5:0] q_heads;
         input reject;
+        input [8:0] dest_base;
         integer cfg_before;
         integer logits_before;
         integer read_before;
+        integer reject_wait;
         begin
             set_common();
             cmd_op = op;
             cmd_q8_source_base = source_base;
+            cmd_q8_dest_base = dest_base;
             cmd_hidden_blocks = hidden_blocks;
             cmd_ffn_blocks = ffn_blocks;
             cmd_q_heads = q_heads;
             reader_enable = 1'b0;
-            sink_cfg_enable = 1'b1;
+            sink_cfg_enable = 1'b0;
             sink_arm_enable = 1'b1;
             cfg_before = sink_cfg_fire_count;
             logits_before = logits_start_fire_count;
             read_before = read_cmd_fire_count;
             issue_command();
             // The raw command bus may change immediately after acceptance.
-            cmd_q8_source_base = 9'd7;
+            // Make live pins legal after a bad captured range, and illegal
+            // after a valid range. PREP must use the owned endpoints and op.
+            cmd_op = reject ? `PROJECTION_OP_O : `PROJECTION_OP_GATE_UP;
+            cmd_q8_source_base = reject ? 9'd0 : 9'd511;
+            cmd_q8_dest_base = reject ? 9'd128 : 9'd511;
+            cmd_hidden_blocks = reject ? 8'd64 : 8'd128;
+            cmd_ffn_blocks = reject ? 10'd192 : 10'd384;
+            cmd_q_heads = reject ? 6'd16 : 6'd32;
             if (reject) begin
+                reject_wait = 0;
+                while (!done_valid && reject_wait < 3) begin
+                    if (sink_cfg_valid || dut.logits_start_valid || read_cmd_valid || q8_rd_req_valid)
+                        $fatal(1,"invalid captured range escaped during PREP");
+                    @(negedge clk); reject_wait = reject_wait+1;
+                end
                 if (!done_valid || !done_error || done_status != 8'h01)
                     $fatal(1, "invalid Q8 source view accepted op=%0d base=%0d", op, source_base);
                 if (sink_cfg_valid || dut.logits_start_valid || read_cmd_valid ||
@@ -367,6 +392,13 @@ module projection_service_tb;
                 @(negedge clk); done_ready = 1'b1;
                 @(negedge clk); done_ready = 1'b0;
             end else begin
+                while (!sink_cfg_valid) @(negedge clk);
+                repeat (3) begin
+                    @(negedge clk);
+                    if (!sink_cfg_valid || sink_cfg_q8_dest_base != dest_base)
+                        $fatal(1, "Q8 destination not captured under configuration stall");
+                end
+                sink_cfg_enable = 1'b1;
                 while (!read_cmd_valid) @(negedge clk);
                 repeat (3) @(negedge clk);
                 reader_enable = 1'b1;
@@ -375,6 +407,48 @@ module projection_service_tb;
                     $fatal(1, "Q8 source view not captured op=%0d got=%0d expected=%0d", op, q8_rd_req_addr, source_base);
                 pulse_clear();
             end
+        end
+    endtask
+
+    // The reader and engine are service-control surrogates. Vary their
+    // completion lengths independently to test the public stream accounting,
+    // including the final total check when no last marker was presented.
+    task automatic check_weight_count(
+        input integer length_delta, report_delta,
+        input bit omit_last, final_reader_error,
+        input [7:0] expected_status
+    );
+        integer timeout, expected_count;
+        begin
+            set_common(); cmd_op = `PROJECTION_OP_LM_HEAD;
+            cmd_vocab_rows = 1; reader_enable = 1; result_ready = 1;
+            reader_length_delta = length_delta; reader_omit_last = omit_last;
+            dut.u_engine.test_completion_delta = length_delta;
+            dut.u_engine.test_report_delta = report_delta;
+            expected_count = 80+length_delta;
+            issue_command();
+            // Setup count and format are owned even while raw pins change.
+            cmd_weight_fmt = 2'd2; cmd_vocab_rows = 160000;
+            cmd_hidden_blocks = 128; cmd_q8_source_base = 511;
+            timeout = 0;
+            while (!done_valid && timeout < 2000) begin
+                if (final_reader_error && reader_left_q == 1 && read_valid) read_error = 1;
+                @(negedge clk); timeout = timeout+1;
+            end
+            read_error = 0;
+            if (!done_valid || done_status != expected_status || done_error != (expected_status != 0) ||
+                integer'(accepted_weight_beats) != expected_count)
+                $fatal(1,"weight count case delta=%0d report=%0d omit=%b err=%b got status=%h count=%0d expected=%h/%0d",
+                    length_delta,report_delta,omit_last,final_reader_error,done_status,accepted_weight_beats,expected_status,expected_count);
+            repeat (3) begin
+                @(negedge clk);
+                if (!done_valid || done_status != expected_status || accepted_weight_beats != 32'(expected_count))
+                    $fatal(1,"weight-count completion changed under backpressure");
+            end
+            done_ready = 1; @(negedge clk); done_ready = 0;
+            reader_length_delta = 0; reader_omit_last = 0;
+            dut.u_engine.test_completion_delta = 0; dut.u_engine.test_report_delta = 0;
+            result_ready = 0;
         end
     endtask
 
@@ -454,19 +528,32 @@ module projection_service_tb;
                     32'd2730240);
         $display("projection service supported shape matrix PASS");
 
-        check_source_view(`PROJECTION_OP_O, 9'd256, 8'd64, 10'd192, 6'd16, 1'b0);
-        check_source_view(`PROJECTION_OP_O, 9'd448, 8'd64, 10'd192, 6'd16, 1'b0);
-        check_source_view(`PROJECTION_OP_O, 9'd449, 8'd64, 10'd192, 6'd16, 1'b1);
+        check_source_view(`PROJECTION_OP_O, 9'd256, 8'd64, 10'd192, 6'd16, 1'b0, 9'd128);
+        check_source_view(`PROJECTION_OP_O, 9'd448, 8'd64, 10'd192, 6'd16, 1'b0, 9'd128);
+        check_source_view(`PROJECTION_OP_O, 9'd449, 8'd64, 10'd192, 6'd16, 1'b1, 9'd128);
         // O consumes attention_dim=4096 even when hidden_dim is only 2560.
-        check_source_view(`PROJECTION_OP_O, 9'd400, 8'd80, 10'd304, 6'd32, 1'b1);
-        check_source_view(`PROJECTION_OP_O, 9'd384, 8'd80, 10'd304, 6'd32, 1'b0);
-        check_source_view(`PROJECTION_OP_DOWN, 9'd129, 8'd128, 10'd384, 6'd32, 1'b1);
+        check_source_view(`PROJECTION_OP_O, 9'd400, 8'd80, 10'd304, 6'd32, 1'b1, 9'd128);
+        check_source_view(`PROJECTION_OP_O, 9'd384, 8'd80, 10'd304, 6'd32, 1'b0, 9'd128);
+        check_source_view(`PROJECTION_OP_DOWN, 9'd129, 8'd128, 10'd384, 6'd32, 1'b1, 9'd128);
         // Gate/Up's live output occupies [128,320) for this FFN geometry.
-        check_source_view(`PROJECTION_OP_GATE_UP, 9'd64, 8'd64, 10'd192, 6'd16, 1'b0);
-        check_source_view(`PROJECTION_OP_GATE_UP, 9'd65, 8'd64, 10'd192, 6'd16, 1'b1);
-        check_source_view(`PROJECTION_OP_GATE_UP, 9'd319, 8'd64, 10'd192, 6'd16, 1'b1);
-        check_source_view(`PROJECTION_OP_GATE_UP, 9'd320, 8'd64, 10'd192, 6'd16, 1'b0);
-        $display("projection service Q8 source view capture/bounds/alias PASS");
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd64, 8'd64, 10'd192, 6'd16, 1'b0, 9'd128);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd65, 8'd64, 10'd192, 6'd16, 1'b1, 9'd128);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd319, 8'd64, 10'd192, 6'd16, 1'b1, 9'd128);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd320, 8'd64, 10'd192, 6'd16, 1'b0, 9'd128);
+        // Both views may move: adjacent ranges are legal, one-block overlap
+        // on either edge and a one-block destination overflow are rejected.
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd0, 8'd64, 10'd192, 6'd16, 1'b0, 9'd64);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd0, 8'd64, 10'd192, 6'd16, 1'b1, 9'd63);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd64, 8'd64, 10'd192, 6'd16, 1'b0, 9'd320);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd64, 8'd64, 10'd192, 6'd16, 1'b1, 9'd321);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd192, 8'd64, 10'd192, 6'd16, 1'b0, 9'd0);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd191, 8'd64, 10'd192, 6'd16, 1'b1, 9'd0);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd384, 8'd128, 10'd384, 6'd32, 1'b0, 9'd0);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd383, 8'd128, 10'd384, 6'd32, 1'b1, 9'd0);
+        check_source_view(`PROJECTION_OP_GATE_UP, 9'd0, 8'd128, 10'd384, 6'd32, 1'b1, 9'd129);
+        // Destination is unused by O and must not constrain that operation.
+        check_source_view(`PROJECTION_OP_O, 9'd0, 8'd64, 10'd192, 6'd16, 1'b0, 9'd511);
+        $display("projection service Q8 view capture/bounds/alias PASS");
 
         // Command acceptance is local. A semantic child may backpressure its
         // configuration indefinitely while every captured field remains stable
@@ -834,6 +921,16 @@ module projection_service_tb;
         done_ready = 1'b0;
         $display("projection service LM tie/full/restart PASS");
 
+        check_weight_count(-1,0,0,0,8'h50); // early last
+        check_weight_count(1,0,0,0,8'h50);  // late last
+        check_weight_count(-1,0,1,0,8'h50); // short total without marker
+        check_weight_count(1,0,1,0,8'h50);  // long total without marker
+        check_weight_count(0,-1,0,0,8'h50); // engine/reader total disagreement
+        check_weight_count(-1,0,0,1,8'h50); // length error retains priority
+        check_weight_count(0,0,0,1,8'h10);  // reader error with correct last index
+        check_weight_count(0,0,1,0,8'h00);  // count-correct stream preserves old semantics
+        check_weight_count(0,0,0,0,8'h00);  // exact retry after failures
+        $display("projection service weight last-index/total/error-priority PASS");
         $display(" projection_service_tb PASS");
         $finish;
     end
@@ -872,6 +969,8 @@ module projection_engine (
     reg [17:0] row_q;
     reg [17:0] m_q;
     reg [31:0] expected_beats_q;
+    integer test_completion_delta = 0;
+    integer test_report_delta = 0;
     reg [1:0] act_requested_q;
     reg [1:0] act_received_q;
     integer scan;
@@ -926,7 +1025,7 @@ module projection_engine (
                 m_q <= model_spec_m;
                 expected_beats_q <= model_spec_rowblocks *
                     {16'd0, (model_spec_k >> 7)} *
-                    (weight_fmt == 2'd1 ? 5 : 9);
+                    (weight_fmt == 2'd1 ? 5 : 9) + 32'(test_completion_delta);
                 weight_beat_count <= 32'd0;
                 wave_issue_count <= 32'd0;
                 act_requested_q <= 2'b00;
@@ -951,6 +1050,7 @@ module projection_engine (
                     emit_q <= 1'b0;
                     busy <= 1'b0;
                     done <= 1'b1;
+                    weight_beat_count <= weight_beat_count + 32'(test_report_delta);
                 end else begin
                     row_q <= row_q + 1'b1;
                 end

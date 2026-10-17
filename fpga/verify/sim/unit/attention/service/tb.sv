@@ -13,6 +13,8 @@ module tb;
     reg [3:0] cmd_token_count = 4'd0;
     reg [7:0] cmd_token_mask = 8'd0;
     reg [5:0] cmd_q_heads = 6'd0;
+    reg [8:0] cmd_q8_dest_base = 9'd0;
+    reg [8:0] expected_q8_dest_base = 9'd0;
     reg [16:0] cmd_history_len = 17'd0;
     reg [31:0] cmd_scale = 32'h3db504f3;
     reg [63:0] cmd_layer_kv_base = 64'd0;
@@ -103,6 +105,7 @@ module tb;
         .cmd_valid(cmd_valid), .cmd_ready(cmd_ready),
         .cmd_token_count(cmd_token_count),
         .cmd_token_mask(cmd_token_mask), .cmd_q_heads(cmd_q_heads),
+        .cmd_q8_dest_base(cmd_q8_dest_base),
         .cmd_history_len(cmd_history_len), .cmd_scale(cmd_scale),
         .cmd_layer_kv_base(cmd_layer_kv_base),
         .query_rd_req_valid(query_req_valid),
@@ -230,7 +233,7 @@ module tb;
                      (cmd_token_count > 4 ? 2 : 1);
             block_i = q8_write_count % 32;
             if (q8_wr_wave != wave_i[0] ||
-                q8_wr_addr != group_i * 32 + block_i)
+                integer'(q8_wr_addr) != integer'(expected_q8_dest_base) + group_i * 32 + block_i)
                 $fatal(1, "Q8 order mismatch n=%0d wave=%0d addr=%0d",
                        q8_write_count, q8_wr_wave, q8_wr_addr);
             if (q8_wr_lane_mask != (wave_i ?
@@ -362,7 +365,8 @@ module tb;
         input [7:0] mask,
         input [5:0] q_heads,
         input [16:0] history,
-        input [63:0] layer_base
+        input [63:0] layer_base,
+        input [8:0] q8_dest_base
     );
         begin
             active_groups = q_heads == 16 ? 2 : 4;
@@ -375,10 +379,15 @@ module tb;
             cmd_q_heads = q_heads;
             cmd_history_len = history;
             cmd_layer_kv_base = layer_base;
+            cmd_q8_dest_base = q8_dest_base;
+            expected_q8_dest_base = q8_dest_base;
             cmd_valid = 1'b1;
             do @(posedge clk); while (!cmd_ready);
             @(negedge clk);
             cmd_valid = 1'b0;
+            // Placement must be captured at acceptance, including through
+            // output backpressure and the transition between head groups.
+            cmd_q8_dest_base = 9'd7;
         end
     endtask
 
@@ -387,7 +396,8 @@ module tb;
         input [7:0] mask,
         input [5:0] q_heads,
         input [16:0] history,
-        input [63:0] layer_base
+        input [63:0] layer_base,
+        input [8:0] q8_dest_base
     );
         integer want_commands;
         begin
@@ -397,7 +407,7 @@ module tb;
             expected_q8_writes = (q_heads / 8) *
                                  (tokens > 4 ? 64 : 32);
             check_q8 = 1'b1;
-            launch(tokens, mask, q_heads, history, layer_base);
+            launch(tokens, mask, q_heads, history, layer_base, q8_dest_base);
             wait (done_valid);
             if (done_error || done_status != 8'd0)
                 $fatal(1, "attention completion error status=%h",
@@ -422,14 +432,16 @@ module tb;
 
         // Decode bypasses both history movers and still executes both groups.
         run_good(4'd1, 8'h01, 6'd16, 17'd0,
-                 64'h0000_0000_0010_0000);
+                 64'h0000_0000_0010_0000, 9'd0);
+        run_good(4'd1, 8'h01, 6'd16, 17'd0,
+                 64'h0000_0000_0010_0000, 9'd448);
 
         // Abort a live tile-8 history transaction, quarantine arena responses,
         // then prove a clean restart on the largest group shape.
         k_command_count = 0;
         v_command_count = 0;
         launch(4'd8, 8'hff, 6'd32, 17'd2,
-               64'h0000_0000_0020_0000);
+               64'h0000_0000_0020_0000, 9'd384);
         wait (k_command_count != 0 && query_request_count > 2100);
         @(negedge clk);
         abort_run = 1'b1;
@@ -446,7 +458,7 @@ module tb;
         v_command_count = 0;
         inject_v_done_error = 1'b1;
         launch(4'd1, 8'h01, 6'd16, 17'd1,
-               64'h0000_0000_0028_0000);
+               64'h0000_0000_0028_0000, 9'd448);
         wait (done_valid);
         if (!done_error || done_status != 8'h42)
             $fatal(1, "V mover error status=%h error=%0d",
@@ -456,11 +468,28 @@ module tb;
         wait (cmd_ready);
 
         run_good(4'd8, 8'hff, 6'd32, 17'd1,
-                 64'h0000_0000_0030_0000);
+                 64'h0000_0000_0030_0000, 9'd384);
+
+        // One block beyond the arena must fail without issuing arena work.
+        begin
+            integer saved_query, saved_newkv;
+            saved_query = query_request_count;
+            saved_newkv = newkv_request_count;
+            launch(4'd1, 8'h01, 6'd32, 17'd0,
+                   64'h0000_0000_0040_0000, 9'd385);
+            wait (done_valid);
+            if (!done_error || done_status != 8'h01 ||
+                query_request_count != saved_query ||
+                newkv_request_count != saved_newkv || q8_wr_valid ||
+                k_cmd_valid || v_cmd_valid)
+                $fatal(1, "out-of-bounds Q8 destination caused attention work");
+            @(posedge clk);
+            wait (cmd_ready);
+        end
 
         // The public contract rejects non-prefix masks before any child runs.
         launch(4'd2, 8'h05, 6'd16, 17'd0,
-               64'h0000_0000_0040_0000);
+               64'h0000_0000_0040_0000, 9'd0);
         wait (done_valid);
         if (!done_error || done_status != 8'h01)
             $fatal(1, "invalid command status=%h error=%0d",

@@ -10,6 +10,7 @@ module engine_datapath_tb;
     logic clk = 1'b0;
     always #1 clk = ~clk;
 
+    logic q8views_mode = 1'b0;
     logic rst_n = 1'b0;
     logic run_clear = 1'b0;
     wire clear_done;
@@ -167,6 +168,7 @@ module engine_datapath_tb;
     logic [31:0] lfsr_q = 32'h7a31_4d29;
     integer cycle_count = 0;
     integer weight_left [0:3];
+    logic [63:0] weight_address [0:3];
     logic [3:0] weight_active = 4'd0;
     integer hist_k_left = 0;
     integer hist_v_left = 0;
@@ -187,6 +189,8 @@ module engine_datapath_tb;
         weight_axi_rlast = 4'd0;
         weight_axi_rvalid = 4'd0;
         for (port_index = 0; port_index < 4; port_index = port_index + 1) begin
+            if (q8views_mode) weight_axi_rdata[port_index*128 +: 128] = installed_memory_word(weight_address[port_index]);
+            if (installed_inject_error && debug_stage == `ENGINE_STAGE_DOWN_RESID) weight_axi_rresp[port_index*2 +: 2] = 2'b10;
             weight_axi_rvalid[port_index] = weight_active[port_index] &&
                 (lfsr_q[port_index] || lfsr_q[port_index + 8]);
             weight_axi_rlast[port_index] = weight_active[port_index] &&
@@ -230,12 +234,14 @@ module engine_datapath_tb;
             for (lane = 0; lane < 4; lane = lane + 1) begin
                 if (weight_axi_arvalid[lane] && weight_axi_arready[lane]) begin
                     weight_active[lane] <= 1'b1;
+                    weight_address[lane] <= 64'(weight_axi_araddr[lane*ADDR_W +: ADDR_W]);
                     weight_left[lane] <= weight_axi_arlen[lane*8 +: 8] + 1;
                     assert(weight_axi_arsize[lane*3 +: 3] == 3'd4);
                     assert(weight_axi_arburst[lane*2 +: 2] == 2'b01);
                 end
                 if (weight_axi_rvalid[lane] && weight_axi_rready[lane]) begin
                     assert(weight_left[lane] > 0);
+                    weight_address[lane] <= weight_address[lane]+16;
                     assert(weight_axi_rlast[lane] ==
                            (weight_left[lane] == 1));
                     if (weight_left[lane] == 1) begin
@@ -330,7 +336,7 @@ module engine_datapath_tb;
             @(negedge clk);
             model_spec_layer_wr_layer = layer_index;
             model_spec_layer_wr_word = word_index;
-            model_spec_layer_wr_data = 64'h0100_0000 +
+            model_spec_layer_wr_data = q8views_mode ? installed_layer_address(integer'(layer_index),integer'(word_index)) : 64'h0100_0000 +
                                     ({58'd0, layer_index} << 24) +
                                     ({61'd0, word_index} << 20);
             model_spec_layer_wr_valid = 1'b1;
@@ -446,14 +452,18 @@ module engine_datapath_tb;
             $fatal(1, "datapath protocol_error");
     end
 
+    `include "installed_q8.vh"
+
     integer layer_index;
     integer word_index;
     integer clear_deadline;
     initial begin
+        q8views_mode = $test$plusargs("q8views");
         repeat (8) @(posedge clk);
         rst_n = 1'b1;
         repeat (4) @(posedge clk);
 
+        if (q8views_mode) begin run_installed_q8(); $finish; end
         send_model_spec_begin();
         for (layer_index = 0; layer_index < 28; layer_index = layer_index + 1)
             for (word_index = 0; word_index < 8; word_index = word_index + 1)

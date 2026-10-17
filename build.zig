@@ -50,6 +50,8 @@ pub fn build(b: *std.Build) void {
     const install_penzai = b.addInstallArtifact(host_exe, .{});
     b.step("install-penzai", "Install the host penzai CLI").dependOn(&install_penzai.step);
     addPenzaiBackendLib(b, target, optimize, host_shared, host_link, llama_config);
+    if (llama_config.enabled)
+        addBoardQ8(b, target, optimize, host_options, host_shared, host_link, llama_config, host_c.?);
 
     const kr260_target = kr260Target(b);
     const device_options = createBuildOptions(b, false, "");
@@ -87,7 +89,9 @@ fn addVerificationSteps(b: *std.Build) void {
 
     const generated_tables = addGeneratedTableVerification(b);
     const scratch_recipes = addScratchExperimentRecipes(b);
-    const projection_recipes = addScratchProjectionRecipes(b);
+    const projection_recipes = addRunnerRecipes(b, "scratch-projection-recipes", "fpga/verify/sim/experiments/scratch_projection/recipes.zig");
+    const ffn_recipes = addRunnerRecipes(b, "scratch-ffn-recipes", "fpga/verify/sim/experiments/scratch_ffn/recipes.zig");
+    const installed_recipes = addRunnerRecipes(b, "installed-q8-recipes", "fpga/verify/sim/integration/installed_q8/recipes.zig");
     const lint = b.step("lint-rtl", "Lint the closed production RTL source set");
     const simulation = b.step("test-rtl", "Run all current-engine RTL simulations");
     const synthesis = b.step("synth-rtl", "Map the production RTL and enforce resource invariants");
@@ -102,6 +106,10 @@ fn addVerificationSteps(b: *std.Build) void {
             run.addFileArg(scratch_recipes);
         if (std.mem.eql(u8, suite.name, "scratch-projection"))
             run.addFileArg(projection_recipes);
+        if (std.mem.eql(u8, suite.name, "scratch-ffn"))
+            run.addFileArg(ffn_recipes);
+        if (std.mem.eql(u8, suite.name, "installed-q8"))
+            run.addFileArg(installed_recipes);
         const focused = b.step(b.fmt("verify-{s}", .{suite.name}), suite.description);
         focused.dependOn(&run.step);
 
@@ -144,22 +152,24 @@ fn addScratchExperimentRecipes(b: *std.Build) std.Build.LazyPath {
     return b.addRunArtifact(generator).captureStdOut(.{});
 }
 
-fn addScratchProjectionRecipes(b: *std.Build) std.Build.LazyPath {
+fn addRunnerRecipes(b: *std.Build, name: []const u8, source: []const u8) std.Build.LazyPath {
+    const shared = createSharedModule(b, b.graph.host, .Debug);
     const runner = b.createModule(.{
         .root_source_file = b.path("host/engine/runner.zig"),
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    runner.addImport("shared", createSharedModule(b, b.graph.host, .Debug));
+    runner.addImport("shared", shared);
     const generator = b.addExecutable(.{
-        .name = "scratch-projection-recipes",
+        .name = name,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("fpga/verify/sim/experiments/scratch_projection/recipes.zig"),
+            .root_source_file = b.path(source),
             .target = b.graph.host,
             .optimize = .Debug,
         }),
     });
     generator.root_module.addImport("runner", runner);
+    generator.root_module.addImport("shared", shared);
     return b.addRunArtifact(generator).captureStdOut(.{});
 }
 
@@ -347,6 +357,31 @@ fn addPenzai(
         .name = "penzai",
         .root_module = host_mod,
     });
+}
+
+fn addBoardQ8(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    build_options: *std.Build.Module,
+    shared: *std.Build.Module,
+    link: *std.Build.Module,
+    llama_config: LlamaConfig,
+    c_mod: *std.Build.Module,
+) void {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("host/board_q8.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    addHostImports(mod, build_options, shared, link);
+    addLlamaSupport(b, mod, llama_config, c_mod);
+    addHostExtraModules(b, mod, target, optimize, shared, link, llama_config);
+    const exe = b.addExecutable(.{ .name = "penzai-board-q8", .root_module = mod });
+    const install = b.addInstallArtifact(exe, .{});
+    b.step("install-board-q8", "Install the separate Q8 layout board diagnostic (requires llama)").dependOn(&install.step);
 }
 
 fn addPenzaid(
@@ -547,6 +582,8 @@ fn addTests(
     const llama_test_step = b.step("test-host-llama", "Run only the llama driver and backend unit tests");
     addHostTest(b, test_step, llama_test_step, "host/run.zig", target, optimize, build_options, shared, link, llama_config, c_mod, true);
     addBackendTest(b, test_step, llama_test_step, target, optimize, shared, link, llama_config);
+    if (llama_config.enabled)
+        addHostTest(b, test_step, llama_test_step, "host/board_q8.zig", target, optimize, build_options, shared, link, llama_config, c_mod, true);
 }
 
 fn addDeviceServiceTest(

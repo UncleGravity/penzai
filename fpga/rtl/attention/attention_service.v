@@ -15,6 +15,7 @@ module attention_service (
     input  wire [3:0]    cmd_token_count,
     input  wire [7:0]    cmd_token_mask,
     input  wire [5:0]    cmd_q_heads,
+    input  wire [8:0]    cmd_q8_dest_base,
     input  wire [16:0]   cmd_history_len,
     input  wire [31:0]   cmd_scale,
     input  wire [63:0]   cmd_layer_kv_base,
@@ -125,6 +126,7 @@ module attention_service (
     reg [7:0] status_q;
     reg [16:0] history_len_q;
     reg [63:0] layer_kv_base_q;
+    reg [8:0] q8_dest_base_q;
     reg q_started_q;
     reg join_started_q;
     reg k_mover_started_q;
@@ -152,11 +154,15 @@ module attention_service (
 
     wire [17:0] command_total =
         {1'b0, cmd_history_len} + {14'd0, cmd_token_count};
+    // Supported heads contain 128 values, or four Q8 blocks, each.
+    wire [9:0] command_q8_end = {1'b0, cmd_q8_dest_base} +
+                                {2'd0, cmd_q_heads, 2'd0};
     wire command_ok = (cmd_token_count >= 4'd1) &&
                       (cmd_token_count <= 4'd8) &&
                       (cmd_token_mask == prefix_mask8(cmd_token_count)) &&
                       ((cmd_q_heads == 6'd16) ||
                        (cmd_q_heads == 6'd32)) &&
+                      (command_q8_end <= 10'd512) &&
                       (command_total <= 18'd65536) &&
                       (cmd_layer_kv_base[3:0] == 4'd0);
 
@@ -207,6 +213,10 @@ module attention_service (
     wire [3:0] flash_out_beat;
     wire flash_out_group_last;
     wire flash_out_last;
+    wire [8:0] q8_relative_addr;
+    wire [9:0] q8_address = {1'b0, q8_dest_base_q} +
+                            {1'b0, q8_relative_addr};
+    assign q8_wr_addr = q8_address[8:0];
 
     flash_groups8 u_flash_groups (
         .clk(clk), .rst_n(rst_n), .clear(child_abort),
@@ -246,7 +256,7 @@ module attention_service (
         .in_head(flash_out_head), .in_beat(flash_out_beat),
         .in_group_last(flash_out_group_last), .in_last(flash_out_last),
         .q8_wr_valid(q8_wr_valid), .q8_wr_ready(q8_wr_ready),
-        .q8_wr_wave(q8_wr_wave), .q8_wr_addr(q8_wr_addr),
+        .q8_wr_wave(q8_wr_wave), .q8_wr_addr(q8_relative_addr),
         .q8_wr_lane_mask(q8_wr_lane_mask), .q8_wr_data(q8_wr_data),
         .leaf_q8_cfg_valid(leaf_q8_cfg_valid),
         .leaf_q8_cfg_ready(leaf_q8_cfg_ready),
@@ -439,6 +449,7 @@ module attention_service (
             status_q <= 8'd0;
             history_len_q <= 17'd0;
             layer_kv_base_q <= 64'd0;
+            q8_dest_base_q <= 9'd0;
             cmd_token_count_q <= 4'd0;
             q_started_q <= 1'b0;
             join_started_q <= 1'b0;
@@ -479,6 +490,7 @@ module attention_service (
                         status_q <= command_ok ? 8'd0 : STATUS_BAD_CMD;
                         history_len_q <= cmd_history_len;
                         layer_kv_base_q <= cmd_layer_kv_base;
+                        q8_dest_base_q <= cmd_q8_dest_base;
                         cmd_token_count_q <= cmd_token_count;
                         q_started_q <= 1'b0;
                         join_started_q <= 1'b0;
@@ -536,6 +548,8 @@ module attention_service (
 
 `ifndef SYNTHESIS
     always @(posedge clk) begin
+        if (rst_n && !clear && q8_wr_valid && q8_address >= 10'd512)
+            $fatal(1, " attention_service Q8 write outside arena");
         if (rst_n && query_rsp_fire && (query_outstanding_q == 5'd0) &&
             !query_req_fire)
             $fatal(1, " attention_service stale Query response count");

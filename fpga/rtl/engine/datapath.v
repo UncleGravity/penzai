@@ -254,6 +254,8 @@ module engine_datapath #(
     wire [5:0] gemm_req_layer;
     wire [3:0] gemm_req_token_count;
     wire [7:0] gemm_req_lane_mask;
+    wire [8:0] gemm_req_q8_source_base;
+    wire [8:0] gemm_req_q8_dest_base;
     wire [63:0] gemm_req_addr0;
     wire [63:0] gemm_req_addr1;
     wire [63:0] gemm_req_addr2;
@@ -277,6 +279,7 @@ module engine_datapath #(
     wire [5:0] flash_req_layer;
     wire [3:0] flash_req_token_count;
     wire [7:0] flash_req_lane_mask;
+    wire [8:0] flash_req_q8_dest_base;
     wire [5:0] flash_req_q_heads;
     wire [3:0] flash_req_kv_heads;
     wire [7:0] flash_req_head_dim;
@@ -297,6 +300,7 @@ module engine_datapath #(
     wire [5:0] vector_req_layer;
     wire [3:0] vector_req_token_count;
     wire [7:0] vector_req_lane_mask;
+    wire [8:0] vector_req_q8_dest_base;
     wire [255:0] vector_req_token_ids;
     wire [63:0] vector_req_addr0;
     wire [63:0] vector_req_addr1;
@@ -486,6 +490,8 @@ module engine_datapath #(
         .gemm_req_op(gemm_req_op), .gemm_req_layer(gemm_req_layer),
         .gemm_req_token_count(gemm_req_token_count),
         .gemm_req_lane_mask(gemm_req_lane_mask),
+        .gemm_req_q8_source_base(gemm_req_q8_source_base),
+        .gemm_req_q8_dest_base(gemm_req_q8_dest_base),
         .gemm_req_addr0(gemm_req_addr0), .gemm_req_addr1(gemm_req_addr1),
         .gemm_req_addr2(gemm_req_addr2), .gemm_req_addr3(gemm_req_addr3),
         .gemm_req_hidden_blocks(gemm_req_hidden_blocks),
@@ -506,6 +512,7 @@ module engine_datapath #(
         .flash_req_layer(flash_req_layer),
         .flash_req_token_count(flash_req_token_count),
         .flash_req_lane_mask(flash_req_lane_mask),
+        .flash_req_q8_dest_base(flash_req_q8_dest_base),
         .flash_req_q_heads(flash_req_q_heads),
         .flash_req_kv_heads(flash_req_kv_heads),
         .flash_req_head_dim(flash_req_head_dim),
@@ -524,6 +531,7 @@ module engine_datapath #(
         .vector_req_op(vector_req_op), .vector_req_layer(vector_req_layer),
         .vector_req_token_count(vector_req_token_count),
         .vector_req_lane_mask(vector_req_lane_mask),
+        .vector_req_q8_dest_base(vector_req_q8_dest_base),
         .vector_req_token_ids(vector_req_token_ids),
         .vector_req_addr0(vector_req_addr0),
         .vector_req_addr1(vector_req_addr1),
@@ -556,10 +564,13 @@ module engine_datapath #(
     wire [7:0] attention_done_status;
 
     assign gemm_req_ready = !gemm_owner_q && projection_cmd_ready;
-    assign gemm_done_valid = gemm_owner_q && projection_done_valid;
+    // A reader failure can finish the projection service while its sink is
+    // still draining an accepted arena read. Keep routing responses to that
+    // owner until the sink is idle, before retiring or reusing its scratch.
+    assign gemm_done_valid = gemm_owner_q && projection_done_valid && !sink_busy;
     assign gemm_done_error = projection_done_error;
     assign gemm_done_status = projection_done_status;
-    assign projection_done_ready = gemm_owner_q && gemm_done_ready;
+    assign projection_done_ready = gemm_owner_q && gemm_done_ready && !sink_busy;
 
     assign flash_req_ready = !flash_owner_q && attention_cmd_ready;
     assign flash_done_valid = flash_owner_q && attention_done_valid;
@@ -729,6 +740,7 @@ module engine_datapath #(
     wire [7:0] sink_cfg_token_mask;
     wire [12:0] sink_cfg_hidden_dim;
     wire [14:0] sink_cfg_ffn_dim;
+    wire [8:0] sink_cfg_q8_dest_base;
     wire [5:0] sink_cfg_q_heads;
     wire [3:0] sink_cfg_kv_heads;
     wire [16:0] sink_cfg_position_base;
@@ -832,6 +844,7 @@ module engine_datapath #(
         .v_cmd_op(vector_req_op),
         .v_cmd_token_mask(vector_req_lane_mask),
         .v_cmd_hidden_blocks(vector_req_hidden_blocks),
+        .v_cmd_q8_dest_base(vector_req_q8_dest_base),
         .v_cmd_gamma_addr(vector_req_addr0),
         .v_cmd_epsilon(32'h3586_37bd),
         .v_done_valid(norm_done_valid), .v_done_ready(norm_done_ready),
@@ -863,6 +876,7 @@ module engine_datapath #(
         .s_cfg_token_mask(sink_cfg_token_mask),
         .s_cfg_hidden_dim(sink_cfg_hidden_dim),
         .s_cfg_ffn_dim(sink_cfg_ffn_dim),
+        .s_cfg_q8_dest_base(sink_cfg_q8_dest_base),
         .s_cfg_q_heads(sink_cfg_q_heads),
         .s_cfg_kv_heads(sink_cfg_kv_heads),
         .s_cfg_position_base(sink_cfg_position_base),
@@ -977,7 +991,8 @@ module engine_datapath #(
         .cmd_valid(gemm_req_valid && !gemm_owner_q),
         .cmd_ready(projection_cmd_ready), .cmd_op(gemm_req_op),
         .cmd_token_count(gemm_req_token_count),
-        .cmd_q8_source_base(gemm_req_op == `PROJECTION_OP_DOWN ? 9'd128 : 9'd0),
+        .cmd_q8_source_base(gemm_req_q8_source_base),
+        .cmd_q8_dest_base(gemm_req_q8_dest_base),
         .cmd_token_mask(gemm_req_lane_mask), .cmd_addr0(gemm_req_addr0),
         .cmd_addr1(gemm_req_addr1), .cmd_addr2(gemm_req_addr2),
         .cmd_addr3(gemm_req_addr3),
@@ -1016,6 +1031,7 @@ module engine_datapath #(
         .sink_cfg_token_mask(sink_cfg_token_mask),
         .sink_cfg_hidden_dim(sink_cfg_hidden_dim),
         .sink_cfg_ffn_dim(sink_cfg_ffn_dim),
+        .sink_cfg_q8_dest_base(sink_cfg_q8_dest_base),
         .sink_cfg_q_heads(sink_cfg_q_heads),
         .sink_cfg_kv_heads(sink_cfg_kv_heads),
         .sink_cfg_position_base(sink_cfg_position_base),
@@ -1198,6 +1214,7 @@ module engine_datapath #(
         .cmd_token_count(flash_req_token_count),
         .cmd_token_mask(flash_req_lane_mask),
         .cmd_q_heads(flash_req_q_heads),
+        .cmd_q8_dest_base(flash_req_q8_dest_base),
         .cmd_history_len(flash_req_position_base),
         .cmd_scale(32'h3db5_04f3),
         .cmd_layer_kv_base(flash_req_kv_base),

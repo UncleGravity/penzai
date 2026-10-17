@@ -216,7 +216,7 @@ module penzai_top_tb;
         read_reg(12'h000, value);
         assert(value == 32'hb05a_4000);
         read_reg(12'h004, value);
-        assert(value == 32'h0001_0008);
+        assert(value == 32'h0001_0009);
         read_reg(12'h008, value);
         assert(value == 32'h2fc1_4a79);
         read_reg(12'h00c, value);
@@ -366,7 +366,14 @@ module penzai_top_tb;
         write_reg(12'h010, 32'h0000_0400, 4'hf, 0);
         for (program_index = 0; program_index < 227; program_index = program_index + 1) begin
             write_reg(12'h194, 32'(program_index), 4'hf, 0);
-            write_reg(12'h198, canonical_program_word(program_index, 28), 4'hf, 0);
+            if (program_index == 7) begin
+                // Independent byte writes must preserve the new high Q8 operand.
+                write_reg(12'h198, 32'hffffffff, 4'hf, 0);
+                write_reg(12'h198, canonical_program_word(program_index,28), 4'h1, 0);
+                write_reg(12'h198, canonical_program_word(program_index,28), 4'h2, 0);
+                write_reg(12'h198, canonical_program_word(program_index,28), 4'h4, 0);
+                write_reg(12'h198, canonical_program_word(program_index,28), 4'h8, 0);
+            end else write_reg(12'h198, canonical_program_word(program_index, 28), 4'hf, 0);
             write_reg(12'h010, 32'h0000_1000, 4'hf, 0);
             assert(dut.program_index_q == 9'(program_index));
             assert(dut.program_data_q == canonical_program_word(program_index, 28));

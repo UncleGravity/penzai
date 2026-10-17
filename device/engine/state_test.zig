@@ -8,12 +8,13 @@ const TestModel = struct {
     header: state.ModelInstallHeader,
     layer_storage: [model_spec.max_layers]model_spec.LayerAddresses,
     end_address: u64,
+    shape: state.program.Shape,
 
     fn install(self: *const TestModel) state.ModelInstall {
         return .{
             .header = self.header,
             .layers = self.layer_storage[0..self.header.layer_count],
-            .program = state.program.testing.qwen3(self.header.layer_count) catch unreachable,
+            .program = state.program.testing.qwen3(self.shape) catch unreachable,
         };
     }
 };
@@ -72,6 +73,7 @@ fn makeModel(
         },
         .layer_storage = @splat(zero_layer),
         .end_address = 0,
+        .shape = try state.program.Shape.fromModel(spec),
     };
     for (result.layer_storage[0..spec.layers]) |*layer| {
         layer.* = .{
@@ -322,15 +324,26 @@ test "invalid programs never publish a model and a corrected install owns its co
     const Registry = state.Registry(1, 1);
     var registry = Registry.init();
     const model = try makeModel(model_spec.bonsai_1_7b, .q1_0, 0, 0x1000_0000, 11);
-    const original = model.install();
+    var original = model.install();
+    original.program.words[6] = 0xc000_0008;
+    original.program.words[7] = 0x0060_0009;
+    original.program.words[8] = 11;
     var request = original;
 
     request.program.words[1] = @intFromEnum(state.program.Stage.attention);
     try std.testing.expectError(error.InvalidProgramSequence, registry.install(request));
     try std.testing.expectError(error.ModelSlotEmpty, registry.model(0));
     request = original;
-    request.program.words[1] |= 1 << 14;
+    request.program.words[1] |= 1 << 5;
     try std.testing.expectError(error.InvalidProgramWord, registry.install(request));
+    try std.testing.expectError(error.ModelSlotEmpty, registry.model(0));
+    request = original;
+    request.program.words[7] |= 1 << state.program.source_shift;
+    try std.testing.expectError(error.ProgramUninitializedQ8, registry.install(request));
+    try std.testing.expectError(error.ModelSlotEmpty, registry.model(0));
+    request = original;
+    request.program.words[7] |= 320 << state.program.destination_shift;
+    try std.testing.expectError(error.ProgramScratchOverlap, registry.install(request));
     try std.testing.expectError(error.ModelSlotEmpty, registry.model(0));
     request = original;
     request.program.words[request.program.len] = @intFromEnum(state.program.Stage.nop);

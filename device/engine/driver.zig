@@ -18,7 +18,7 @@ const model_spec = shared.engine.model_spec;
 const rpc = shared.engine.rpc;
 
 pub const expected_id: u32 = 0xB05A_4000;
-pub const expected_version: u32 = 0x0001_0008;
+pub const expected_version: u32 = 0x0001_0009;
 pub const expected_layout_hash: u64 = state.image_layout_hash;
 pub const expected_axi_masters: u32 = 7;
 
@@ -237,7 +237,8 @@ pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
                 model.layers().len != spec.layers or
                 spec.key_head_dim != spec.value_head_dim)
                 return error.InvalidLease;
-            model.program.validate(spec.layers) catch return error.InvalidLease;
+            const shape = engine_program.Shape.fromModel(spec) catch return error.InvalidLease;
+            model.program.validate(shape) catch return error.InvalidLease;
 
             try self.issueModelOp(
                 Ctrl.model_clear,
@@ -1070,7 +1071,7 @@ fn testModel() !state.ModelRecord {
             .weight_format = @intFromEnum(plan.weight_format),
         },
         .layer_storage = plan.layer_storage,
-        .program = try engine_program.testing.qwen3(plan.layer_count),
+        .program = try engine_program.testing.qwen3(try engine_program.Shape.fromModel(plan.spec())),
     };
 }
 
@@ -1130,6 +1131,34 @@ test "inference driver programs every immutable layer word and caches identity" 
     try driver.ensureModel(&model);
     try std.testing.expectEqual(writes, mmio.layer_writes);
     try std.testing.expectEqual(program_writes, mmio.program_writes);
+}
+
+test "driver rejects bad Q8 geometry before install and streams corrected view operands" {
+    const TestDriver = DriverFor(FakeWindow, 64);
+    var mmio = FakeMmio.init();
+    var driver = try TestDriver.initWindow(.{ .mmio = &mmio });
+    var model = try testModel();
+    model.program.words[4] |= 449 << engine_program.destination_shift;
+    try std.testing.expectError(error.InvalidLease, driver.programModel(&model));
+    try std.testing.expectEqual(@as(u32, 0), mmio.layer_writes);
+    try std.testing.expectEqual(@as(u32, 0), mmio.program_writes);
+    try std.testing.expect(!mmio.sealed);
+    model = try testModel();
+    model.program.words[6] = 0xc000_0008;
+    model.program.words[7] = 0x0060_0009;
+    model.program.words[8] = 11;
+    try driver.programModel(&model);
+    try std.testing.expect(mmio.sealed);
+    try std.testing.expectEqualSlices(u32, &.{ 0xc000_0008, 0x0060_0009, 11 }, mmio.program_words[6..9]);
+    try std.testing.expectEqualSlices(u32, model.program.slice(), mmio.program_words[0..mmio.program_writes]);
+}
+
+test "driver refuses hardware with the pre-operand command interface" {
+    const TestDriver = DriverFor(FakeWindow, 64);
+    var mmio = FakeMmio.init();
+    mmio.put("VERSION", 0x0001_0008);
+    try std.testing.expectError(error.BadVersion, TestDriver.initWindow(.{ .mmio = &mmio }));
+    try std.testing.expectEqual(@as(u32, 0), mmio.program_writes);
 }
 
 test "rejected program word invalidates cached model and corrected retry reloads everything" {

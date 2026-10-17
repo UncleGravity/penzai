@@ -17,6 +17,9 @@ module scratch_projection_tb;
     reg [3:0] start_token_count = 1;
     wire [7:0] start_token_mask = 8'((1 << start_token_count) - 1);
     reg [63:0] start_weight_addr = 64'h8000;
+    reg [9:0] start_ffn_blocks = 192;
+    reg [63:0] start_gate_up_addr = 64'h100000, start_down_addr = 64'h200000;
+    reg ffn_mode = 0;
     wire [3:0] debug_state, debug_pc, completed_projections, trace_pc;
     wire [2:0] trace_op;
     wire trace_valid;
@@ -215,16 +218,22 @@ module scratch_projection_tb;
         end
     end
 
-    reg [31:0] recipes [0:111];
+    reg [31:0] recipes [0:255];
     reg [31:0] loaded_program [0:15];
     reg [127:0] golden_norm [0:2][0:1][0:4095];
     reg [1087:0] golden_q8 [0:2][0:1][0:127];
     reg [127:0] golden_residual [0:2][0:1][0:4095];
     reg [31:0] golden_projection [0:2][0:7][0:4095];
+    reg [31:0] golden_gate_projection [0:2][0:7][0:24575];
+    reg [127:0] golden_swiglu [0:2][0:1][0:12287];
+    reg [1087:0] golden_ffn_q8 [0:2][0:1][0:383];
     reg [127:0] expected_r [0:1][0:4095];
     reg [127:0] expected_query [0:1][0:4095];
     reg [1087:0] expected_q8 [0:1][0:511];
     integer rows = 2048, blocks = 64, passes = 2;
+    integer ffn_rows = 6144, ffn_blocks = 192;
+    integer projection_opcode = 4, matrix_k = 2048, matrix_m = 2048;
+    integer ffn_base = 128, normalized_base = 0;
     integer query_base = 0, q8_base = 0, trace_next_pc = 0, trace_count = 0;
     wire [3:0] current_round = completed_projections;
     reg split_mode = 0, projection_active = 0, capture_golden = 0;
@@ -234,14 +243,19 @@ module scratch_projection_tb;
     integer query_writes [0:2], query_reads [0:2], q8_writes [0:2], q8_reads [0:2];
     integer norm_next [0:2][0:1], query_next_write [0:2][0:1], query_next_read [0:2][0:1];
     integer q8_next_write [0:2][0:1], projection_outputs [0:2];
+    integer ffn_next_write [0:2][0:1], swiglu_next [0:2][0:1];
+    integer gate_outputs [0:2], gate_q8_reads [0:2], ffn_q8_writes [0:2];
+    integer live_input_writes [0:2], simultaneous_q8 [0:2];
+    integer peak_live_blocks = 0, peak_q8_address = 0;
 
     // Deterministic nonzero Q1 matrix. Signs depend on absolute row and K
     // coordinate; scales vary by row and128-coordinate packed weight block.
     function automatic bit weight_positive(input integer row, k);
-        weight_positive = (((row*37) ^ (k*19) ^ ((k/32)*7) ^ ((row/16)*13)) % 17) < 8;
+        weight_positive = (((row*37) ^ (k*19) ^ ((k/32)*7) ^ ((row/16)*13) ^
+            (projection_opcode == 6 ? 113 : 0)) % 17) < 8;
     endfunction
     function automatic [15:0] weight_scale(input integer row, kblock);
-        case ((row + kblock) % 3)
+        case ((row + kblock + (projection_opcode == 6 ? 1 : 0)) % 3)
             0: weight_scale = 16'h2000; // 1/128
             1: weight_scale = 16'h2400; // 1/64
             default: weight_scale = 16'h2800; // 1/32
@@ -251,8 +265,8 @@ module scratch_projection_tb;
         integer rowblock, kblock, part, lane, element;
         reg [511:0] value;
         begin
-            rowblock = index / ((rows/128)*5);
-            kblock = (index/5) % (rows/128);
+            rowblock = index / ((matrix_k/128)*5);
+            kblock = (index/5) % (matrix_k/128);
             part = index % 5;
             value = 0;
             for (lane = 0; lane < 16; lane = lane + 1) begin
@@ -272,18 +286,22 @@ module scratch_projection_tb;
     function automatic [31:0] projection_oracle(input integer pass, row, token);
         integer qb, element, dot, quant, a_sig, w_sig, a_exp, w_exp, shift, msb, exponent;
         reg [15:0] a_scale, w_scale;
+        reg [271:0] activation_record;
         reg signed [103:0] accumulator, term;
         reg [103:0] magnitude, normalized;
         reg sign;
         begin
             accumulator = 0;
-            for (qb = 0; qb < blocks; qb = qb + 1) begin
+            for (qb = 0; qb < matrix_k/32; qb = qb + 1) begin
+                activation_record = projection_opcode == 6 ?
+                    golden_ffn_q8[pass][token/4][qb][(token%4)*272 +: 272] :
+                    golden_q8[pass][token/4][qb][(token%4)*272 +: 272];
                 dot = 0;
                 for (element = 0; element < 32; element = element + 1) begin
-                    quant = integer'($signed(golden_q8[pass][token/4][qb][(token%4)*272+element*8 +: 8]));
+                    quant = integer'($signed(activation_record[element*8 +: 8]));
                     dot = dot + (weight_positive(row, qb*32+element) ? quant : -quant);
                 end
-                a_scale = golden_q8[pass][token/4][qb][(token%4)*272+256 +: 16];
+                a_scale = activation_record[256 +: 16];
                 w_scale = weight_scale(row, qb/4);
                 a_sig = integer'(a_scale[9:0]) + (a_scale[14:10] == 0 ? 0 : 1024);
                 w_sig = integer'(w_scale[9:0]) + (w_scale[14:10] == 0 ? 0 : 1024);
@@ -323,8 +341,9 @@ module scratch_projection_tb;
             reader_active <= 0; reader_done <= 0; reader_index <= 0; reader_length <= 0;
         end else begin
             if (read_cmd_valid && read_cmd_ready) begin
-                if (read_cmd_base_addr != start_weight_addr || read_cmd_port_mask != 4'hf ||
-                    integer'(read_cmd_port_beats) != (rows/16)*(rows/128)*5)
+                if (read_cmd_base_addr != (projection_opcode == 5 ? start_gate_up_addr :
+                    projection_opcode == 6 ? start_down_addr : start_weight_addr) || read_cmd_port_mask != 4'hf ||
+                    integer'(read_cmd_port_beats) != (matrix_m/16)*(matrix_k/128)*5)
                     $fatal(1, "packed reader command mismatch");
                 reader_active <= 1; reader_index <= 0; reader_length <= integer'(read_cmd_port_beats);
             end
@@ -356,12 +375,14 @@ module scratch_projection_tb;
                     if (q8_request_count != q8_response_count || r_request_count != r_response_count)
                         $fatal(1, "scratch owner changed with outstanding read responses");
                     projection_active = 0;
+                    projection_opcode = 0;
                     split_mode = trace_op == 2;
                     query_base = integer'(loaded_program[integer'(trace_pc)][14:3]);
                     q8_base = integer'(loaded_program[integer'(trace_pc)+(split_mode ? 1 : 0)][23:15]);
+                    normalized_base = q8_base;
                     trace_next_pc = integer'(trace_pc) + (split_mode ? 2 : 1);
                     last_row_stalls[0] = 0; last_row_stalls[1] = 0;
-                end else if (trace_op == 4) begin
+                end else if (trace_op == 4 || trace_op == 5) begin
                     if (q8_writes[p] != blocks*waves(start_token_mask) ||
                         query_writes[p] != (split_mode ? rows*waves(start_token_mask) : 0) ||
                         query_reads[p] != query_writes[p])
@@ -369,7 +390,30 @@ module scratch_projection_tb;
                     if (integer'(loaded_program[integer'(trace_pc)][23:15]) != q8_base)
                         $fatal(1, "projection source does not match produced Q8 view");
                     projection_active = 1;
+                    projection_opcode = integer'(trace_op);
+                    matrix_k = rows;
+                    matrix_m = trace_op == 5 ? 2*ffn_rows : rows;
+                    if (trace_op == 5) begin
+                        if (!ffn_mode) $fatal(1, "unexpected FFN opcode in O experiment");
+                        ffn_base = integer'(loaded_program[integer'(trace_pc)][11:3]);
+                        if (!(normalized_base+blocks <= ffn_base || ffn_base+ffn_blocks <= normalized_base))
+                            $fatal(1, "overlapping live GateUp input/output admitted");
+                        peak_live_blocks = blocks+ffn_blocks;
+                        if (normalized_base+blocks > peak_q8_address) peak_q8_address = normalized_base+blocks;
+                        if (ffn_base+ffn_blocks > peak_q8_address) peak_q8_address = ffn_base+ffn_blocks;
+                    end
                     trace_next_pc = integer'(trace_pc) + 1;
+                end else if (trace_op == 6) begin
+                    if (!ffn_mode || projection_opcode != 5 ||
+                        gate_outputs[p] != 2*ffn_rows*integer'(start_token_count) ||
+                        ffn_q8_writes[p] != ffn_blocks*waves(start_token_mask) ||
+                        q8_request_count != q8_response_count ||
+                        integer'(loaded_program[integer'(trace_pc)][23:15]) != ffn_base)
+                        $fatal(1, "Down started before GateUp output was complete and drained");
+                    projection_opcode = 6;
+                    q8_base = ffn_base;
+                    matrix_k = ffn_rows; matrix_m = rows;
+                    trace_next_pc = integer'(trace_pc)+1;
                 end else $fatal(1, "unexpected trace opcode");
             end
             if (gamma_req_valid && gamma_req_ready) gamma_requests = gamma_requests + 1;
@@ -381,6 +425,7 @@ module scratch_projection_tb;
             if (r_rd_req_valid && r_rd_req_ready) begin
                 if (p >= passes) $fatal(1, "R read after last pass");
                 if (projection_active) begin
+                    if (projection_opcode == 5) $fatal(1, "GateUp unexpectedly read residual");
                     index = r_residual_reads[p];
                     expected_addr = (index/(16*waves(start_token_mask)))*16 + index%16;
                     expected_wave = (index/16) % waves(start_token_mask);
@@ -426,30 +471,60 @@ module scratch_projection_tb;
                 query_next_read[p][w] = index+1; query_reads[p] = query_reads[p]+1;
             end
             if (q8_wr_valid && q8_wr_ready) begin
-                w = integer'(q8_wr_wave); index = q8_next_write[p][w];
-                if (projection_active || integer'(q8_wr_addr) != q8_base+index || index >= blocks ||
+                w = integer'(q8_wr_wave);
+                index = projection_opcode == 5 ? ffn_next_write[p][w] : q8_next_write[p][w];
+                if ((projection_active && projection_opcode != 5) ||
+                    integer'(q8_wr_addr) != (projection_opcode == 5 ? ffn_base : q8_base)+index ||
+                    index >= (projection_opcode == 5 ? ffn_blocks : blocks) ||
                     q8_wr_lane_mask != (q8_wr_wave ? start_token_mask[7:4] : start_token_mask[3:0]))
-                    $fatal(1, "Q8 overwritten while consumer active or wrong destination");
+                    $fatal(1, "Q8 producer destination/ownership mismatch");
+                if (projection_opcode == 5) begin
+                    if (integer'(q8_wr_addr) >= normalized_base && integer'(q8_wr_addr) < normalized_base+blocks)
+                        $fatal(1, "GateUp overwrote its live normalized input");
+                    if (gate_q8_reads[p] < (2*ffn_rows/16)*blocks*waves(start_token_mask))
+                        live_input_writes[p] = live_input_writes[p]+1;
+                    if (q8_rd_req_valid && q8_rd_req_ready) simultaneous_q8[p] = simultaneous_q8[p]+1;
+                end
                 if (checking_numeric) begin
-                    if (capture_golden) golden_q8[p][w][index] = q8_wr_data;
-                    else if (q8_wr_data !== golden_q8[p][w][index]) $fatal(1, "Q8 numeric mismatch pass=%0d", p);
+                    if (projection_opcode == 5) begin
+                        if (capture_golden) golden_ffn_q8[p][w][index] = q8_wr_data;
+                        else if (q8_wr_data !== golden_ffn_q8[p][w][index]) $fatal(1, "SwiGLU Q8 placement mismatch pass=%0d block=%0d", p,index);
+                    end else begin
+                        if (capture_golden) golden_q8[p][w][index] = q8_wr_data;
+                        else if (q8_wr_data !== golden_q8[p][w][index]) $fatal(1, "Q8 numeric mismatch pass=%0d", p);
+                    end
                 end
                 for (lane = 0; lane < 4; lane = lane + 1) begin
                     if (q8_wr_lane_mask[lane]) begin
                         if (checking_numeric && q8_wr_data[lane*272+256 +: 16] == 0) $fatal(1, "nonzero fixture became zero Q8");
-                        expected_q8[w][q8_base+index][lane*272 +: 272] = q8_wr_data[lane*272 +: 272];
+                        expected_q8[w][integer'(q8_wr_addr)][lane*272 +: 272] = q8_wr_data[lane*272 +: 272];
                     end else if (q8_wr_data[lane*272 +: 272] !== 0) $fatal(1, "inactive Q8 lane nonzero");
                 end
-                q8_next_write[p][w] = index+1; q8_writes[p] = q8_writes[p]+1;
+                if (projection_opcode == 5) begin ffn_next_write[p][w] = index+1; ffn_q8_writes[p] = ffn_q8_writes[p]+1; end
+                else begin q8_next_write[p][w] = index+1; q8_writes[p] = q8_writes[p]+1; end
+            end
+            // The production fused SwiGLU-to-Q8 boundary is compared separately
+            // so quantization cannot conceal FP32 changes when views move.
+            if (ffn_mode && dut.u_sink.leaf_q8_in_valid && dut.u_sink.leaf_q8_in_ready) begin
+                w = integer'(dut.u_sink.wave_q); index = swiglu_next[p][w];
+                if (projection_opcode != 5 || index >= ffn_rows) $fatal(1, "unexpected SwiGLU stream");
+                for (lane = 0; lane < 4; lane = lane+1) if (start_token_mask[w*4+lane] && checking_numeric) begin
+                    if (capture_golden) golden_swiglu[p][w][index][lane*32 +: 32] = dut.u_sink.leaf_q8_in_data[lane*32 +: 32];
+                    else if (dut.u_sink.leaf_q8_in_data[lane*32 +: 32] !== golden_swiglu[p][w][index][lane*32 +: 32])
+                        $fatal(1, "SwiGLU FP32 placement mismatch");
+                end
+                swiglu_next[p][w] = index+1;
             end
             if (q8_rd_req_valid && q8_rd_req_ready) begin
-                index = q8_reads[p];
-                expected_addr = q8_base + (index/waves(start_token_mask))%blocks;
+                index = projection_opcode == 5 ? gate_q8_reads[p] : q8_reads[p];
+                expected_addr = q8_base + (index/waves(start_token_mask))%(matrix_k/32);
                 expected_wave = index%waves(start_token_mask);
                 if (!projection_active || integer'(q8_rd_req_addr) != expected_addr || integer'(q8_rd_req_wave) != expected_wave)
                     $fatal(1, "projection Q8 source/order mismatch pass=%0d got=%0d/%0d expected=%0d/%0d", p, q8_rd_req_addr, q8_rd_req_wave, expected_addr, expected_wave);
                 q8_response_expected[q8_request_count%16] = expected_q8[expected_wave][expected_addr];
-                q8_request_count = q8_request_count+1; q8_reads[p] = q8_reads[p]+1;
+                q8_request_count = q8_request_count+1;
+                if (projection_opcode == 5) gate_q8_reads[p] = gate_q8_reads[p]+1;
+                else q8_reads[p] = q8_reads[p]+1;
             end
             if (q8_rd_rsp_valid && q8_rd_rsp_ready) begin
                 if (q8_response_count >= q8_request_count || q8_rd_rsp_data !== q8_response_expected[q8_response_count%16])
@@ -457,28 +532,31 @@ module scratch_projection_tb;
                 q8_response_count = q8_response_count+1;
             end
             if (dut.sink_proj_valid && dut.sink_proj_ready) begin
-                index = projection_outputs[p];
+                index = projection_opcode == 5 ? gate_outputs[p] : projection_outputs[p];
                 expected_addr = (index/(16*integer'(start_token_count)))*16 + index%16;
                 expected_token = (index/16)%integer'(start_token_count);
                 if (!projection_active || integer'(dut.sink_proj_row) != expected_addr ||
                     integer'(dut.sink_proj_token) != expected_token ||
-                    dut.sink_proj_last != (index+1 == rows*integer'(start_token_count)))
+                    dut.sink_proj_last != (index+1 == matrix_m*integer'(start_token_count)))
                     $fatal(1, "projection output order/frame mismatch");
                 if (checking_numeric) begin
                     if (capture_golden) begin
                         expected_projection_value = projection_oracle(p, expected_addr, expected_token);
-                        golden_projection[p][expected_token][expected_addr] = expected_projection_value;
-                    end else expected_projection_value = golden_projection[p][expected_token][expected_addr];
+                        if (projection_opcode == 5) golden_gate_projection[p][expected_token][expected_addr] = expected_projection_value;
+                        else golden_projection[p][expected_token][expected_addr] = expected_projection_value;
+                    end else expected_projection_value = projection_opcode == 5 ?
+                        golden_gate_projection[p][expected_token][expected_addr] : golden_projection[p][expected_token][expected_addr];
                     if (dut.sink_proj_data_f32 !== expected_projection_value)
                         $fatal(1, "independent projection oracle mismatch pass=%0d row=%0d token=%0d got=%h want=%h", p, expected_addr, expected_token, dut.sink_proj_data_f32, expected_projection_value);
                 end
-                projection_outputs[p] = index+1;
+                if (projection_opcode == 5) gate_outputs[p] = index+1;
+                else projection_outputs[p] = index+1;
             end
             if (r_wr_valid && r_wr_ready) begin
                 index = r_writes[p];
                 expected_addr = (index/(16*waves(start_token_mask)))*16 + index%16;
                 expected_wave = (index/16)%waves(start_token_mask);
-                if (!projection_active || integer'(r_wr_addr) != expected_addr || integer'(r_wr_wave) != expected_wave ||
+                if (!projection_active || projection_opcode == 5 || integer'(r_wr_addr) != expected_addr || integer'(r_wr_wave) != expected_wave ||
                     r_wr_lane_mask != (r_wr_wave ? start_token_mask[7:4] : start_token_mask[3:0]))
                     $fatal(1, "residual write order/view mismatch");
                 if (checking_numeric) begin
@@ -567,6 +645,8 @@ module scratch_projection_tb;
         integer pass, wave;
         begin
             phase = 0; trace_next_pc = 0; trace_count = 0; projection_active = 0;
+            projection_opcode = 0; matrix_k = rows; matrix_m = rows;
+            peak_live_blocks = 0; peak_q8_address = 0;
             gamma_requests = 0; gamma_beats = 0; weight_commands = 0; weight_beats = 0;
             r_request_count = 0; r_response_count = 0; q8_request_count = 0; q8_response_count = 0;
             last_row_stalls[0] = 0; last_row_stalls[1] = 0;
@@ -574,8 +654,11 @@ module scratch_projection_tb;
                 r_norm_reads[pass] = 0; r_residual_reads[pass] = 0; r_writes[pass] = 0;
                 query_writes[pass] = 0; query_reads[pass] = 0; q8_writes[pass] = 0; q8_reads[pass] = 0;
                 projection_outputs[pass] = 0;
+                gate_outputs[pass] = 0; gate_q8_reads[pass] = 0; ffn_q8_writes[pass] = 0;
+                live_input_writes[pass] = 0; simultaneous_q8[pass] = 0;
                 for (wave = 0; wave < 2; wave = wave+1) begin
                     norm_next[pass][wave] = 0; query_next_write[pass][wave] = 0; query_next_read[pass][wave] = 0; q8_next_write[pass][wave] = 0;
+                    ffn_next_write[pass][wave] = 0; swiglu_next[pass][wave] = 0;
                 end
             end
         end
@@ -602,11 +685,17 @@ module scratch_projection_tb;
             while (!start_ready) @(negedge clk);
         end
     endtask
-    integer measured_cycles [0:6];
+    integer measured_cycles [0:15];
     task automatic run_recipe(input integer recipe, input bit golden);
         integer pass, total_query, total_r, held_cycles, changed, changed_q8, wave, block;
+        integer expected_weight_beats, total_live_writes, total_simultaneous, total_ffn_writes, total_gate_reads;
         begin
             passes = recipe >= 5 ? 3 : 2;
+            if (ffn_mode) begin
+                passes = 0;
+                for (pass = 0; pass < 16; pass = pass+1)
+                    if (recipes[recipe*16+pass][2:0] == 6) passes = passes+1;
+            end
             capture_golden = golden; checking_numeric = 1;
             initialize_memory();
             if (!skip_reload) load_recipe(recipe);
@@ -615,16 +704,27 @@ module scratch_projection_tb;
             repeat (3) begin @(negedge clk); if (load_ready) $fatal(1, "busy recipe mutation accepted"); end
             load_valid = 0;
             await_done();
-            if (done_error || done_status != 0 || integer'(completed_projections) != passes || trace_count != passes*2)
+            if (done_error || done_status != 0 || integer'(completed_projections) != passes || trace_count != passes*(ffn_mode ? 3 : 2))
                 $fatal(1, "program completion failed status=%h complete=%0d trace=%0d", done_status, completed_projections, trace_count);
             total_query = 0; total_r = 0;
+            total_live_writes = 0; total_simultaneous = 0; total_ffn_writes = 0; total_gate_reads = 0;
             for (pass = 0; pass < passes; pass = pass+1) begin
                 if (r_norm_reads[pass] != 3*rows*waves(start_token_mask) ||
                     r_residual_reads[pass] != rows*waves(start_token_mask) || r_writes[pass] != rows*waves(start_token_mask) ||
                     q8_writes[pass] != blocks*waves(start_token_mask) ||
-                    q8_reads[pass] != (rows/16)*blocks*waves(start_token_mask) ||
+                    q8_reads[pass] != (rows/16)*(ffn_mode ? ffn_blocks : blocks)*waves(start_token_mask) ||
                     projection_outputs[pass] != rows*integer'(start_token_count) || query_reads[pass] != query_writes[pass])
                     $fatal(1, "per-pass traffic count mismatch pass=%0d norm=%0d residual=%0d/%0d q8=%0d/%0d", pass, r_norm_reads[pass], r_residual_reads[pass], r_writes[pass], q8_writes[pass], q8_reads[pass]);
+                if (ffn_mode && (gate_outputs[pass] != 2*ffn_rows*integer'(start_token_count) ||
+                    gate_q8_reads[pass] != (2*ffn_rows/16)*blocks*waves(start_token_mask) ||
+                    ffn_q8_writes[pass] != ffn_blocks*waves(start_token_mask) ||
+                    swiglu_next[pass][0]+swiglu_next[pass][1] != ffn_rows*waves(start_token_mask) ||
+                    live_input_writes[pass] == 0 || query_writes[pass] != 0))
+                    $fatal(1, "FFN traffic/concurrent live-view mismatch pass=%0d", pass);
+                total_live_writes = total_live_writes+live_input_writes[pass];
+                total_simultaneous = total_simultaneous+simultaneous_q8[pass];
+                total_ffn_writes = total_ffn_writes+ffn_q8_writes[pass];
+                total_gate_reads = total_gate_reads+gate_q8_reads[pass];
                 total_query = total_query + query_writes[pass];
                 total_r = total_r + r_norm_reads[pass] + r_residual_reads[pass];
                 if (pass != 0) begin
@@ -633,10 +733,18 @@ module scratch_projection_tb;
                         for (block = 0; block < blocks; block = block+1)
                             if (golden_q8[pass][wave][block] !== golden_q8[pass-1][wave][block]) changed_q8 = changed_q8+1;
                     if (changed_q8 == 0) $fatal(1, "reused Q8 generation did not change after residual feedback");
+                    if (ffn_mode) begin
+                        changed_q8 = 0;
+                        for (wave = 0; wave < waves(start_token_mask); wave = wave+1)
+                            for (block = 0; block < ffn_blocks; block = block+1)
+                                if (golden_ffn_q8[pass][wave][block] !== golden_ffn_q8[pass-1][wave][block]) changed_q8 = changed_q8+1;
+                        if (changed_q8 == 0) $fatal(1, "reused intermediate Q8 generation did not change");
+                    end
                 end
             end
-            if (gamma_requests != passes || gamma_beats != passes*rows/4 || weight_commands != passes ||
-                weight_beats != passes*(rows/16)*(rows/128)*5 || r_request_count != r_response_count || q8_request_count != q8_response_count)
+            expected_weight_beats = ffn_mode ? passes*((2*ffn_rows/16)*(rows/128)+(rows/16)*(ffn_rows/128))*5 : passes*(rows/16)*(rows/128)*5;
+            if (gamma_requests != passes || gamma_beats != passes*rows/4 || weight_commands != passes*(ffn_mode ? 2 : 1) ||
+                weight_beats != expected_weight_beats || r_request_count != r_response_count || q8_request_count != q8_response_count)
                 $fatal(1, "external transfer counts or outstanding drain mismatch");
             changed = 0;
             for (pass = 0; pass < rows; pass = pass+1)
@@ -647,8 +755,99 @@ module scratch_projection_tb;
             check_memory = 1; @(negedge clk); check_memory = 0;
             // DDR numbers are accepted external gamma/packed-reader payloads;
             // no activation DDR interface exists in this bounded pilot.
-            $display("METRIC recipe=%0d rows=%0d tokens=%0d passes=%0d stalls=%0d cycles=%0d gamma_ddr_bytes=%0d weight_ddr_bytes=%0d intermediate_ddr_bytes=0 R_read_records=%0d R_write_records=%0d Query_writes=%0d Query_reads=%0d Q8_write_records=%0d Q8_read_records=%0d Query_interface_bytes_each=%0d Query_active_bytes_each=%0d projection_outputs=%0d", recipe, rows, start_token_count, passes, stalls, held_cycles, gamma_beats*16, weight_beats*64, total_r, passes*rows*waves(start_token_mask), total_query, total_query, passes*blocks*waves(start_token_mask), q8_request_count, total_query*16, total_query/waves(start_token_mask)*integer'(start_token_count)*4, passes*rows*integer'(start_token_count));
+            $display("METRIC recipe=%0d rows=%0d tokens=%0d passes=%0d stalls=%0d cycles=%0d gamma_ddr_bytes=%0d weight_ddr_bytes=%0d intermediate_ddr_bytes=0 R_read_records=%0d R_write_records=%0d Query_writes=%0d Query_reads=%0d Q8_write_records=%0d Q8_read_records=%0d Query_interface_bytes_each=%0d Query_active_bytes_each=%0d projection_outputs=%0d", recipe, rows, start_token_count, passes, stalls, held_cycles, gamma_beats*16, weight_beats*64, total_r, passes*rows*waves(start_token_mask), total_query, total_query, passes*blocks*waves(start_token_mask)+total_ffn_writes, q8_request_count, total_query*16, total_query/waves(start_token_mask)*integer'(start_token_count)*4, passes*(rows+(ffn_mode ? 2*ffn_rows : 0))*integer'(start_token_count));
+            // Peak views/bytes describe full reserved spans that must coexist
+            // during GateUp, not initialized-byte occupancy or physical RAM
+            // savings. The same fixed 512-block-per-token arena backs every run.
+            if (ffn_mode) $display("FFN_METRIC recipe=%0d hidden=%0d ffn=%0d tokens=%0d passes=%0d stalls=%0d cycles=%0d normalized_q8_writes=%0d intermediate_q8_writes=%0d gateup_q8_reads=%0d down_q8_reads=%0d same_cycle_q8_read_write=%0d writes_while_input_live=%0d peak_q8_live_views=2 peak_q8_live_blocks_per_token=%0d peak_q8_address_exclusive=%0d arena_capacity_blocks_per_token=512 peak_q8_interface_bytes=%0d peak_q8_active_bytes=%0d", recipe,rows,ffn_rows,start_token_count,passes,stalls,held_cycles,passes*blocks*waves(start_token_mask),total_ffn_writes,total_gate_reads,q8_request_count-total_gate_reads,total_simultaneous,total_live_writes,peak_live_blocks,peak_q8_address,peak_live_blocks*waves(start_token_mask)*136,peak_live_blocks*integer'(start_token_count)*34);
             acknowledge();
+        end
+    endtask
+
+    task automatic set_ffn_case(input integer dimension, inner_dimension, count, fixture, input bit delayed);
+        begin
+            set_case(dimension,count,fixture,delayed);
+            ffn_rows = inner_dimension; ffn_blocks = inner_dimension/32;
+            start_ffn_blocks = 10'(ffn_blocks);
+        end
+    endtask
+    task automatic ffn_packer_failures;
+        integer timeout;
+        begin
+            set_ffn_case(2048,6144,1,9,1);
+            run_recipe(0,1);
+            checking_numeric = 0; passes = 1;
+            initialize_memory(); load_recipe(1); launch();
+            timeout = 0;
+            while (!(projection_opcode == 5 && dut.u_sink.leaf_q8_busy && ffn_q8_writes[0] != 0) && timeout < 1000000) begin
+                @(negedge clk); timeout = timeout+1;
+            end
+            if (!dut.u_sink.leaf_q8_busy || projection_opcode != 5) $fatal(1, "clear did not reach GateUp shared packer ownership");
+            clear = 1; @(negedge clk); clear = 0; run_active = 0;
+            repeat (12) begin
+                @(negedge clk);
+                if (done_valid || gamma_req_valid || read_cmd_valid || read_busy || read_done_valid ||
+                    r_rd_req_valid || r_wr_valid || query_wr_valid || q8_wr_valid || q8_rd_req_valid ||
+                    arena_q8_rsp_valid || arena_r_rsp_valid || dut.u_sink.leaf_q8_busy)
+                    $fatal(1, "stale GateUp work or packer ownership after clear");
+            end
+            if (!start_ready) $fatal(1, "FFN clear did not release runner");
+            skip_reload = 1; run_recipe(1,0); skip_reload = 0;
+            $display("PASS FFN clear during shared packer client2 ownership; retained-program retry");
+
+            checking_numeric = 0; initialize_memory(); launch();
+            timeout = 0;
+            while (!(projection_opcode == 5 && dut.u_sink.leaf_q8_busy && read_valid && ffn_q8_writes[0] != 0) && timeout < 1000000) begin
+                @(negedge clk); timeout = timeout+1;
+            end
+            if (!dut.u_sink.leaf_q8_busy || !read_valid || projection_opcode != 5)
+                $fatal(1, "reader error did not reach concurrent GateUp/packer work");
+            read_error = 1; @(negedge clk); read_error = 0;
+            await_done();
+            if (!done_error || done_status != 16'h4010 || completed_projections != 0 ||
+                r_request_count != r_response_count || q8_request_count != q8_response_count ||
+                !dut.sink_cfg_ready || dut.u_sink.leaf_q8_busy)
+                $fatal(1, "GateUp reader error failed to drain shared ownership status=%h",done_status);
+            acknowledge();
+            // This retry uses no global clear and no reload. The next norm must
+            // reacquire the same physical Q8 packer formerly owned by GateUp.
+            skip_reload = 1; run_recipe(1,0); skip_reload = 0;
+            $display("PASS FFN reader error during shared packer client2 ownership; retry without clear");
+        end
+    endtask
+    task automatic run_ffn_suite;
+        begin
+            set_ffn_case(2048,6144,1,1,0);
+            expect_bad();
+            load_recipe(0); load_word(15,32'h80000000); expect_bad();
+            load_recipe(0); load_word(1,32'd5); load_word(2,32'd6); expect_bad();
+            load_recipe(0); load_word(1,32'd5 | (32'd321 << 3)); load_word(2,32'd6 | (32'd321 << 15)); expect_bad();
+            load_recipe(0); load_word(2,32'd6 | (32'd129 << 15)); expect_bad();
+            load_recipe(0); load_word(1,recipes[1] | (32'd1 << 15)); expect_bad();
+            load_recipe(0); load_word(1,recipes[1] | (32'd1 << 12)); expect_bad();
+            load_recipe(0); load_word(2,32'd0); expect_bad();
+            load_recipe(3); load_word(5,32'd6 | (32'd129 << 15)); expect_bad();
+            load_recipe(0); start_ffn_blocks = 0; expect_bad(); start_ffn_blocks = 192;
+            start_gate_up_addr = 64'h100001; expect_bad(); start_gate_up_addr = 64'h100000;
+            start_down_addr = 64'h200001; expect_bad(); start_down_addr = 64'h200000;
+            run_recipe(0,1); run_recipe(1,0); run_recipe(2,0);
+            if (measured_cycles[0] != measured_cycles[1] || measured_cycles[0] != measured_cycles[2])
+                $fatal(1, "FFN endpoint/source relocation changed cycles");
+            $display("FFN_PAIR hidden=2048 ffn=6144 tokens=1 stalls=0 legacy=%0d relocated=%0d boundary=%0d",measured_cycles[0],measured_cycles[1],measured_cycles[2]);
+            set_ffn_case(2048,6144,8,2,0); run_recipe(0,1); run_recipe(1,0);
+            if (measured_cycles[0] != measured_cycles[1]) $fatal(1, "tile8 FFN relocation changed cycles");
+            $display("FFN_PAIR hidden=2048 ffn=6144 tokens=8 stalls=0 legacy=%0d relocated=%0d",measured_cycles[0],measured_cycles[1]);
+            set_ffn_case(2560,9728,5,3,1); run_recipe(0,1); run_recipe(1,0);
+            if (measured_cycles[0] != measured_cycles[1]) $fatal(1, "masked FFN relocation changed cycles");
+            $display("FFN_PAIR hidden=2560 ffn=9728 tokens=5 stalls=1 legacy=%0d relocated=%0d",measured_cycles[0],measured_cycles[1]);
+            set_ffn_case(4096,12288,1,4,0); run_recipe(0,1); run_recipe(1,0);
+            if (measured_cycles[0] != measured_cycles[1]) $fatal(1, "full-capacity FFN relocation changed cycles");
+            $display("FFN_PAIR hidden=4096 ffn=12288 tokens=1 stalls=0 legacy=%0d relocated=%0d",measured_cycles[0],measured_cycles[1]);
+            set_ffn_case(2048,6144,1,5,1); run_recipe(3,1); run_recipe(4,0);
+            if (measured_cycles[3] != measured_cycles[4]) $fatal(1, "repeated FFN relocation changed cycles");
+            $display("FFN_REUSE hidden=2048 ffn=6144 tokens=1 passes=2 stalls=1 legacy=%0d alternating=%0d",measured_cycles[3],measured_cycles[4]);
+            ffn_packer_failures();
+            $display("PASS scratch_ffn: real GateUp/SwiGLU/Q8/Down, both projection oracles, disjoint live spans, exact relocated results, repeated reuse, counters/canaries, invalid overlap, clear/error retry");
         end
     endtask
 
@@ -732,9 +931,11 @@ module scratch_projection_tb;
 
     string recipe_path;
     initial begin
+        ffn_mode = $test$plusargs("ffn");
         if (!$value$plusargs("recipes=%s", recipe_path)) $fatal(1, "missing generated recipes");
-        $readmemh(recipe_path, recipes);
+        $readmemh(recipe_path, recipes,0,ffn_mode ? 79 : 111);
         repeat (4) @(negedge clk); rst_n = 1;
+        if (ffn_mode) begin run_ffn_suite(); $finish; end
         expect_bad();
         load_recipe(0); load_word(15, 32'h80000000); expect_bad();
         load_recipe(0); load_word(3, 32'd4 | (32'd256 << 15)); expect_bad();

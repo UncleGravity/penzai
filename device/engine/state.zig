@@ -11,7 +11,7 @@ pub const model_spec = shared.engine.model_spec;
 pub const command = shared.engine.command;
 pub const program = shared.engine.program;
 
-pub const interface_version: u32 = 0x0001_0008;
+pub const interface_version: u32 = 0x0001_0009;
 pub const image_layout_hash: u64 = 0xc255_c7a5_2fc1_4a79;
 pub const default_model_slots: usize = 4;
 pub const default_session_slots: usize = 64;
@@ -481,7 +481,7 @@ fn validateModelInstall(install_request: ModelInstall) Error!ModelIdentity {
     if (header.layer_count != spec.layers or
         install_request.layers.len != spec.layers)
         return error.InvalidLayerCount;
-    try install_request.program.validate(spec.layers);
+    try install_request.program.validate(try program.Shape.fromModel(spec));
 
     const table = model_spec.ModelAddressTable{
         .spec_id = spec_id,

@@ -33,3 +33,12 @@ verilator --binary --timing --assert -Wall -Wno-fatal \
   "$repo/fpga/rtl/lib/recip.v"
 
 "$out/sim"
+
+verilator --binary --timing --assert -Wall -Wno-fatal \
+  -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-PROCASSINIT \
+  --top-module history_readers_tb --Mdir "$out/history-obj" -o "$out/history-sim" \
+  "$repo/fpga/verify/sim/unit/attention/service/history_readers_tb.sv" \
+  "$repo/fpga/rtl/attention/kv_join8.v" \
+  "$repo/fpga/rtl/io/axi_read128.v"
+
+"$out/history-sim"

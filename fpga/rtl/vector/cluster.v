@@ -17,6 +17,7 @@ module vector_cluster (
     input  wire [3:0]    v_cmd_op,
     input  wire [7:0]    v_cmd_token_mask,
     input  wire [7:0]    v_cmd_hidden_blocks,
+    input  wire [8:0]    v_cmd_q8_dest_base,
     input  wire [63:0]   v_cmd_gamma_addr,
     input  wire [31:0]   v_cmd_epsilon,
     output wire          v_done_valid,
@@ -56,6 +57,7 @@ module vector_cluster (
     input  wire [7:0]    s_cfg_token_mask,
     input  wire [12:0]   s_cfg_hidden_dim,
     input  wire [14:0]   s_cfg_ffn_dim,
+    input  wire [8:0]    s_cfg_q8_dest_base,
     input  wire [5:0]    s_cfg_q_heads,
     input  wire [3:0]    s_cfg_kv_heads,
     input  wire [16:0]   s_cfg_position_base,
@@ -153,6 +155,7 @@ module vector_cluster (
 
     reg [1:0] command_owner_q;
     reg command_collision_q;
+    reg [8:0] vector_q8_dest_base_q;
     (* keep = "true", dont_touch = "true" *) reg clear_vector_q;
     (* keep = "true", dont_touch = "true" *) reg clear_sink_q;
     (* keep = "true", dont_touch = "true" *) reg clear_q8_q;
@@ -196,12 +199,14 @@ module vector_cluster (
         if (!rst_n || clear || abort_run) begin
             command_owner_q <= OWNER_NONE;
             command_collision_q <= 1'b0;
+            vector_q8_dest_base_q <= 9'd0;
         end else begin
             if ((command_owner_q == OWNER_NONE) && v_cmd_valid && s_cfg_valid)
                 command_collision_q <= 1'b1;
-            if (vector_cmd_fire)
+            if (vector_cmd_fire) begin
                 command_owner_q <= OWNER_VEC;
-            else if (sink_cfg_fire)
+                vector_q8_dest_base_q <= v_cmd_q8_dest_base;
+            end else if (sink_cfg_fire)
                 command_owner_q <= OWNER_SINK;
             if ((command_owner_q == OWNER_VEC) && v_done_valid &&
                 v_done_ready)
@@ -225,6 +230,12 @@ module vector_cluster (
     wire [1087:0] v_leaf_out_data;
     wire [7:0] v_leaf_out_status;
     wire v_leaf_out_last;
+    // The arithmetic service emits relative blocks. Placement belongs to the
+    // captured command; the installed-program validator checks the full span.
+    wire [8:0] vector_q8_relative_addr;
+    wire [9:0] vector_q8_address = {1'b0, vector_q8_dest_base_q} +
+                                  {1'b0, vector_q8_relative_addr};
+    assign v_q8_wr_addr = vector_q8_address[8:0];
 
     (* keep_hierarchy = "yes" *)  vector_service u_vector (
         .clk(clk), .rst_n(rst_n), .clear(clear_vector_q),
@@ -253,7 +264,7 @@ module vector_cluster (
         .fp32_wr_addr(), .fp32_wr_lane_mask(), .fp32_wr_data(),
         .r_rd_rsp_error(v_r_rd_rsp_error), .q8_wr_valid(v_q8_wr_valid),
         .q8_wr_ready(v_q8_wr_ready), .q8_wr_wave(v_q8_wr_wave),
-        .q8_wr_addr(v_q8_wr_addr), .q8_wr_lane_mask(v_q8_wr_lane_mask),
+        .q8_wr_addr(vector_q8_relative_addr), .q8_wr_lane_mask(v_q8_wr_lane_mask),
         .q8_wr_data(v_q8_wr_data), .leaf_q8_cfg_valid(v_leaf_cfg_valid),
         .leaf_q8_cfg_ready(v_leaf_cfg_ready),
         .leaf_q8_cfg_rows(v_leaf_cfg_rows),
@@ -288,6 +299,7 @@ module vector_cluster (
         .cfg_ready(sink_cfg_ready_core), .cfg_mode(s_cfg_mode),
         .cfg_token_mask(s_cfg_token_mask),
         .cfg_hidden_dim(s_cfg_hidden_dim), .cfg_ffn_dim(s_cfg_ffn_dim),
+        .cfg_q8_dest_base(s_cfg_q8_dest_base),
         .cfg_q_heads(s_cfg_q_heads), .cfg_kv_heads(s_cfg_kv_heads),
         .cfg_position_base(s_cfg_position_base),
         .cfg_epsilon(s_cfg_epsilon),
@@ -383,6 +395,13 @@ module vector_cluster (
         .c2_out_status(a_leaf_q8_out_status),
         .c2_out_last(a_leaf_q8_out_last), .c2_abort(a_leaf_q8_abort)
     );
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && !local_clear_active && v_q8_wr_valid &&
+            vector_q8_address >= 10'd512)
+            $fatal(1, " vector_cluster normalized Q8 write outside arena");
+    end
+`endif
 endmodule
 
 `default_nettype wire

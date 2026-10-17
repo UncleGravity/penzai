@@ -241,6 +241,14 @@ pub const suites = [_]Suite{
         .runner = .{ .shell = .{ .path = "fpga/verify/sim/integration/datapath/run.sh" } },
     },
     .{
+        .name = "installed-q8",
+        .description = "Run complete host-authored programs with relocated Q8 views through the production datapath",
+        .kind = .simulation,
+        .tier = .extended,
+        .source_policy = .production_closure,
+        .runner = .{ .shell = .{ .path = "fpga/verify/sim/integration/installed_q8/run.sh" } },
+    },
+    .{
         .name = "register-interface",
         .description = "Simulate the production AXI-Lite wrapper",
         .kind = .simulation,
@@ -263,6 +271,14 @@ pub const suites = [_]Suite{
         .tier = .extended,
         .source_policy = .script_checked,
         .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/scratch_projection/run.sh" } },
+    },
+    .{
+        .name = "scratch-ffn",
+        .description = "Simulate a real feed-forward block with two live runner-selected Q8 views",
+        .kind = .simulation,
+        .tier = .extended,
+        .source_policy = .script_checked,
+        .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/scratch_ffn/run.sh" } },
     },
 
     .{

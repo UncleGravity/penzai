@@ -6,8 +6,9 @@
 // head is buffered, then Q/K are normalized in FP32 and rotated through the
 // single shared RoPE leaf. Q is written to Query as FP32; K and V are written
 // to NewKV as IEEE binary16. No raw-K model-wide arena exists. Gate/Up
-// results occupy Q8 blocks 128..511 so they cannot alias the normalized
-// projection input in blocks 0..127 while the GEMM is still consuming it.
+// results use a captured Q8 destination view. The command owner checks that it
+// cannot alias the projection input while GEMM is still consuming that input.
+// Production callers keep the original destination at Q8 block 128.
 
 `default_nettype none
 
@@ -22,6 +23,7 @@ module projection_sink (
     input  wire [7:0]    cfg_token_mask,
     input  wire [12:0]   cfg_hidden_dim,
     input  wire [14:0]   cfg_ffn_dim,
+    input  wire [8:0]    cfg_q8_dest_base,
     input  wire [5:0]    cfg_q_heads,
     input  wire [3:0]    cfg_kv_heads,
     input  wire [16:0]   cfg_position_base,
@@ -130,7 +132,6 @@ module projection_sink (
     localparam [1:0] MODE_GATE_UP = 2'd1;
     localparam [1:0] MODE_O_DELTA = 2'd2;
     localparam [1:0] MODE_DOWN_DELTA = 2'd3;
-    localparam [8:0] Q8_FFN_BASE = 9'd128;
     localparam [14:0] Q8_FFN_BLOCK_LIMIT = 15'd384;
 
     localparam [4:0] ST_IDLE        = 5'd0;
@@ -171,6 +172,7 @@ module projection_sink (
     reg [7:0] token_mask_q;
     reg [12:0] hidden_dim_q;
     reg [14:0] ffn_dim_q;
+    reg [8:0] q8_dest_base_q;
     reg [5:0] q_heads_q;
     reg [16:0] position_base_q;
     reg [31:0] epsilon_q;
@@ -312,11 +314,15 @@ module projection_sink (
                       (({1'b0, cfg_position_base} +
                         {14'd0, last_active_token(cfg_token_mask)} +
                         18'd1) <= 18'd65536);
+    wire [15:0] cfg_q8_dest_end = {7'd0, cfg_q8_dest_base} +
+                                 ({1'b0, cfg_ffn_dim} >> 5);
+    wire cfg_q8_dest_ok = (cfg_mode != MODE_GATE_UP) ||
+                          (cfg_q8_dest_end <= 16'd512);
     wire cfg_mode_ok = (cfg_mode == MODE_QKV) ? cfg_qkv_ok :
                        ((cfg_mode == MODE_GATE_UP) ||
                         (cfg_mode == MODE_O_DELTA) ||
                         (cfg_mode == MODE_DOWN_DELTA));
-    wire cfg_shape_ok = cfg_common_ok && cfg_mode_ok;
+    wire cfg_shape_ok = cfg_common_ok && cfg_mode_ok && cfg_q8_dest_ok;
 
     assign cfg_ready = rst_n && !clear && !abort_run &&
                        (state_q == ST_IDLE);
@@ -734,7 +740,9 @@ module projection_sink (
     assign q8_wr_valid = !clear && (state_q == ST_GATE_Q8_RUN) &&
                          leaf_q8_out_valid;
     assign q8_wr_wave = wave_q;
-    assign q8_wr_addr = Q8_FFN_BASE + gate_tile_block_q;
+    wire [9:0] q8_wr_addr_ext = {1'b0, q8_dest_base_q} +
+                                 {1'b0, gate_tile_block_q};
+    assign q8_wr_addr = q8_wr_addr_ext[8:0];
     assign q8_wr_lane_mask = current_lane_mask;
     assign q8_wr_data = leaf_q8_out_data;
 
@@ -814,6 +822,7 @@ module projection_sink (
             token_mask_q <= 8'd0;
             hidden_dim_q <= 13'd0;
             ffn_dim_q <= 15'd0;
+            q8_dest_base_q <= 9'd0;
             q_heads_q <= 6'd0;
             position_base_q <= 17'd0;
             epsilon_q <= 32'd0;
@@ -964,6 +973,7 @@ module projection_sink (
                         token_mask_q <= cfg_token_mask;
                         hidden_dim_q <= cfg_hidden_dim;
                         ffn_dim_q <= cfg_ffn_dim;
+                        q8_dest_base_q <= cfg_q8_dest_base;
                         q_heads_q <= cfg_q_heads;
                         position_base_q <= cfg_position_base;
                         epsilon_q <= cfg_epsilon;
@@ -1351,7 +1361,7 @@ module projection_sink (
             ((cfg_ffn_dim >> 5) > Q8_FFN_BLOCK_LIMIT))
             $fatal(1, " projection_sink FFN Q8 partition overflow");
         if (rst_n && !clear && q8_wr_valid &&
-            ({1'b0, q8_wr_addr} >= 10'd512))
+            (q8_wr_addr_ext >= 10'd512))
             $fatal(1, " projection_sink Q8 write outside arena");
     end
 `endif

@@ -3,7 +3,7 @@
 # Unlisted bits in read-only registers read zero. CTRL command bits are W1P.
 
 0x000 ID                      ro 0xB05A4000 accelerator identifier
-0x004 VERSION                 ro 0x00010008 exact engine interface version
+0x004 VERSION                 ro 0x00010009 exact engine interface version
 0x008 LAYOUT_HASH_LO          ro 0x2FC14A79 low half of canonical v5 layout hash
 0x00C LAYOUT_HASH_HI          ro 0xC255C7A5 high half of canonical v5 layout hash
 0x010 CTRL                    wo 0x00000000 bits 0..5 model_spec-clear/begin/layer/seal/execute/run-clear; bits 6..11 ACK events; bit 12 program-write
@@ -87,4 +87,4 @@
 
 0x190 MODEL_PROGRAM_COUNT     rw 0x00000000 recorded command count 1..512 captured with model begin
 0x194 MODEL_PROGRAM_INDEX     rw 0x00000000 sequential recorded command index 0..511
-0x198 MODEL_PROGRAM_DATA      rw 0x00000000 opcode bits 4:0 and layer bits 13:8; all other bits zero
+0x198 MODEL_PROGRAM_DATA      rw 0x00000000 opcode bits 4:0, layer bits 13:8, Q8 source bits 22:14, Q8 destination bits 31:23; bits 7:5 zero
