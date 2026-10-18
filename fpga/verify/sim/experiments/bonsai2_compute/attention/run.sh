@@ -15,6 +15,7 @@ mkdir -p "$work"
   "$repo/fpga/rtl/attention/fp_axpy8.v" "$repo/fpga/rtl/attention/flash_softmax.v" \
   "$repo/fpga/rtl/lib/exp.v" "$repo/fpga/rtl/lib/interp.v" "$repo/fpga/rtl/lib/fadd.v" \
   "$repo/fpga/rtl/lib/fmul.v" "$repo/fpga/rtl/lib/cvt.v" "$repo/fpga/rtl/lib/reduce.v" \
+  "$repo/fpga/rtl/lib/reduce32_folded.v" \
   "$repo/fpga/rtl/lib/recip.v" "$here/tb.cpp" > "$work/verilate.log" 2>&1 || { cat "$work/verilate.log" >&2; exit 1; }
 make -C "$work/obj" -f Vbonsai2_attention.mk -j4 CXX="${CXX:-clang++}" LINK="${CXX:-clang++}" \
   > "$work/build.log" 2>&1 || { cat "$work/build.log" >&2; exit 1; }

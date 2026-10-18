@@ -96,7 +96,8 @@ module bonsai2_attention256 (
     assign output_beat=out_count[4:0];
     assign output_last=out_count+12'd1==q_extent;
     flash_kernel #(.HEAD_DIM_MAX(256),.MAX_HEADS(8),.MAX_HEAD_KV(2),
-        .MAX_TOKENS(8),.MAX_SLOTS(64),.LANES(8),.TILE8_HEAD8_LAYOUT(1)) kernel (
+        .MAX_TOKENS(8),.MAX_SLOTS(64),.LANES(8),.TILE8_HEAD8_LAYOUT(1),
+        .FOLD_QK_REDUCTION32(1)) kernel (
         .clk(clk),.rst_n(kernel_reset),.start(enabled && state==START),
         .head_dim_q(16'd256),.head_dim_v(16'd256),.n_heads(16'd8),.n_head_kv(16'd2),
         .head_ratio(16'd4),.n_kv(total_q),.n_tokens({12'b0,tokens_q}),.scale(32'h3d800000),

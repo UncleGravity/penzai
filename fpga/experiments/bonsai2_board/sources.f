@@ -57,5 +57,6 @@ fpga/rtl/attention/fp_dot.v
 fpga/rtl/attention/fp_axpy8.v
 fpga/rtl/attention/flash_softmax.v
 fpga/rtl/lib/reduce.v
+fpga/rtl/lib/reduce32_folded.v
 fpga/rtl/lib/recip.v
 fpga/rtl/vector/rope4.v

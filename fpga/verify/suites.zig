@@ -417,6 +417,22 @@ pub const suites = [_]Suite{
         .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/bonsai2_compute/attention256/run.sh" } },
     },
     .{
+        .name = "bonsai2-attention-reduction",
+        .description = "Check exact folded 32-input reduction, cadence and cancellation",
+        .kind = .simulation,
+        .tier = .extended,
+        .source_policy = .script_checked,
+        .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/bonsai2_compute/attention_fold/reducer/run.sh" } },
+    },
+    .{
+        .name = "bonsai2-attention-fold",
+        .description = "Compare folded attention with the frozen parallel tree (requires real captures), including sparse masks",
+        .kind = .simulation,
+        .tier = .extended,
+        .source_policy = .script_checked,
+        .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/bonsai2_compute/attention_fold/run.sh" } },
+    },
+    .{
         .name = "bonsai2-rope64",
         .description = "Check partial64-dimension RoPE and untouched tail channels",
         .kind = .simulation,

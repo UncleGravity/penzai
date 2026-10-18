@@ -40,7 +40,11 @@ module flash_kernel #(
     // {head,beat}. The token engine uses head/beat/token Q load order to avoid
     // a transpose buffer or repeated arena reads. When disabled, the input
     // stream order is token/head/beat.
-    parameter integer TILE8_LANE4_Q_ORDER = 0
+    parameter integer TILE8_LANE4_Q_ORDER = 0,
+    // Opt-in for a fixed 256-dimensional Q/K/V service only. Its 32 dot beats
+    // per head permit a shared exact-order reducer. Generic/runtime-width
+    // attention keeps the original fully pipelined tree by default.
+    parameter integer FOLD_QK_REDUCTION32 = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -95,6 +99,8 @@ module flash_kernel #(
     reg        wide_heads_r;
     wire [15:0] qbeats = head_dim_q_r >> LSH;
     wire [15:0] vbeats = head_dim_v_r >> LSH;
+    wire start_shape_supported = (FOLD_QK_REDUCTION32 == 0) ||
+        (head_dim_q == 16'd256 && head_dim_v == 16'd256);
 
     // ---- resident / pooled storage (indexed [head*MAXB + beat], MAXB a power of 2) ----
     // Lever 2: q/k/v/acc are forced to block RAM (synchronous read below) so they stop
@@ -255,9 +261,47 @@ module flash_kernel #(
             assign tree_in[g*32 +: 32] = (g < qbeats) ? dot_parts[g] : 32'd0;
         end
     endgenerate
-    wire tree_v;  wire [31:0] tree_sum;
-    reduce #(.MANT_W(FMT_FP32_MANT), .N(MAXB)) u_tree (.clk(clk), .rst_n(rst_n), .valid_in(tree_fire),
-        .in(tree_in), .valid_out(tree_v), .sum(tree_sum));
+    wire tree_v, tree_ready;
+    wire [31:0] tree_sum;
+    generate
+        if (FOLD_QK_REDUCTION32 != 0) begin : g_folded_tree
+            reduce32_folded u_tree (
+                .clk(clk), .rst_n(rst_n), .valid_in(tree_fire), .ready_in(tree_ready),
+                .in(tree_in), .valid_out(tree_v), .sum(tree_sum));
+        end else begin : g_parallel_tree
+            assign tree_ready = 1'b1;
+            reduce #(.MANT_W(FMT_FP32_MANT), .N(MAXB)) u_tree (
+                .clk(clk), .rst_n(rst_n), .valid_in(tree_fire),
+                .in(tree_in), .valid_out(tree_v), .sum(tree_sum));
+        end
+    endgenerate
+
+`ifndef SYNTHESIS
+    generate
+        if (FOLD_QK_REDUCTION32 != 0) begin : g_folded_contract
+            // qbeats=32 gives one tree_fire per 32 dot results, including sparse
+            // masks. Score metadata follows valid pulses, not a fixed latency.
+            reg [5:0] cycles_since_tree;
+            initial begin
+                if (HEAD_DIM_MAX != 256 || LANES != 8)
+                    $fatal(1, "Folded reduction requires HEAD_DIM_MAX=256, LANES=8");
+            end
+            always @(posedge clk) begin
+                if (!rst_n) cycles_since_tree <= 6'd32;
+                else begin
+                    if (state == S_IDLE && start && !start_shape_supported)
+                        $fatal(1, "Folded attention requires fixed Q/K/V dimension 256");
+                    if (tree_fire) begin
+                        if (!tree_ready || cycles_since_tree < 6'd32)
+                            $fatal(1, "Folded attention reduction admission/cadence violation");
+                        cycles_since_tree <= 6'd1;
+                    end else if (cycles_since_tree < 6'd32)
+                        cycles_since_tree <= cycles_since_tree + 1'b1;
+                end
+            end
+        end
+    endgenerate
+`endif
 
     // ---- score = dot*scale + mask ----
     wire smul_v; wire [31:0] smul_out;
@@ -362,7 +406,7 @@ module flash_kernel #(
             soft_fire <= 1'b0;
             tree_pending <= 1'b0;
             case (state)
-                S_IDLE: if (start) begin
+                S_IDLE: if (start && start_shape_supported) begin
                     head_dim_q_r <= head_dim_q;
                     head_dim_v_r <= head_dim_v;
                     n_heads_r <= n_heads;
@@ -625,7 +669,7 @@ module flash_kernel #(
         end
     end
 
-    wire _unused = &{1'b0, soft_grew, dot_v, smul_v, sadd_v, tree_v,
+    wire _unused = &{1'b0, soft_grew, dot_v, smul_v, sadd_v, tree_v, tree_ready,
         q_tlast, k_tlast, v_tlast, mask_tlast, q_tkeep, k_tkeep, v_tkeep, mask_tkeep};
 
 `ifdef FORMAL
