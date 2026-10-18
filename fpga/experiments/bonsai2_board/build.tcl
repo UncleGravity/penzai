@@ -19,6 +19,31 @@ set metrics [dict create top bonsai2_top part $part board $board intent $intent 
 proc textfile {path value} {set f [open $path w];puts $f $value;close $f}
 proc save_metrics {} {global outdir metrics;set f [open [file join $outdir metrics.tsv] w];puts $f "key\tvalue";dict for {k v} $metrics {puts $f "$k\t$v"};close $f}
 proc count_check {report key} {if {![regexp [format {checking[[:space:]]+%s[[:space:]]+\(([0-9]+)\)} $key] $report -> value]} {error "missing timing check $key"};return $value}
+proc early_timing_hook {stage} {
+    global outdir
+    set path [file join $outdir ${stage}_reports.tcl]
+    set f [open $path w]
+    puts $f {# Diagnostic estimates only; final routed signoff remains authoritative.}
+    puts $f [list set b2_diag_prefix [file join $outdir $stage]]
+    puts $f {
+set b2_diag_status [open ${b2_diag_prefix}_report_status.txt w]
+foreach {b2_diag_label b2_diag_command} [list \
+    summary [list report_timing_summary -delay_type min_max -max_paths 5 -report_unconstrained \
+        -file ${b2_diag_prefix}_timing_summary.rpt] \
+    setup [list report_timing -delay_type max -max_paths 10 -unique_pins \
+        -path_type full_clock_expanded -file ${b2_diag_prefix}_setup_paths.rpt]] {
+    if {[catch {eval $b2_diag_command} b2_diag_error]} {
+        puts $b2_diag_status "$b2_diag_label ERROR: $b2_diag_error"
+        puts "WARNING: Bonsai2 early timing report $b2_diag_label failed: $b2_diag_error"
+    } else {
+        puts $b2_diag_status "$b2_diag_label PASS"
+    }
+}
+close $b2_diag_status
+}
+    close $f
+    return $path
+}
 proc utilization {stage} {
     global outdir metrics
     set report [report_utilization -return_string];textfile [file join $outdir utilization_${stage}.rpt] $report
@@ -195,6 +220,10 @@ add_files -fileset constrs_1 -norecurse $fan_xdc
     set_property STEPS.PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
     set_property STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1]
     set_property STEPS.ROUTE_DESIGN.ARGS.DIRECTIVE Explore [get_runs impl_1]
+    # Hooks run inside the existing implementation process. Absolute paths are
+    # required because Vivado executes that process from its own run directory.
+    set_property STEPS.PLACE_DESIGN.TCL.POST [early_timing_hook post_place] [get_runs impl_1]
+    set_property STEPS.PHYS_OPT_DESIGN.TCL.POST [early_timing_hook post_phys_opt] [get_runs impl_1]
     launch_runs impl_1 -to_step route_design -jobs 4
     wait_on_run impl_1
     if {[get_property PROGRESS [get_runs impl_1]] ne "100%"} {error "implementation failed"}
