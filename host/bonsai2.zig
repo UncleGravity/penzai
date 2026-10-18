@@ -32,10 +32,16 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     try args.appendSlice(init.gpa, &.{ "run", "--context", "512", "--batch", "8", "--ubatch", "8", "--raw-prompt" });
     var supplied = false;
     var verify_reference = false;
+    var prefill_text: ?[]const u8 = null;
     while (iterator.next()) |arg| {
         supplied = true;
         if (std.mem.eql(u8, arg, "--verify-reference")) {
             verify_reference = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--prefill-batches")) {
+            if (prefill_text != null) return error.DuplicatePrefillBatches;
+            prefill_text = iterator.next() orelse return error.MissingPrefillBatches;
             continue;
         }
         try args.append(init.gpa, arg);
@@ -43,12 +49,16 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     if (!supplied) try args.append(init.gpa, "--help");
     const parsed = try cli.parse(args.items);
     if (parsed == .help) {
-        try writer.writeAll("usage: penzai-bonsai2 -m MODEL --device tcp:HOST:PORT --prompt TEXT [--max-tokens N] [--context 512] [--batch 8] [--token-ids] [--verify-reference]\n" ++
-            "Experimental Bonsai2-2B Q2_0 only; requires matching opt-in bitstream/daemon and Prism llama build. Raw text, one sequence, context<=512, batch1..8, greedy winner only. No CPU model fallback.\n");
+        try writer.writeAll("usage: penzai-bonsai2 -m MODEL --device tcp:HOST:PORT --prompt TEXT [--max-tokens N] [--context 512] [--batch 8] [--prefill-batches 8,1,8] [--token-ids] [--verify-reference]\n" ++
+            "Experimental Bonsai2-2B Q2_0 only; requires matching opt-in bitstream/daemon and Prism llama build. Raw text, one sequence, context<=512, batch1..8, greedy winner only. No CPU model fallback.\n" ++
+            "--prefill-batches sets only prompt chunks: each must be 1..batch and their sum must equal the prompt token count (e.g. --prompt-tokens 17). Decoding uses one token per batch.\n");
         return;
     }
     const options = parsed.run;
     if (!options.raw_prompt or options.thinking or options.context == 0 or options.context > 512 or options.batch == 0 or options.batch > 8 or options.ubatch < options.batch or options.max_tokens == 0 or options.metrics == .full) return error.UnsupportedRequest;
+    const prefill_batches: []const u8 = if (prefill_text) |text| try parsePrefillBatches(init.gpa, text, options.batch) else &.{};
+    defer if (prefill_text != null) init.gpa.free(prefill_batches);
+    if (options.prompt_tokens) |n| try validatePrefillTotal(prefill_batches, n);
     var link = try link_mod.TcpLink.connect(init.gpa, init.io, .{ .host = options.endpoint.host, .port = options.endpoint.port });
     defer link.deinit();
     const inspection = try link.bonsai2Inspect();
@@ -108,6 +118,7 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     const needed: usize = @intCast(-needed_raw);
     const prompt_len: usize = options.prompt_tokens orelse @as(u32, @intCast(needed));
     if (prompt_len == 0 or prompt_len + options.max_tokens > options.context) return error.ContextExceeded;
+    try validatePrefillTotal(prefill_batches, prompt_len);
     const tokens = try init.gpa.alloc(i32, @max(needed, prompt_len) + options.max_tokens);
     defer init.gpa.free(tokens);
     if (c.llama_tokenize(vocab, options.prompt.ptr, @intCast(options.prompt.len), tokens.ptr, @intCast(needed), true, false) != -needed_raw) return error.TokenizeFailed;
@@ -116,13 +127,15 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
         for (needed..prompt_len) |i| tokens[i] = tokens[start + (i - needed) % (needed - start)];
     }
     var position: usize = 0;
+    var prefill_index: usize = 0;
     var generated: usize = 0;
     var comparisons: usize = 0;
     var matching_winners: usize = 0;
     var maximum_relative_l2: f64 = 0;
     var maximum_absolute: f64 = 0;
     while (generated < options.max_tokens) {
-        const count = if (position < prompt_len) @min(options.batch, prompt_len - position) else 1;
+        const is_prefill = position < prompt_len;
+        const count = try selectBatch(position, prompt_len, options.batch, prefill_batches, prefill_index);
         const emit = position + count >= prompt_len;
         var batch = c.llama_batch_init(@intCast(count), 0, 1);
         defer c.llama_batch_free(batch);
@@ -146,6 +159,7 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
         }
         if (verify_reference or options.metrics != .none) try writer.print("\nbonsai2_batch position={d} tokens={d} emit={d} wall_ns={d} device_cycles={d} includes_install={d}\n", .{ position, count, @intFromBool(emit), wall_ns, bridge.device_cycles - before_cycles, @intFromBool(position == 0) });
         position += count;
+        if (is_prefill and prefill_batches.len != 0) prefill_index += 1;
         if (cpu_calls != 0 or c.penzai_bonsai2_position(session) != position) return error.ExecutionContract;
         if (!emit) continue;
         var result: c.struct_penzai_graph_result = std.mem.zeroes(c.struct_penzai_graph_result);
@@ -174,6 +188,42 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     }
     try writer.print("\nbonsai2_run=passed generated={d} committed={d} requests={d} device_cycles={d} cpu_graph_calls={d}\n", .{ generated, position, bridge.executions, bridge.device_cycles, cpu_calls });
     if (verify_reference) try writer.print("bonsai2_reference_summary comparisons={d} matching_winners={d} max_relative_l2={e} max_absolute={e} quality_threshold=unset\n", .{ comparisons, matching_winners, maximum_relative_l2, maximum_absolute });
+}
+
+// Qualification-only request shaping. This does not change graph lowering or
+// execution: each selected chunk still passes through the same model session.
+fn parsePrefillBatches(allocator: std.mem.Allocator, text: []const u8, batch_limit: u32) ![]u8 {
+    if (text.len == 0 or batch_limit == 0 or batch_limit > 8) return error.InvalidPrefillBatches;
+    var chunks: std.ArrayList(u8) = .empty;
+    errdefer chunks.deinit(allocator);
+    var total: u32 = 0;
+    var parts = std.mem.splitScalar(u8, text, ',');
+    while (parts.next()) |part| {
+        if (part.len == 0) return error.InvalidPrefillBatches;
+        for (part) |ch| if (ch < '0' or ch > '9') return error.InvalidPrefillBatches;
+        const n = std.fmt.parseInt(u32, part, 10) catch return error.InvalidPrefillBatches;
+        if (n == 0 or n > batch_limit or n > 512 - total) return error.InvalidPrefillBatches;
+        total += n;
+        try chunks.append(allocator, @intCast(n));
+    }
+    return chunks.toOwnedSlice(allocator);
+}
+fn validatePrefillTotal(chunks: []const u8, prompt_len: usize) !void {
+    if (chunks.len == 0) return;
+    var total: usize = 0;
+    for (chunks) |n| total += n;
+    if (total != prompt_len) return error.PrefillBatchTotalMismatch;
+}
+fn selectBatch(position: usize, prompt_len: usize, batch_limit: u32, chunks: []const u8, index: usize) !usize {
+    if (position >= prompt_len) {
+        if (chunks.len != 0 and index != chunks.len) return error.IncompletePrefillBatches;
+        return 1;
+    }
+    if (chunks.len == 0) return @min(batch_limit, prompt_len - position);
+    if (index >= chunks.len) return error.IncompletePrefillBatches;
+    const n = chunks[index];
+    if (n == 0 or n > batch_limit or n > prompt_len - position) return error.InvalidPrefillBatches;
+    return n;
 }
 
 const Comparison = struct { relative_l2: f64, max_absolute: f64, reference_rms: f64, winner: i32 };
@@ -208,6 +258,47 @@ test "logit comparison measures full vector and uses lowest-ID ties" {
     try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 1) / 23), changed.relative_l2, 1e-15);
     std.mem.writeInt(u32, bytes[0..4], 0x7fc00000, .little);
     try std.testing.expectError(error.NonfiniteLogits, compareLogits(&bytes, &values));
+}
+
+test "prefill pattern bounds and exact prompt length" {
+    const a = std.testing.allocator;
+    const pattern = try parsePrefillBatches(a, "8,1,8", 8);
+    defer a.free(pattern);
+    try std.testing.expectEqualSlices(u8, &.{ 8, 1, 8 }, pattern);
+    try validatePrefillTotal(pattern, 17);
+    try std.testing.expectError(error.PrefillBatchTotalMismatch, validatePrefillTotal(pattern, 16));
+    try std.testing.expectError(error.PrefillBatchTotalMismatch, validatePrefillTotal(pattern, 18));
+    for ([_][]const u8{ "", ",1", "1,", "1,,1", "0", "9", "1,9", "-1", "+1", "1 2", " 1", "1_0", "999999999999999999999" }) |text|
+        try std.testing.expectError(error.InvalidPrefillBatches, parsePrefillBatches(a, text, 8));
+    try std.testing.expectError(error.InvalidPrefillBatches, parsePrefillBatches(a, "4,5", 4));
+    try std.testing.expectError(error.InvalidPrefillBatches, parsePrefillBatches(a, "1", 0));
+    try std.testing.expectError(error.InvalidPrefillBatches, parsePrefillBatches(a, "1", 9));
+    const maximum = try parsePrefillBatches(a, ("8," ** 63) ++ "8", 8);
+    defer a.free(maximum);
+    try validatePrefillTotal(maximum, 512);
+    try std.testing.expectError(error.InvalidPrefillBatches, parsePrefillBatches(a, ("8," ** 64) ++ "8", 8));
+}
+
+test "prefill pattern is exhausted before single-token decoding" {
+    const pattern = [_]u8{ 8, 1, 8 };
+    var position: usize = 0;
+    for (pattern, 0..) |expected, index| {
+        const count = try selectBatch(position, 17, 8, &pattern, index);
+        try std.testing.expectEqual(@as(usize, expected), count);
+        try std.testing.expectEqual(index == 2, position + count >= 17);
+        position += count;
+    }
+    try std.testing.expectEqual(@as(usize, 1), try selectBatch(17, 17, 8, &pattern, 3));
+    try std.testing.expectEqual(@as(usize, 1), try selectBatch(18, 17, 8, &pattern, 3));
+    try std.testing.expectError(error.IncompletePrefillBatches, selectBatch(17, 17, 8, &pattern, 2));
+    try std.testing.expectError(error.IncompletePrefillBatches, selectBatch(9, 17, 8, &pattern, 3));
+    try std.testing.expectError(error.InvalidPrefillBatches, selectBatch(10, 17, 8, &pattern, 2));
+    // Omitting the option keeps the existing largest-tile prefill policy.
+    try validatePrefillTotal(&.{}, 17);
+    try std.testing.expectEqual(@as(usize, 8), try selectBatch(0, 17, 8, &.{}, 0));
+    try std.testing.expectEqual(@as(usize, 8), try selectBatch(8, 17, 8, &.{}, 0));
+    try std.testing.expectEqual(@as(usize, 1), try selectBatch(16, 17, 8, &.{}, 0));
+    try std.testing.expectEqual(@as(usize, 1), try selectBatch(17, 17, 8, &.{}, 0));
 }
 
 test {
