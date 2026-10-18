@@ -27,7 +27,8 @@ module bonsai2_gdn_service_sim(
     wire enabled=rst_n&&!clear;
     assign cfg_ready=enabled&&service_ready&&!host_active&&!host_req_valid;
     assign busy=service_busy||host_active;
-    bonsai2_gdn_service service(.cfg_valid(cfg_valid&&cfg_ready),.cfg_ready(service_ready),.busy(service_busy),.*);
+    bonsai2_gdn_service service(.cfg_valid(cfg_valid&&cfg_ready),.cfg_ready(service_ready),.busy(service_busy),
+        .cfg_gates_region(2'b0),.cfg_gates_offset(17'b0),.cfg_gate_head(4'b0),.*);
     wire adapter_ready,adapter_valid,adapter_response_ready;
     wire [31:0] adapter_tag;
     wire [7:0] adapter_status;

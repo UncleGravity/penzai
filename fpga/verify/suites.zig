@@ -377,6 +377,14 @@ pub const suites = [_]Suite{
         .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/bonsai2_compute/gdn_tile/run.sh" } },
     },
     .{
+        .name = "bonsai2-gdn-storage-equivalence",
+        .description = "Compare banked recurrent storage with the historical RTL (requires real carried-state vectors)",
+        .kind = .simulation,
+        .tier = .extended,
+        .source_policy = .script_checked,
+        .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/bonsai2_compute/gdn_tile/equivalence/run.sh" } },
+    },
+    .{
         .name = "bonsai2-gdn-service",
         .description = "Check scratch-backed recurrent state updates",
         .kind = .simulation,
@@ -450,11 +458,19 @@ pub const suites = [_]Suite{
     },
     .{
         .name = "bonsai2-system-services",
-        .description = "Check all thirteen operations through shared scratch and DDR ownership",
+        .description = "Check compute, recurrent and elementwise services through shared scratch",
         .kind = .simulation,
         .tier = .extended,
         .source_policy = .script_checked,
         .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/bonsai2_compute/system_services/run.sh" } },
+    },
+    .{
+        .name = "bonsai2-system-extended",
+        .description = "Check RoPE, embedding, attention and conversion with shared scratch and DDR ownership",
+        .kind = .simulation,
+        .tier = .extended,
+        .source_policy = .script_checked,
+        .runner = .{ .shell = .{ .path = "fpga/verify/sim/experiments/bonsai2_compute/system_extended/run.sh" } },
     },
     .{
         .name = "bonsai2-embedding",

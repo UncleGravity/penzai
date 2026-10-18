@@ -49,7 +49,12 @@ module bonsai2_gdn_tile #(
     reg [LANES*32-1:0] values_q,row_q,prediction,delta,answer;
     reg [LANES*32-1:0] mul_a,mul_b,add_a,add_b;
     reg [127:0] emit_q;
-    (* ram_style="distributed" *) reg [127:0] rows [0:LANES-1][0:31];
+    // Full-width writes into four scalar banks make the physical memory
+    // organization explicit. A variable 32-bit part-select write into a 128-bit
+    // word prevents Vivado from inferring RAM and expands the tile into flops
+    // and feedback muxes. Bank k%4/address k/4 preserves the stream layout and
+    // the existing asynchronous-read/registered-capture timing exactly.
+    wire [127:0] row_read [0:LANES-1];
     (* ram_style="distributed" *) reg [127:0] queries [0:31];
     (* ram_style="distributed" *) reg [127:0] keys [0:31];
     wire enabled=rst_n && !clear;
@@ -88,6 +93,32 @@ module bonsai2_gdn_tile #(
         bad_float(cfg_scale) || cfg_scale[31] || cfg_scale[30:0]==0;
     wire [8:0] state_load_index=load_index-9'd64;
     wire [2:0] load_row=state_load_index[7:5];
+    wire accepted_load=enabled && state==LOAD && input_valid && input_ready &&
+        input_last==(load_index==LAST_INPUT) && !bad_beat(input_data);
+    wire load_state=accepted_load && load_index>=64;
+    wire store_decay=enabled && state==MUL_WAIT && (&mul_valid) &&
+        !bad_values(product,1'b1) && phase==DECAY;
+    wire store_update=enabled && state==ADD_WAIT && (&add_valid) &&
+        !bad_values(sum,1'b1) && phase==UPDATE_ADD;
+    wire [4:0] row_read_address=state==EMIT_READ?emit_beat:key[6:2];
+    wire [4:0] row_write_address=load_state?load_index[4:0]:key[6:2];
+    genvar row,bank;
+    generate for(row=0;row<LANES;row=row+1)begin:state_rows
+        for(bank=0;bank<4;bank=bank+1)begin:scalar_banks
+            localparam [2:0] ROW_INDEX=row[2:0];
+            localparam [1:0] BANK_INDEX=bank[1:0];
+            (* ram_style="distributed" *) reg [31:0] words[0:31];
+            wire load_bank=load_state && load_row==ROW_INDEX;
+            wire update_bank=(store_decay || store_update) && key[1:0]==BANK_INDEX;
+            wire [31:0] write_data=load_bank?input_data[bank*32+:32]:
+                store_decay?product[row*32+:32]:sum[row*32+:32];
+            // No reset on payload RAM. A valid command must overwrite every
+            // word before computation; clear cancels ownership and publication.
+            always @(posedge clk)
+                if(load_bank || update_bank)words[row_write_address]<=write_data;
+            assign row_read[row][bank*32+:32]=words[row_read_address];
+        end
+    end endgenerate
     assign cfg_ready=enabled && state==IDLE;
     assign busy=state!=IDLE;
     assign input_ready=enabled && state==LOAD;
@@ -119,7 +150,6 @@ module bonsai2_gdn_tile #(
                 else begin
                     if(load_index<32)queries[load_index[4:0]]<=input_data;
                     else if(load_index<64)keys[load_index[4:0]]<=input_data;
-                    else for(i=0;i<LANES;i=i+1)if(load_row==i[2:0])rows[i][load_index[4:0]]<=input_data;
                     if(load_index==LAST_INPUT)begin key<=0;state<=READ_ROW;end
                     else load_index<=load_index+1'b1;
                 end
@@ -128,8 +158,8 @@ module bonsai2_gdn_tile #(
                 q_q<=queries[key[6:2]][key[1:0]*32+:32];
                 k_q<=keys[key[6:2]][key[1:0]*32+:32];
                 for(i=0;i<LANES;i=i+1)begin
-                    row_q[i*32+:32]<=rows[i][key[6:2]][key[1:0]*32+:32];
-                    if(phase==DECAY)begin mul_a[i*32+:32]<=rows[i][key[6:2]][key[1:0]*32+:32];mul_b[i*32+:32]<=decay_q;end
+                    row_q[i*32+:32]<=row_read[i][key[1:0]*32+:32];
+                    if(phase==DECAY)begin mul_a[i*32+:32]<=row_read[i][key[1:0]*32+:32];mul_b[i*32+:32]<=decay_q;end
                     else begin mul_a[i*32+:32]<=delta[i*32+:32];mul_b[i*32+:32]<=keys[key[6:2]][key[1:0]*32+:32];end
                 end
                 state<=MUL_ISSUE;
@@ -139,7 +169,7 @@ module bonsai2_gdn_tile #(
                 if(!(&mul_valid) || bad_values(product,1'b1))begin done_status<=ARITHMETIC_ERROR;state<=DONE;end
                 else case(phase)
                     DECAY:begin
-                        for(i=0;i<LANES;i=i+1)begin rows[i][key[6:2]][key[1:0]*32+:32]<=product[i*32+:32];mul_b[i*32+:32]<=k_q;end
+                        for(i=0;i<LANES;i=i+1)mul_b[i*32+:32]<=k_q;
                         row_q<=product;mul_a<=product;phase<=PREDICT;state<=MUL_ISSUE;
                     end
                     PREDICT:begin add_a<=prediction;add_b<=product;phase<=PREDICT_ADD;state<=ADD_ISSUE;end
@@ -163,7 +193,7 @@ module bonsai2_gdn_tile #(
                     end
                     DELTA_SUB:begin mul_a<=sum;for(i=0;i<LANES;i=i+1)mul_b[i*32+:32]<=beta_q;phase<=DELTA_MUL;state<=MUL_ISSUE;end
                     UPDATE_ADD:begin
-                        for(i=0;i<LANES;i=i+1)begin rows[i][key[6:2]][key[1:0]*32+:32]<=sum[i*32+:32];mul_b[i*32+:32]<=q_q;end
+                        for(i=0;i<LANES;i=i+1)mul_b[i*32+:32]<=q_q;
                         mul_a<=sum;phase<=ANSWER_MUL;state<=MUL_ISSUE;
                     end
                     ANSWER_ADD:begin
@@ -174,7 +204,7 @@ module bonsai2_gdn_tile #(
                     default:begin done_status<=ARITHMETIC_ERROR;state<=DONE;end
                 endcase
             end
-            EMIT_READ:begin emit_q<=rows[emit_row[$clog2(LANES)-1:0]][emit_beat];state<=EMIT;end
+            EMIT_READ:begin emit_q<=row_read[emit_row[$clog2(LANES)-1:0]];state<=EMIT;end
             EMIT:if(output_ready)begin
                 if(output_last)state<=DONE;
                 else begin
