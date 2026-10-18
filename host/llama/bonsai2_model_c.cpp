@@ -1,0 +1,45 @@
+#include "bonsai2_model_c.h"
+#include "bonsai2_model.h"
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+namespace bm=penzai::experimental::bonsai2_model;
+namespace bg=penzai::experimental::bonsai2_graph;
+namespace recipes=penzai::experimental::bonsai2::recipes;
+struct penzai_bonsai2_session {
+    penzai_bonsai2_callbacks callbacks;
+    bg::Profile profile;
+    bm::Session session;
+    bool attached=false;
+    static recipes::Asset install(void*user,const char*name,const void*data,size_t bytes,bm::Role role){
+        auto&s=*static_cast<penzai_bonsai2_session*>(user);penzai_bonsai2_asset result{};
+        if(!s.callbacks.install(s.callbacks.user,name,data,bytes,uint32_t(role),&result))throw std::runtime_error("Bonsai2 bridge installation failed");
+        return {result.address,result.bytes};
+    }
+    static void release(void*user,recipes::Asset a)noexcept{auto&s=*static_cast<penzai_bonsai2_session*>(user);s.callbacks.release(s.callbacks.user,{a.address,a.bytes});}
+    static bool execute(void*user,const recipes::Plan&plan,uint32_t position,uint32_t tokens){
+        auto&s=*static_cast<penzai_bonsai2_session*>(user);std::vector<uint8_t>records(plan.commands.size()*128);
+        for(size_t i=0;i<plan.commands.size();++i){auto encoded=plan.commands[i].encode();std::memcpy(records.data()+i*128,encoded.data(),128);}
+        return s.callbacks.execute(s.callbacks.user,records.data(),plan.commands.size(),position,tokens);
+    }
+    static bool read(void*user,recipes::Asset a,size_t offset,void*out,size_t bytes){auto&s=*static_cast<penzai_bonsai2_session*>(user);return s.callbacks.read(s.callbacks.user,{a.address,a.bytes},offset,out,bytes);}
+    penzai_bonsai2_session(const char*path,penzai_bonsai2_callbacks cb):callbacks(cb),profile(path),
+        session(profile,{this,install,release},{this,execute,read}){}
+};
+extern "C" penzai_bonsai2_session*penzai_bonsai2_create(const char*path,const penzai_bonsai2_callbacks*callbacks,char*error,size_t capacity){
+    auto report=[&](const char*message){if(error&&capacity){size_t n=std::min(capacity-1,std::strlen(message));std::memcpy(error,message,n);error[n]=0;}};
+    try{if(!path||!callbacks||!callbacks->install||!callbacks->release||!callbacks->execute||!callbacks->read)throw std::invalid_argument("Bonsai2 callbacks/path missing");
+        auto*result=new penzai_bonsai2_session(path,*callbacks);report("");return result;
+    }catch(const std::exception&e){report(e.what());}catch(...){report("Bonsai2 session creation failed");}return nullptr;
+}
+extern "C" bool penzai_bonsai2_attach(penzai_bonsai2_session*s,llama_context*ctx,uint32_t capacity){
+    if(!s||!ctx||s->attached)return false;
+    if(!penzai_llama_set_graph_executor(ctx,capacity,bm::Session::intercept,&s->session))return false;
+    s->attached=true;
+    return true;
+}
+extern "C" void penzai_bonsai2_destroy(penzai_bonsai2_session*s){delete s;}
+extern "C" const char*penzai_bonsai2_error(const penzai_bonsai2_session*s){return s?s->session.error().c_str():"Bonsai2 null session";}
+extern "C" uint32_t penzai_bonsai2_position(const penzai_bonsai2_session*s){return s?s->session.position():0;}
+extern "C" bool penzai_bonsai2_poisoned(const penzai_bonsai2_session*s){return !s||s->session.poisoned();}

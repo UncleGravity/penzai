@@ -9,6 +9,7 @@ pub const Feature = struct {
     pub const inference: u32 = 1 << 0;
     pub const metrics_summary: u32 = 1 << 1;
     pub const metrics_full: u32 = 1 << 2;
+    pub const bonsai2_commands: u32 = 1 << 3;
 };
 
 pub const Format = struct {

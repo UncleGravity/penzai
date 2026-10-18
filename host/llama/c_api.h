@@ -9,3 +9,7 @@
 #include "ggml-cpu.h"
 #include "ggml-backend-impl.h"
 #include "prompt.h"
+#include "graph_capture.h"
+#include "graph_executor.h"
+
+#include "bonsai2_model_c.h"

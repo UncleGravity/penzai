@@ -102,6 +102,7 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
         .hardware_metrics = parsed.command == .benchmark_hardware,
         .device_label = inference.endpoint.label,
         .exact_tokens = inference.exact_tokens,
+        .frontend = @enumFromInt(@intFromEnum(inference.frontend)),
         .buffers = buffers,
     };
     var link = try link_mod.TcpLink.connect(init.gpa, init.io, .{
@@ -110,7 +111,7 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     });
     defer link.deinit();
     switch (parsed.command) {
-        .verify_logits => try llama.runLogitsCheck(init.gpa, writer, link_mod.Client.init(&link), options),
+        .verify_logits => try llama.runLogitsCheck(init.io, init.gpa, writer, link_mod.Client.init(&link), options),
         .benchmark_hardware => try llama.runPrompt(init.io, init.gpa, writer, link_mod.Client.init(&link), options),
         else => unreachable,
     }

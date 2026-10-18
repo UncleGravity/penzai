@@ -45,13 +45,135 @@ pub fn build(b: *std.Build) void {
     const host_server = createServerModule(b, target, optimize, host_shared, host_runtime);
     const host_link = createHostLinkModule(b, target, optimize, host_shared);
 
+    const bonsai_board_mod = b.createModule(.{
+        .root_source_file = b.path("host/bonsai2_board.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    bonsai_board_mod.addImport("shared", host_shared);
+    bonsai_board_mod.addImport("link", host_link);
+    const bonsai_board = b.addExecutable(.{ .name = "penzai-bonsai2-board", .root_module = bonsai_board_mod });
+    b.step("host-bonsai2-board", "Build the opt-in Bonsai2 board qualification diagnostic").dependOn(&bonsai_board.step);
+    b.step("install-bonsai2-board", "Install the opt-in Bonsai2 board qualification diagnostic").dependOn(&b.addInstallArtifact(bonsai_board, .{}).step);
+    const bonsai_board_test = b.addTest(.{ .root_module = bonsai_board_mod });
+    b.step("test-bonsai2-board", "Validate the board diagnostic command builders").dependOn(&b.addRunArtifact(bonsai_board_test).step);
+
     const host_exe = addPenzai(b, target, optimize, host_options, host_shared, host_link, llama_config, host_c);
     b.installArtifact(host_exe);
     const install_penzai = b.addInstallArtifact(host_exe, .{});
     b.step("install-penzai", "Install the host penzai CLI").dependOn(&install_penzai.step);
     addPenzaiBackendLib(b, target, optimize, host_shared, host_link, llama_config);
-    if (llama_config.enabled)
+    if (llama_config.enabled) {
+        const bonsai_compute = b.addSystemCommand(&.{ "bash", "fpga/verify/sim/experiments/bonsai2_compute/run.sh" });
+        bonsai_compute.addArgs(&.{ model_path, llama_config.src, llama_config.lib });
+        b.step("verify-bonsai2-compute", "Compare real Bonsai 2 RTL norm/FWHT/Q8/projection with CPU (requires Prism llama, -Dmodel and bounded captures)").dependOn(&bonsai_compute.step);
+        const bonsai_throughput = b.addSystemCommand(&.{ "bash", "fpga/verify/sim/experiments/bonsai2_compute/throughput.sh" });
+        bonsai_throughput.addArgs(&.{ model_path, llama_config.src, llama_config.lib });
+        b.step("verify-bonsai2-throughput", "Compare bounded scratch/FWHT alternatives with exact RTL outputs and cycle profiles").dependOn(&bonsai_throughput.step);
+        const bonsai_full_group = b.addSystemCommand(&.{ "bash", "fpga/verify/sim/experiments/bonsai2_compute/full_group/run.sh" });
+        bonsai_full_group.addArgs(&.{ model_path, llama_config.src, llama_config.lib });
+        b.step("verify-bonsai2-full-group", "Check complete four-head Q/K/V/Z projections with real weights and stalled scratch (requires Prism llama, -Dmodel and bounded captures)").dependOn(&bonsai_full_group.step);
+        const bonsai_wide = b.addSystemCommand(&.{ "bash", "fpga/verify/sim/experiments/bonsai2_compute/wide/run.sh" });
+        bonsai_wide.addArgs(&.{ model_path, llama_config.src, llama_config.lib });
+        b.step("verify-bonsai2-wide", "Check full 6144-column FFN-down projections with real model weights").dependOn(&bonsai_wide.step);
+        const bonsai_system_real = b.addSystemCommand(&.{ "bash", "fpga/verify/sim/experiments/bonsai2_compute/system_real/run.sh" });
+        bonsai_system_real.addArgs(&.{ model_path, llama_config.src, llama_config.lib });
+        b.step("verify-bonsai2-system-real", "Replay real model projection inputs and weights through DDR, scratch, Q8 packing and output DMA").dependOn(&bonsai_system_real.step);
+        for ([_]struct { directory: []const u8, name: []const u8 }{
+            .{ .directory = "pack_groups", .name = "pack-groups" },
+            .{ .directory = "layer_recipe", .name = "layer-recipe" },
+            .{ .directory = "model_recipe", .name = "model-recipe" },
+        }) |test_case| {
+            const run = b.addSystemCommand(&.{ "bash", b.fmt("fpga/verify/sim/experiments/bonsai2_compute/{s}/run.sh", .{test_case.directory}) });
+            run.addArgs(&.{ model_path, llama_config.src, llama_config.lib });
+            b.step(b.fmt("verify-bonsai2-{s}", .{test_case.name}), b.fmt("Check actual Bonsai 2 {s} RTL with model fixtures", .{test_case.name})).dependOn(&run.step);
+        }
+        addGgmlReferenceTest(b, target, optimize, llama_config, .{
+            .name = "bonsai2-model",
+            .source = "host/llama/bonsai2_model_test.cpp",
+            .extra_sources = &.{ "host/llama/bonsai2_model.cpp", "host/llama/bonsai2_graph.cpp", "host/llama/graph_capture.cpp", "host/engine/experimental/bonsai2_recipe.cpp" },
+            .with_llama = true,
+            .description = "Validate finite model installation and graph session lifecycle (requires opt-in Prism llama and -Dmodel)",
+            .model = model_path,
+        });
+        addBonsaiHost(b, target, optimize, host_options, host_shared, host_link, llama_config, host_c.?);
         addBoardQ8(b, target, optimize, host_options, host_shared, host_link, llama_config, host_c.?);
+        addGraphDiagnostic(b, target, optimize, host_options, host_shared, host_link, llama_config, host_c.?, model_path);
+        addGraphExecutorTest(b, target, optimize, llama_config, model_path);
+        addGraphPlanTest(b, target, optimize, host_options, host_shared, host_link, llama_config, host_c.?, model_path);
+        addGgmlReferenceTest(b, target, optimize, llama_config, .{
+            .name = "bonsai2-graph",
+            .source = "host/llama/bonsai2_graph_test.cpp",
+            .extra_sources = &.{ "host/llama/bonsai2_graph.cpp", "host/llama/graph_capture.cpp" },
+            .with_llama = true,
+            .description = "Validate the finite Bonsai 2 graph profile and precompute hook without executing a numerical graph (requires opt-in Prism llama and -Dmodel)",
+            .model = model_path,
+        });
+        addGgmlReferenceTest(b, target, optimize, llama_config, .{
+            .name = "gdn-reference",
+            .source = "host/llama/gdn_reference_test.cpp",
+            .description = "Compare a streaming delta-network reference with GGML CPU; no model or device required",
+        });
+        addGgmlReferenceTest(b, target, optimize, llama_config, .{
+            .name = "bonsai2-reference",
+            .source = "host/llama/bonsai2_reference_test.cpp",
+            .description = "Check Bonsai 2 transforms and raw recurrent gates (requires current Prism llama and -Dmodel)",
+            .model = model_path,
+        });
+        addGgmlReferenceTest(b, target, optimize, llama_config, .{
+            .name = "bonsai2-block",
+            .source = "host/llama/bonsai2_block_test.cpp",
+            .extra_sources = &.{ "host/engine/experimental/bonsai2_block.cpp", "host/engine/experimental/bonsai2_precision.cpp", "host/engine/experimental/bonsai2_packed.cpp" },
+            .c_flags = &.{ "-std=c++17", "-ffp-contract=off", "-fno-fast-math" },
+            .with_llama = true,
+            .description = "Compare an explicit-buffer recurrent block with Bonsai 2 CPU execution (requires current Prism llama and -Dmodel)",
+            .model = model_path,
+        });
+        addGgmlReferenceTest(b, target, optimize, llama_config, .{
+            .name = "bonsai2-precision",
+            .source = "host/llama/bonsai2_precision_test.cpp",
+            .extra_sources = &.{ "host/engine/experimental/bonsai2_block.cpp", "host/engine/experimental/bonsai2_precision.cpp", "host/engine/experimental/bonsai2_packed.cpp" },
+            .c_flags = &.{ "-std=c++17", "-ffp-contract=off", "-fno-fast-math" },
+            .with_llama = true,
+            .description = "Measure recurrent-state precision and tiled traffic against Bonsai 2 CPU execution (requires current Prism llama and -Dmodel)",
+            .model = model_path,
+        });
+        addGgmlReferenceTest(b, target, optimize, llama_config, .{
+            .name = "bonsai2-packed",
+            .source = "host/llama/bonsai2_packed_test.cpp",
+            .extra_sources = &.{ "host/engine/experimental/bonsai2_block.cpp", "host/engine/experimental/bonsai2_precision.cpp", "host/engine/experimental/bonsai2_packed.cpp" },
+            .c_flags = &.{ "-std=c++17", "-ffp-contract=off", "-fno-fast-math" },
+            .with_llama = true,
+            .description = "Validate packed recurrent state and executable tile transfers against Bonsai 2 simulation (requires current Prism llama and -Dmodel)",
+            .model = model_path,
+        });
+        addGgmlReferenceTest(b, target, optimize, llama_config, .{
+            .name = "bonsai2-bounded",
+            .source = "host/llama/bonsai2_bounded_test.cpp",
+            .extra_sources = &.{ "host/engine/experimental/bonsai2_block.cpp", "host/engine/experimental/bonsai2_precision.cpp", "host/engine/experimental/bonsai2_packed.cpp", "host/engine/experimental/bonsai2_bounded.cpp" },
+            .c_flags = &.{ "-std=c++17", "-ffp-contract=off", "-fno-fast-math" },
+            .with_llama = true,
+            .description = "Validate constrained scratch and grouped Bonsai 2 block execution (requires current Prism llama and -Dmodel)",
+            .model = model_path,
+        });
+        addGgmlReferenceTest(b, target, optimize, llama_config, .{
+            .name = "bonsai2-scratch-trace",
+            .source = "host/llama/bonsai2_scratch_trace.cpp",
+            .extra_sources = &.{ "host/engine/experimental/bonsai2_block.cpp", "host/engine/experimental/bonsai2_precision.cpp", "host/engine/experimental/bonsai2_packed.cpp", "host/engine/experimental/bonsai2_bounded.cpp", "host/engine/experimental/bonsai2_device.cpp" },
+            .c_flags = &.{ "-std=c++17", "-ffp-contract=off", "-fno-fast-math" },
+            .with_llama = true,
+            .description = "Generate CPU-oracle scratch traces for RTL replay (requires Prism llama, -Dmodel and test-bonsai2-bounded captures)",
+            .model = model_path,
+        });
+        addGgmlReferenceTest(b, target, optimize, llama_config, .{
+            .name = "bonsai2-codec",
+            .source = "host/llama/bonsai2_codec_test.cpp",
+            .extra_sources = &.{ "host/engine/experimental/bonsai2_precision.cpp", "host/engine/experimental/bonsai2_packed.cpp" },
+            .c_flags = &.{ "-std=c++17", "-ffp-contract=off", "-fno-fast-math" },
+            .description = "Check experimental state rounding against GGML and numeric edge cases; no model or device required",
+        });
+    }
 
     const kr260_target = kr260Target(b);
     const device_options = createBuildOptions(b, false, "");
@@ -74,6 +196,21 @@ pub fn build(b: *std.Build) void {
     b.step("device-native", "Build a native penzaid for local TCP smoke tests").dependOn(&native_device_exe.step);
     b.step("install-penzaid-native", "Install a native penzaid for local TCP smoke tests").dependOn(&install_native_device.step);
 
+    // Separate experimental daemon: the normal engine ABI and default builds
+    // remain unchanged. These targets require the Bonsai2 mailbox identity.
+    const bonsai_kr_runtime = createBonsaiRuntimeModule(b, kr260_target, optimize, kr260_shared, kr260_memory);
+    const bonsai_kr_server = createServerModule(b, kr260_target, optimize, kr260_shared, bonsai_kr_runtime);
+    const bonsai_kr = addPenzaid(b, kr260_target, optimize, device_options, kr260_shared, bonsai_kr_runtime, bonsai_kr_server, "penzaid-bonsai2");
+    b.step("device-bonsai2", "Cross-compile the opt-in Bonsai2 mailbox daemon").dependOn(&bonsai_kr.step);
+    b.step("install-penzaid-bonsai2", "Install the opt-in Bonsai2 mailbox daemon").dependOn(&b.addInstallArtifact(bonsai_kr, .{}).step);
+    const bonsai_native_runtime = createBonsaiRuntimeModule(b, target, optimize, host_shared, host_memory);
+    const bonsai_native_server = createServerModule(b, target, optimize, host_shared, bonsai_native_runtime);
+    const bonsai_native = addPenzaid(b, target, optimize, native_device_options, host_shared, bonsai_native_runtime, bonsai_native_server, "penzaid-bonsai2-native");
+    b.step("device-bonsai2-native", "Build the opt-in native Bonsai2 daemon for transport checks").dependOn(&bonsai_native.step);
+    b.step("install-penzaid-bonsai2-native", "Install the opt-in native Bonsai2 daemon").dependOn(&b.addInstallArtifact(bonsai_native, .{}).step);
+    const bonsai_runtime_test = b.addTest(.{ .root_module = bonsai_native_runtime });
+    b.step("test-bonsai2-runtime", "Check the Bonsai2 transport, session ownership and mailbox driver").dependOn(&b.addRunArtifact(bonsai_runtime_test).step);
+
     const all = b.step("all", "Build host, KR260 device, and native device binaries");
     all.dependOn(&host_exe.step);
     all.dependOn(&device_exe.step);
@@ -86,6 +223,32 @@ pub fn build(b: *std.Build) void {
 
 fn addVerificationSteps(b: *std.Build) void {
     validateVerificationRegistry(b);
+
+    const bonsai_device = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    bonsai_device.addCSourceFiles(.{
+        .files = &.{ "host/engine/experimental/bonsai2_device.cpp", "host/engine/experimental/bonsai2_device_test.cpp" },
+        .flags = &.{"-std=c++17"},
+    });
+    const device_test = b.addExecutable(.{ .name = "bonsai2-device-test", .root_module = bonsai_device });
+    b.step("test-bonsai2-device", "Validate the experimental scratch protocol and finite Bonsai 2 capability mapping; no model required").dependOn(&b.addRunArtifact(device_test).step);
+
+    const bonsai_recipe = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    bonsai_recipe.addCSourceFiles(.{
+        .files = &.{ "host/engine/experimental/bonsai2_recipe.cpp", "host/engine/experimental/bonsai2_recipe_test.cpp" },
+        .flags = &.{"-std=c++17"},
+    });
+    const recipe_test = b.addExecutable(.{ .name = "bonsai2-recipe-test", .root_module = bonsai_recipe });
+    b.step("test-bonsai2-recipe", "Validate finite full model recipes, operand bounds and scratch producers; no model required").dependOn(&b.addRunArtifact(recipe_test).step);
 
     const generated_tables = addGeneratedTableVerification(b);
     const scratch_recipes = addScratchExperimentRecipes(b);
@@ -359,6 +522,43 @@ fn addPenzai(
     });
 }
 
+fn addBonsaiHost(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    build_options: *std.Build.Module,
+    shared: *std.Build.Module,
+    link: *std.Build.Module,
+    llama_config: LlamaConfig,
+    c_mod: *std.Build.Module,
+) void {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("host/bonsai2.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    addHostImports(mod, build_options, shared, link);
+    mod.addImport("c", c_mod);
+    mod.addCSourceFiles(.{
+        .files = &.{ "host/llama/bonsai2_model_c.cpp", "host/llama/bonsai2_model.cpp", "host/llama/bonsai2_graph.cpp", "host/llama/graph_capture.cpp", "host/engine/experimental/bonsai2_recipe.cpp" },
+        .flags = &.{"-std=c++17"},
+    });
+    mod.addIncludePath(b.path("host/llama"));
+    mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ llama_config.src, "include" }) });
+    mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ llama_config.src, "ggml", "include" }) });
+    const lib_path = b.pathJoin(&.{ llama_config.lib, "lib" });
+    mod.addLibraryPath(.{ .cwd_relative = lib_path });
+    mod.addRPath(.{ .cwd_relative = lib_path });
+    for ([_][]const u8{ "llama", "ggml", "ggml-base", "ggml-cpu" }) |library| mod.linkSystemLibrary(library, .{});
+    const exe = b.addExecutable(.{ .name = "penzai-bonsai2", .root_module = mod });
+    b.step("host-bonsai2", "Build the opt-in finite Bonsai2 graph-to-device host").dependOn(&exe.step);
+    b.step("install-bonsai2", "Install the opt-in finite Bonsai2 graph-to-device host").dependOn(&b.addInstallArtifact(exe, .{}).step);
+    const test_bonsai = b.addTest(.{ .root_module = mod });
+    b.step("test-bonsai2-host", "Check the Bonsai2 host transport bridge").dependOn(&b.addRunArtifact(test_bonsai).step);
+}
+
 fn addBoardQ8(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -382,6 +582,133 @@ fn addBoardQ8(
     const exe = b.addExecutable(.{ .name = "penzai-board-q8", .root_module = mod });
     const install = b.addInstallArtifact(exe, .{});
     b.step("install-board-q8", "Install the separate Q8 layout board diagnostic (requires llama)").dependOn(&install.step);
+}
+
+fn addGraphDiagnostic(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    build_options: *std.Build.Module,
+    shared: *std.Build.Module,
+    link: *std.Build.Module,
+    llama_config: LlamaConfig,
+    c_mod: *std.Build.Module,
+    model_path: []const u8,
+) void {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("host/graph.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    addHostImports(mod, build_options, shared, link);
+    addLlamaSupport(b, mod, llama_config, c_mod);
+    addHostExtraModules(b, mod, target, optimize, shared, link, llama_config);
+    const exe = b.addExecutable(.{ .name = "penzai-graph", .root_module = mod });
+    const install = b.addInstallArtifact(exe, .{});
+    b.step("install-graph", "Install the experimental GGML graph diagnostic (requires llama)").dependOn(&install.step);
+    const test_graph = b.step("test-graph", "Check real graph lowering and semantic mutations (requires -Dmodel=validated.gguf)");
+    for ([_][]const u8{ "1", "3", "8", "13", "257" }) |count| {
+        const run = b.addRunArtifact(exe);
+        run.addArgs(&.{
+            "capture",         "default",      "-m",        model_path, "--raw-prompt", "--prompt", "hello",
+            "--prompt-tokens", count,          "--context", "512",      "--batch",      "8",        "--ubatch",
+            "8",               "--max-tokens", "8",
+        });
+        test_graph.dependOn(&run.step);
+    }
+}
+
+fn addGraphExecutorTest(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    llama_config: LlamaConfig,
+    model_path: []const u8,
+) void {
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    mod.addCSourceFile(.{
+        .file = b.path("host/llama/graph_executor_test.cpp"),
+        .flags = &.{"-std=c++17"},
+    });
+    mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ llama_config.src, "include" }) });
+    mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ llama_config.src, "ggml", "include" }) });
+    linkLlama(b, mod, llama_config.lib);
+    const exe = b.addExecutable(.{ .name = "graph-executor-test", .root_module = mod });
+    const run = b.addRunArtifact(exe);
+    run.addArg(model_path);
+    b.step("test-graph-executor", "Check real GGML graph interception and lifecycle guards (requires -Dmodel=validated.gguf)").dependOn(&run.step);
+}
+
+fn addGraphPlanTest(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    build_options: *std.Build.Module,
+    shared: *std.Build.Module,
+    link: *std.Build.Module,
+    llama_config: LlamaConfig,
+    c_mod: *std.Build.Module,
+    model_path: []const u8,
+) void {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("host/llama/graph_plan_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    addHostImports(mod, build_options, shared, link);
+    addLlamaSupport(b, mod, llama_config, c_mod);
+    addHostExtraModules(b, mod, target, optimize, shared, link, llama_config);
+    const exe = b.addExecutable(.{ .name = "graph-plan-test", .root_module = mod });
+    const run = b.addRunArtifact(exe);
+    run.addArg(model_path);
+    b.step("test-graph-plan", "Check real precompute graph plans and cache reuse without a device (requires -Dmodel=validated.gguf)").dependOn(&run.step);
+}
+
+fn addGgmlReferenceTest(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    llama_config: LlamaConfig,
+    test_config: struct {
+        name: []const u8,
+        source: []const u8,
+        description: []const u8,
+        model: ?[]const u8 = null,
+        extra_sources: []const []const u8 = &.{},
+        c_flags: []const []const u8 = &.{"-std=c++17"},
+        with_llama: bool = false,
+    },
+) void {
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    mod.addCSourceFile(.{ .file = b.path(test_config.source), .flags = test_config.c_flags });
+    for (test_config.extra_sources) |source| mod.addCSourceFile(.{ .file = b.path(source), .flags = test_config.c_flags });
+    mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ llama_config.src, "ggml", "include" }) });
+    if (test_config.with_llama) {
+        mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ llama_config.src, "include" }) });
+        mod.linkSystemLibrary("llama", .{});
+    }
+    const lib_path = b.pathJoin(&.{ llama_config.lib, "lib" });
+    mod.addLibraryPath(.{ .cwd_relative = lib_path });
+    mod.addRPath(.{ .cwd_relative = lib_path });
+    for ([_][]const u8{ "ggml", "ggml-base", "ggml-cpu" }) |library| mod.linkSystemLibrary(library, .{});
+    const exe = b.addExecutable(.{ .name = b.fmt("{s}-test", .{test_config.name}), .root_module = mod });
+    const run = b.addRunArtifact(exe);
+    if (test_config.model) |model_path| run.addArg(model_path);
+    b.step(b.fmt("test-{s}", .{test_config.name}), test_config.description).dependOn(&run.step);
 }
 
 fn addPenzaid(
@@ -450,6 +777,31 @@ fn createRuntimeModule(
     runtime.addImport("engine", engine);
     runtime.addImport("memory", memory);
     runtime.addImport("engine_regmap", engine_regmap);
+    return runtime;
+}
+
+fn createBonsaiRuntimeModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    shared: *std.Build.Module,
+    memory: *std.Build.Module,
+) *std.Build.Module {
+    const regwin = b.createModule(.{
+        .root_source_file = b.path("device/engine/regwin.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const runtime = b.createModule(.{
+        .root_source_file = b.path("device/bonsai2/runtime.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    runtime.addImport("shared", shared);
+    runtime.addImport("memory", memory);
+    runtime.addImport("regwin", regwin);
     return runtime;
 }
 
@@ -582,8 +934,10 @@ fn addTests(
     const llama_test_step = b.step("test-host-llama", "Run only the llama driver and backend unit tests");
     addHostTest(b, test_step, llama_test_step, "host/run.zig", target, optimize, build_options, shared, link, llama_config, c_mod, true);
     addBackendTest(b, test_step, llama_test_step, target, optimize, shared, link, llama_config);
-    if (llama_config.enabled)
+    if (llama_config.enabled) {
         addHostTest(b, test_step, llama_test_step, "host/board_q8.zig", target, optimize, build_options, shared, link, llama_config, c_mod, true);
+        addHostTest(b, test_step, llama_test_step, "host/llama/graph_plan.zig", target, optimize, build_options, shared, link, llama_config, c_mod, true);
+    }
 }
 
 fn addDeviceServiceTest(
@@ -720,6 +1074,7 @@ fn addLlamaSupport(
 ) void {
     mod.addImport("c", c_mod);
     addChatShim(b, mod, llama_config.src);
+    mod.addCSourceFile(.{ .file = b.path("host/llama/graph_capture.cpp"), .flags = &.{"-std=c++17"} });
     linkLlama(b, mod, llama_config.lib);
 }
 

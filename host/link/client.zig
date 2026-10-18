@@ -6,6 +6,7 @@ const tcp = @import("tcp.zig");
 const capabilities_schema = shared.capabilities;
 const framing = shared.framing;
 const inference_rpc = shared.engine.rpc;
+const bonsai2_rpc = shared.bonsai2;
 const protocol_transport = shared.protocol_transport;
 const wire = shared.wire;
 
@@ -31,6 +32,17 @@ pub const OpTiming = struct {
 pub const AllocResult = struct {
     range: wire.TensorRange,
     timing: OpTiming = .{},
+};
+
+pub const Bonsai2Inspection = struct { limits: bonsai2_rpc.Header, state: bonsai2_rpc.Result };
+pub const Bonsai2Reply = struct {
+    frame: []u8,
+    payload: []const u8,
+    timing: OpTiming,
+    pub fn deinit(self: *Bonsai2Reply, allocator: std.mem.Allocator) void {
+        allocator.free(self.frame);
+        self.* = undefined;
+    }
 };
 
 pub const InferenceReply = struct {
@@ -167,6 +179,7 @@ pub fn Link(comptime Transport: type) type {
         allocator: std.mem.Allocator,
         transport: Transport,
         next_request_id: u64 = 1,
+        bonsai2_verified: bool = false,
 
         pub fn from(
             allocator: std.mem.Allocator,
@@ -358,6 +371,43 @@ pub fn Link(comptime Transport: type) type {
                 break :blk null;
             };
             return .{ .timing = opTiming(response.meta), .result = result };
+        }
+
+        /// Explicitly opt in; protocol v20 alone is never sufficient. This
+        /// feature is deliberately absent from the normal inference vtable.
+        pub fn bonsai2Inspect(self: *Self) LinkError!Bonsai2Inspection {
+            self.bonsai2_verified = false;
+            const report = try self.capabilities();
+            if (report.wire_abi != wire.version or report.feature_mask & bonsai2_rpc.feature == 0 or report.engine.interface_id != bonsai2_rpc.identity or report.engine.interface_version != bonsai2_rpc.interface_version or report.engine.address_record_bytes != bonsai2_rpc.record_len or report.engine.context_tokens_max != 512 or report.engine.token_tile_max != 8) return error.RemoteUnsupportedOp;
+            var header: [bonsai2_rpc.header_len]u8 = undefined;
+            bonsai2_rpc.encodeHeader(.{}, &header) catch unreachable;
+            var reply = try self.bonsai2Raw(.inspect, &header);
+            defer reply.deinit(self.allocator);
+            if (reply.payload.len != bonsai2_rpc.header_len + bonsai2_rpc.result_len) return error.Protocol;
+            const limits = bonsai2_rpc.decodeHeader(reply.payload) catch return error.Protocol;
+            const state = bonsai2_rpc.decodeResult(reply.payload[bonsai2_rpc.header_len..]) catch return error.Protocol;
+            if (limits.record_count != bonsai2_rpc.max_records or limits.relocation_count != bonsai2_rpc.max_relocations or limits.binding_count != bonsai2_rpc.max_bindings or limits.session != state.session or limits.epoch != state.epoch or limits.first_position != state.committed_tokens or limits.token_count != 0) return error.Protocol;
+            self.bonsai2_verified = true;
+            return .{ .limits = limits, .state = state };
+        }
+        pub fn bonsai2(self: *Self, action: bonsai2_rpc.Action, payload: []const u8) LinkError!Bonsai2Reply {
+            if (!self.bonsai2_verified) _ = try self.bonsai2Inspect();
+            _ = bonsai2_rpc.decodeHeader(payload) catch return error.Protocol;
+            if (payload.len > bonsai2_rpc.max_batch_len) return error.Protocol;
+            return self.bonsai2Raw(action, payload) catch |err| {
+                self.bonsai2_verified = false;
+                return err;
+            };
+        }
+        fn bonsai2Raw(self: *Self, action: bonsai2_rpc.Action, payload: []const u8) LinkError!Bonsai2Reply {
+            const request_id = self.nextId();
+            var metadata: [24]u8 = undefined;
+            const n = wire.encodeBonsai2(&metadata, request_id, @intFromEnum(action)) catch return error.Protocol;
+            var response = try self.call(metadata[0..n], payload);
+            errdefer response.deinit(self.allocator);
+            try response.expectOk(request_id);
+            if (response.meta.nbytes != response.payload.len) return error.Protocol;
+            return .{ .frame = response.frame, .payload = response.payload, .timing = opTiming(response.meta) };
         }
 
         fn call(
@@ -602,4 +652,58 @@ test "chunked upload preserves ranges, bytes, and timing" {
             3,
         ),
     );
+}
+
+test "Bonsai opt-in requires advertised identity before sending the new wire tag" {
+    const Mock = struct {
+        mode: u8 = 0,
+        experimental: usize = 0,
+        pub fn call(s: *@This(), a: std.mem.Allocator, b: []const u8) LinkError![]u8 {
+            const f = framing.decode(b) catch return error.Protocol;
+            const req = wire.decodeRequest(f.metadata, f.payload) catch return error.Protocol;
+            var data: [capabilities_schema.encoded_len]u8 = undefined;
+            var n: usize = 0;
+            switch (req) {
+                .capabilities => {
+                    var report: capabilities_schema.Report = .{ .wire_abi = wire.version };
+                    if (s.mode > 0) {
+                        report.feature_mask = bonsai2_rpc.feature;
+                        report.engine = .{ .interface_id = bonsai2_rpc.identity, .interface_version = bonsai2_rpc.interface_version, .address_record_bytes = 128, .context_tokens_max = 512, .token_tile_max = 8 };
+                    }
+                    n = capabilities_schema.encode(report, &data) catch return error.Protocol;
+                },
+                .bonsai2 => |r| {
+                    s.experimental += 1;
+                    if (r.action == 1) {
+                        bonsai2_rpc.encodeHeader(.{ .record_count = bonsai2_rpc.max_records, .relocation_count = bonsai2_rpc.max_relocations, .binding_count = bonsai2_rpc.max_bindings }, &data) catch return error.Protocol;
+                        bonsai2_rpc.encodeResult(.{ .session = 0, .epoch = 0, .committed_tokens = 0, .completed_records = 0 }, data[64..]) catch return error.Protocol;
+                        n = 64 + bonsai2_rpc.result_len;
+                        if (s.mode == 1) data[16] ^= 1;
+                    } else {
+                        bonsai2_rpc.encodeResult(.{ .session = 7, .epoch = 1, .committed_tokens = 8, .completed_records = 2 }, &data) catch return error.Protocol;
+                        n = bonsai2_rpc.result_len;
+                    }
+                },
+                else => return error.Protocol,
+            }
+            var meta: [wire.response_meta_len]u8 = undefined;
+            const m = wire.encodeResponseMeta(&meta, .{ .request_id = req.requestId(), .status = .ok, .nbytes = n }) catch return error.Protocol;
+            const bytes = try a.alloc(u8, framing.encodedLen(m, n) catch return error.Protocol);
+            _ = framing.encode(meta[0..m], data[0..n], bytes) catch return error.Protocol;
+            return bytes;
+        }
+    };
+    var link = Link(Mock).from(std.testing.allocator, .{});
+    try std.testing.expectError(error.RemoteUnsupportedOp, link.bonsai2Inspect());
+    try std.testing.expectEqual(@as(usize, 0), link.transport.experimental);
+    link.transport.mode = 1;
+    try std.testing.expectError(error.Protocol, link.bonsai2Inspect());
+    try std.testing.expect(!link.bonsai2_verified);
+    link.transport.mode = 2;
+    _ = try link.bonsai2Inspect();
+    var h: [bonsai2_rpc.header_len]u8 = undefined;
+    try bonsai2_rpc.encodeHeader(.{ .session = 7, .epoch = 1 }, &h);
+    var reply = try link.bonsai2(.execute, &h);
+    defer reply.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 8), (try bonsai2_rpc.decodeResult(reply.payload)).committed_tokens);
 }

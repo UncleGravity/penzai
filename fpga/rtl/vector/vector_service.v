@@ -214,6 +214,7 @@ module vector_service (
         .cfg_valid(!clear && (state_q == ST_REDUCE_CFG)),
         .cfg_ready(reduce_cfg_ready), .cfg_rows(rows_q),
         .cfg_lane_mask(current_lane_mask), .cfg_epsilon(epsilon_q),
+        .cfg_l2(1'b0),
         .abort_run(child_abort), .busy(reduce_busy),
         .src_req_valid(reduce_src_req_valid),
         .src_req_ready(reduce_src_req_ready),

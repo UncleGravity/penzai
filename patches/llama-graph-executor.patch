@@ -1,0 +1,644 @@
+diff --git a/include/penzai-graph-executor.h b/include/penzai-graph-executor.h
+new file mode 100644
+--- /dev/null
++++ b/include/penzai-graph-executor.h
+@@ -0,0 +1,70 @@
++#ifndef PENZAI_GRAPH_EXECUTOR_H
++#define PENZAI_GRAPH_EXECUTOR_H
++
++#include "llama.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Experimental winner-only executor for a private, append-only llama context.
++// No llama_context_params ABI changes. All calls are synchronous and require
++// the caller to serialize access to the context and callback state.
++struct penzai_graph_request {
++    uint32_t struct_size;
++    uint32_t token_count;
++    struct ggml_cgraph * graph;
++    uint64_t generation;
++    const llama_token * tokens;
++    const llama_pos * positions;
++    uint32_t first_position;
++    uint32_t capacity_tokens;
++    uint32_t output_index; // final token index, or UINT32_MAX for no output
++    uint32_t reserved;
++};
++
++struct penzai_graph_result {
++    uint32_t struct_size;
++    uint32_t committed_tokens;
++    uint32_t flags;
++    llama_token token;
++    float winning_logit; // meaningful only with HAS_WINNER
++};
++
++enum { PENZAI_GRAPH_RESULT_HAS_WINNER = 1u };
++
++// Called after allocation and input population, before any graph computation.
++// graph and tensors are read-only, borrowed until the next decode/reservation.
++// Identical generation means graph topology AND tensor/data addresses remain
++// unchanged; dynamic input contents must still be checked on every invocation.
++// Return 0 only after executing the whole graph and populating result. Any
++// other status permanently fails the context. CPU fallback is never attempted.
++typedef int32_t (*penzai_graph_executor_fn)(
++    void * user_data,
++    const struct penzai_graph_request * request,
++    struct penzai_graph_result * result);
++
++// One-shot registration before any evaluation or public memory export. Requires
++// causal text generation, one sequence, and no adapters/backend samplers. Each
++// decode must contain explicit contiguous positions for sequence 0, 1..8 tokens,
++// and zero outputs or one output at the final token. No reset, state save/load, context
++// sharing or configuration mutation is supported after registration. Destroy
++// and recreate both context and executor session to restart after any failure.
++// The caller owns user_data and keeps it alive through context destruction.
++LLAMA_API bool penzai_llama_set_graph_executor(
++    struct llama_context * ctx,
++    uint32_t capacity_tokens,
++    penzai_graph_executor_fn executor,
++    void * user_data);
++
++// Returns the most recent successful winner; false after a no-output batch. Full-vocabulary logits getters
++// return NULL in this mode; llama_get_sampled_token_ith and greedy sampling may
++// consume the winner. This API does not claim full logits or embeddings exist.
++LLAMA_API bool penzai_llama_get_graph_result(
++    const struct llama_context * ctx,
++    struct penzai_graph_result * result);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -208,6 +208,9 @@
+     cvec(std::make_unique<llama_adapter_cvec>()),
+     loras(std::make_unique<llama_adapter_loras>()),
+     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {
++    if (params.ctx_other != nullptr && params.ctx_other->has_graph_executor()) {
++        throw std::runtime_error("graph-executor contexts cannot share memory");
++    }
+     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
+     //     may need to be backend-dependent
+     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
+@@ -952,6 +955,107 @@
+ 
+ llama_memory_t llama_context::get_memory() const {
+     return memory.get();
++}
++
++llama_memory_t llama_context::export_memory() const {
++    if (reject_graph_executor("memory export")) return nullptr;
++    graph_executor_memory_exported = true;
++    return memory.get();
++}
++
++bool llama_context::reject_graph_executor(const char * operation) const {
++    if (!graph_executor) return false;
++    graph_executor_healthy = false;
++    LLAMA_LOG_ERROR("%s: %s is unsupported for a graph-executor context; recreate the context and device session\n",
++            __func__, operation);
++    return true;
++}
++
++bool llama_context::set_graph_executor(uint32_t capacity, penzai_graph_executor_fn executor, void * user_data) {
++    if (graph_executor || !executor || !memory || model.has_inference_v1() ||
++        graph_executor_memory_exported || has_evaluated_once || n_queued_tokens != 0 ||
++        capacity == 0 || capacity > cparams.n_ctx_seq || cparams.n_seq_max != 1 ||
++        !cparams.causal_attn || cparams.embeddings || cparams.embeddings_nextn ||
++        cparams.pooling_type != LLAMA_POOLING_TYPE_NONE ||
++        cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.ctx_other != nullptr ||
++        !sampling.samplers.empty() || !loras->empty() || opt_ctx != nullptr ||
++        memory->seq_pos_min(0) >= 0 || memory->seq_pos_max(0) >= 0) {
++        return false;
++    }
++    for (bool enabled : cparams.embeddings_layer_inp) if (enabled) return false;
++    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) if (cvec->tensor_for(il)) return false;
++    graph_executor = executor;
++    graph_executor_user_data = user_data;
++    graph_executor_capacity = capacity;
++    graph_executor_result.token = LLAMA_TOKEN_NULL;
++    return true;
++}
++
++bool llama_context::get_graph_result(penzai_graph_result * result) const {
++    if (!graph_executor || !graph_executor_healthy || result == nullptr ||
++        result->struct_size != sizeof(*result) ||
++        graph_executor_result.flags != PENZAI_GRAPH_RESULT_HAS_WINNER) return false;
++    *result = graph_executor_result;
++    return true;
++}
++
++bool llama_context::validate_graph_batch(const llama_batch & batch) {
++    graph_executor_result = {};
++    graph_executor_result.token = LLAMA_TOKEN_NULL;
++    const bool valid = graph_executor_healthy && batch.token != nullptr && batch.embd == nullptr &&
++        batch.pos != nullptr && batch.n_seq_id != nullptr && batch.seq_id != nullptr &&
++        batch.logits != nullptr && batch.n_tokens > 0 && batch.n_tokens <= 8 &&
++        static_cast<uint32_t>(batch.n_tokens) <= cparams.n_batch &&
++        static_cast<uint32_t>(batch.n_tokens) <= cparams.n_ubatch &&
++        static_cast<uint64_t>(graph_executor_committed) + batch.n_tokens <= graph_executor_capacity;
++    if (!valid) { reject_graph_executor("decode request"); return false; }
++    for (int32_t i = 0; i < batch.n_tokens; ++i) {
++        if (batch.token[i] < 0 || static_cast<uint32_t>(batch.token[i]) >= model.vocab.n_tokens() ||
++            batch.pos[i] != static_cast<llama_pos>(graph_executor_committed + i) ||
++            batch.n_seq_id[i] != 1 || batch.seq_id[i] == nullptr || batch.seq_id[i][0] != 0 ||
++            (batch.logits[i] != 0 && (batch.logits[i] != 1 || i != batch.n_tokens - 1))) {
++            reject_graph_executor("decode token, position, sequence, or output policy");
++            return false;
++        }
++    }
++    return true;
++}
++
++bool llama_context::execute_graph(const llama_ubatch & ubatch, ggml_cgraph * graph) {
++    if (!graph_executor_healthy || (abort_callback && abort_callback(abort_callback_data))) {
++        reject_graph_executor("aborted graph execution");
++        return false;
++    }
++    penzai_graph_request request = {};
++    request.struct_size = sizeof(request);
++    request.token_count = ubatch.n_tokens;
++    request.graph = graph;
++    request.generation = graph_executor_generation;
++    request.tokens = ubatch.token;
++    request.positions = ubatch.pos;
++    request.first_position = graph_executor_committed;
++    request.capacity_tokens = graph_executor_capacity;
++    request.output_index = n_outputs == 0 ? UINT32_MAX : ubatch.n_tokens - 1;
++    penzai_graph_result result = {};
++    result.struct_size = sizeof(result);
++    result.token = LLAMA_TOKEN_NULL;
++    int32_t status = -1;
++    try {
++        status = graph_executor(graph_executor_user_data, &request, &result);
++    } catch (...) {
++        // C callbacks must not throw, but never fall back to stale CPU KV data.
++    }
++    const uint32_t expected_flags = n_outputs == 0 ? 0 : PENZAI_GRAPH_RESULT_HAS_WINNER;
++    if (status != 0 || !graph_executor_healthy || result.struct_size != sizeof(result) ||
++        result.committed_tokens != graph_executor_committed + ubatch.n_tokens || result.flags != expected_flags ||
++        (expected_flags && (result.token < 0 || static_cast<uint32_t>(result.token) >= model.vocab.n_tokens() ||
++                            !std::isfinite(result.winning_logit)))) {
++        reject_graph_executor("rejected or invalid graph result");
++        return false;
++    }
++    graph_executor_committed = result.committed_tokens;
++    graph_executor_result = result;
++    return true;
+ }
+ 
+ bool llama_context::memory_update(bool optimize) {
+@@ -1015,6 +1119,7 @@
+ }
+ 
+ float * llama_context::get_logits() {
++    if (graph_executor) return nullptr;
+     output_reorder();
+ 
+     return logits.data;
+@@ -1050,6 +1155,7 @@
+ }
+ 
+ float * llama_context::get_logits_ith(int32_t i) {
++    if (graph_executor) return nullptr;
+     output_reorder();
+ 
+     try {
+@@ -1070,16 +1176,20 @@
+ }
+ 
+ float * llama_context::get_embeddings() {
++    if (graph_executor) return nullptr;
+     output_reorder();
+ 
+     return embd.data;
+ }
+ 
+ llama_token * llama_context::get_sampled_tokens()  const{
++    if (graph_executor) return graph_executor_healthy && graph_executor_result.flags == PENZAI_GRAPH_RESULT_HAS_WINNER
++        ? const_cast<llama_token *>(&graph_executor_result.token) : nullptr;
+     return sampling.sampled.data;
+ }
+ 
+ float * llama_context::get_embeddings_ith(int32_t i) {
++    if (graph_executor) return nullptr;
+     output_reorder();
+ 
+     try {
+@@ -1101,6 +1211,7 @@
+ }
+ 
+ float * llama_context::get_embeddings_seq(llama_seq_id seq_id) {
++    if (graph_executor) return nullptr;
+     auto it = embd_seq.find(seq_id);
+     if (it == embd_seq.end()) {
+         return nullptr;
+@@ -1110,12 +1221,14 @@
+ }
+ 
+ float * llama_context::get_embeddings_nextn() {
++    if (graph_executor) return nullptr;
+     output_reorder();
+ 
+     return embd_nextn.data;
+ }
+ 
+ float * llama_context::get_embeddings_nextn_ith(int32_t i) {
++    if (graph_executor) return nullptr;
+     output_reorder();
+ 
+     try {
+@@ -1146,6 +1259,7 @@
+ }
+ 
+ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
++    if (graph_executor) return nullptr;
+     output_reorder();
+ 
+     GGML_ASSERT(lid < embd_layer_inp.size() && embd_layer_inp[lid].has_data());
+@@ -1154,6 +1268,11 @@
+ }
+ 
+ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
++    if (graph_executor) {
++        if (!graph_executor_healthy || graph_executor_result.flags != PENZAI_GRAPH_RESULT_HAS_WINNER) return LLAMA_TOKEN_NULL;
++        try { return output_resolve_row(idx) == 0 ? graph_executor_result.token : LLAMA_TOKEN_NULL; }
++        catch (...) { return LLAMA_TOKEN_NULL; }
++    }
+     output_reorder();
+ 
+     if (!sampling.sampled.has_data()) {
+@@ -1171,6 +1290,7 @@
+ }
+ 
+ float * llama_context::get_sampled_probs_ith(int32_t idx) {
++    if (graph_executor) return nullptr;
+     output_reorder();
+ 
+     if (!sampling.probs.has_data()) {
+@@ -1190,6 +1310,7 @@
+ }
+ 
+ float * llama_context::get_sampled_logits_ith(int32_t idx) {
++    if (graph_executor) return nullptr;
+     output_reorder();
+ 
+     if (!sampling.logits.has_data()) {
+@@ -1209,6 +1330,7 @@
+ }
+ 
+ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
++    if (graph_executor) return get_sampled_token_ith(idx) == LLAMA_TOKEN_NULL ? nullptr : &graph_executor_result.token;
+     output_reorder();
+ 
+     try {
+@@ -1227,6 +1349,7 @@
+ }
+ 
+ size_t llama_context::get_sampled_candidates_count(int32_t idx) {
++    if (graph_executor) return get_sampled_token_ith(idx) == LLAMA_TOKEN_NULL ? 0 : 1;
+     output_reorder();
+ 
+     if (!sampling.candidates.has_data()) {
+@@ -1246,6 +1369,7 @@
+ }
+ 
+ size_t llama_context::get_sampled_logits_count(int32_t idx) {
++    if (graph_executor) return 0;
+     output_reorder();
+ 
+     if (!sampling.logits.has_data()) {
+@@ -1265,6 +1389,7 @@
+ }
+ 
+ size_t llama_context::get_sampled_probs_count(int32_t idx) {
++    if (graph_executor) return 0;
+     output_reorder();
+ 
+     if (!sampling.probs.has_data()) {
+@@ -1325,6 +1450,7 @@
+ }
+ 
+ void llama_context::set_embeddings(bool value) {
++    if (reject_graph_executor(__func__)) return;
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+     cparams.embeddings = value;
+@@ -1334,6 +1460,7 @@
+ }
+ 
+ void llama_context::set_embeddings_nextn(bool value, bool masked) {
++    if (reject_graph_executor(__func__)) return;
+     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
+ 
+     cparams.embeddings_nextn        = value;
+@@ -1341,6 +1468,7 @@
+ }
+ 
+ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
++    if (reject_graph_executor(__func__)) return;
+     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+ 
+     GGML_ASSERT(lid < model.hparams.n_layer());
+@@ -1352,10 +1480,12 @@
+ }
+ 
+ void llama_context::set_nextn_layer_offset(int32_t offset) {
++    if (reject_graph_executor(__func__)) return;
+     cparams.nextn_layer_offset = offset;
+ }
+ 
+ void llama_context::set_causal_attn(bool value) {
++    if (reject_graph_executor(__func__)) return;
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+     if (cparams.causal_attn == value) {
+@@ -1368,6 +1498,7 @@
+ }
+ 
+ void llama_context::set_warmup(bool value) {
++    if (reject_graph_executor(__func__)) return;
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+     if (cparams.warmup == value) {
+@@ -1381,6 +1512,7 @@
+ }
+ 
+ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
++    if (reject_graph_executor(__func__)) return false;
+     if (model.has_inference_v1() && sampler != nullptr) {
+         LLAMA_LOG_ERROR("%s: backend samplers are unsupported by penzai.inference.v1\n", __func__);
+         return false;
+@@ -1443,6 +1575,7 @@
+ }
+ 
+ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
++    if (reject_graph_executor(__func__)) return;
+     LLAMA_LOG_DEBUG("%s: adapters = %p\n", __func__, (void *) adapters);
+ 
+     if (adapters_lora_are_same(adapters, n_adapters, scales)) {
+@@ -1492,6 +1625,7 @@
+                 int32_t   n_embd,
+                 int32_t   il_start,
+                 int32_t   il_end) {
++    if (reject_graph_executor(__func__)) return false;
+     if (model.has_inference_v1()) {
+         LLAMA_LOG_ERROR("%s: control-vector adapters are unsupported by penzai.inference.v1\n", __func__);
+         return false;
+@@ -1532,6 +1666,7 @@
+ 
+         n_reused++;
+     } else {
++        ++graph_executor_generation;
+         res->reset();
+ 
+         ggml_backend_sched_reset(sched.get());
+@@ -1566,6 +1701,10 @@
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    if (graph_executor) {
++        ret = execute_graph(ubatch, res->get_gf()) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
++        return ret == GGML_STATUS_SUCCESS ? res : nullptr;
++    }
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+@@ -1579,6 +1718,7 @@
+ }
+ 
+ int llama_context::encode(const llama_batch & batch_inp) {
++    if (reject_graph_executor(__func__)) return -1;
+     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
+     // so accept either present rather than requiring exactly one.
+     GGML_ASSERT(batch_inp.token || batch_inp.embd);
+@@ -2049,6 +2189,15 @@
+ }
+ 
+ int llama_context::decode(const llama_batch & batch_inp) {
++    if (graph_executor && !validate_graph_batch(batch_inp)) return -1;
++    // Any return before the single committed callback is a terminal failure.
++    struct graph_attempt {
++        bool * healthy;
++        uint32_t * committed;
++        uint32_t expected;
++        ~graph_attempt() { if (healthy && *committed != expected) *healthy = false; }
++    } attempt{graph_executor ? &graph_executor_healthy : nullptr,
++              &graph_executor_committed, graph_executor_committed + static_cast<uint32_t>(batch_inp.n_tokens)};
+     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
+     // so accept either present rather than requiring exactly one.
+     GGML_ASSERT(batch_inp.token || batch_inp.embd);
+@@ -2246,6 +2395,13 @@
+                 case GGML_STATUS_FAILED:       return -3;
+                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+             }
++        }
++
++        if (graph_executor) {
++            // Device output is a winner, not materialized GGML logits/embeddings.
++            n_outputs_prev += n_outputs;
++            n_tokens_prev += ubatch.n_tokens;
++            continue;
+         }
+ 
+         // plot the computation graph in dot format (for debugging purposes)
+@@ -2729,6 +2885,7 @@
+         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
+     }
+ 
++    ++graph_executor_generation;
+     ggml_backend_sched_reset(sched.get());
+ 
+     // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that
+@@ -2805,6 +2962,7 @@
+ ggml_status llama_context::graph_compute(
+             ggml_cgraph * gf,
+                    bool   batched) {
++    if (reject_graph_executor("CPU graph computation")) return GGML_STATUS_FAILED;
+     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+ 
+@@ -3264,6 +3422,7 @@
+ };
+ 
+ size_t llama_context::state_get_size() {
++    if (reject_graph_executor(__func__)) return 0;
+     llama_io_write_dummy io(false);
+     try {
+         return state_write_data(io);
+@@ -3274,6 +3433,7 @@
+ }
+ 
+ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
++    if (reject_graph_executor(__func__)) return 0;
+     llama_io_write_host io(dst, size);
+     try {
+         return state_write_data(io);
+@@ -3284,6 +3444,7 @@
+ }
+ 
+ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
++    if (reject_graph_executor(__func__)) return 0;
+     llama_io_read_host io(src, size);
+     try {
+         return state_read_data(io);
+@@ -3296,6 +3457,7 @@
+ static constexpr uint32_t io_magic = 0xaf143cd8;
+ 
+ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
++    if (reject_graph_executor(__func__)) return 0;
+     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+     try {
+         io.write(&io_magic, sizeof(io_magic));
+@@ -3309,6 +3471,7 @@
+ }
+ 
+ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
++    if (reject_graph_executor(__func__)) return 0;
+     std::unique_ptr<llama_io_write_i> io;
+     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+@@ -3328,6 +3491,7 @@
+ }
+ 
+ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
++    if (reject_graph_executor(__func__)) return 0;
+     std::unique_ptr<llama_io_read_i> io;
+     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+         // create a temporary io to read the magic and the src seq_id
+@@ -3367,6 +3531,7 @@
+ }
+ 
+ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
++    if (reject_graph_executor(__func__)) return 0;
+     llama_file file(filepath, "rb");
+ 
+     // sanity checks
+@@ -3410,6 +3575,7 @@
+ }
+ 
+ bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
++    if (reject_graph_executor(__func__)) return 0;
+     llama_file file(filepath, "wb");
+ 
+     file.write_u32(LLAMA_SESSION_MAGIC);
+@@ -3427,6 +3593,7 @@
+ }
+ 
+ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
++    if (reject_graph_executor(__func__)) return 0;
+     llama_file file(filepath, "rb");
+ 
+     // version checks
+@@ -3470,6 +3637,7 @@
+ }
+ 
+ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
++    if (reject_graph_executor(__func__)) return 0;
+     llama_file file(filepath, "wb");
+ 
+     file.write_u32(LLAMA_STATE_SEQ_MAGIC);
+@@ -3627,6 +3795,7 @@
+ }
+ 
+ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
++    if (reject_graph_executor(__func__)) return;
+     GGML_ASSERT(!opt_ctx);
+     model->hparams.n_ctx_train = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();
+     const uint32_t n_batch     = std::min(this->n_batch(),  model->hparams.n_ctx_train);
+@@ -3783,6 +3952,7 @@
+         int64_t                   idata_split,
+         ggml_opt_epoch_callback   callback_train,
+         ggml_opt_epoch_callback   callback_eval) {
++    if (reject_graph_executor(__func__)) return;
+     const uint32_t n_ctx    = this->n_ctx();
+     const uint32_t n_batch  = std::min(cparams.n_batch,  n_ctx);
+     const uint32_t n_ubatch = std::min(cparams.n_ubatch, n_batch);
+@@ -4009,6 +4179,15 @@
+     ctx->detach_threadpool();
+ }
+ 
++bool penzai_llama_set_graph_executor(llama_context * ctx, uint32_t capacity_tokens,
++        penzai_graph_executor_fn executor, void * user_data) {
++    return ctx != nullptr && ctx->set_graph_executor(capacity_tokens, executor, user_data);
++}
++
++bool penzai_llama_get_graph_result(const llama_context * ctx, penzai_graph_result * result) {
++    return ctx != nullptr && ctx->get_graph_result(result);
++}
++
+ void llama_set_n_threads(llama_context * ctx, int32_t n_threads, int32_t n_threads_batch) {
+     ctx->set_n_threads(n_threads, n_threads_batch);
+ }
+@@ -4096,7 +4275,7 @@
+         return nullptr;
+     }
+ 
+-    return ctx->get_memory();
++    return ctx->export_memory();
+ }
+ 
+ float * llama_get_embeddings_nextn(llama_context * ctx) {
+@@ -4187,6 +4366,7 @@
+         GGML_ASSERT(n_adapters == 0 && "invalid llama_set_adapters_lora call");
+     }
+ 
++    if (ctx->reject_graph_executor(__func__)) return -1;
+     if (ctx->get_model().has_inference_v1() && n_adapters != 0) {
+         LLAMA_LOG_ERROR("%s: LoRA adapters are unsupported by penzai.inference.v1\n", __func__);
+         return -1;
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "llama.h"
++#include "penzai-graph-executor.h"
+ #include "llama-ext.h"
+ #include "llama-cparams.h"
+ #include "llama-graph.h"
+@@ -72,6 +73,11 @@
+     uint32_t n_threads_batch() const;
+ 
+     llama_memory_t get_memory() const;
++    llama_memory_t export_memory() const;
++    bool set_graph_executor(uint32_t capacity, penzai_graph_executor_fn executor, void * user_data);
++    bool get_graph_result(penzai_graph_result * result) const;
++    bool has_graph_executor() const { return graph_executor != nullptr; }
++    bool reject_graph_executor(const char * operation) const;
+ 
+     // return true if the memory was updated
+     bool memory_update(bool optimize);
+@@ -218,6 +224,8 @@
+ 
+ private:
+     int decode_inference_v1(const llama_batch & batch_inp);
++    bool validate_graph_batch(const llama_batch & batch);
++    bool execute_graph(const llama_ubatch & ubatch, ggml_cgraph * graph);
+ 
+     //
+     // output
+@@ -372,6 +380,16 @@
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+ 
++    // An attached graph executor owns all numerical state until destruction.
++    penzai_graph_executor_fn graph_executor = nullptr;
++    void * graph_executor_user_data = nullptr;
++    uint64_t graph_executor_generation = 0;
++    uint32_t graph_executor_capacity = 0;
++    uint32_t graph_executor_committed = 0;
++    penzai_graph_result graph_executor_result = {};
++    mutable bool graph_executor_healthy = true;
++    mutable bool graph_executor_memory_exported = false;
++
+     // Direct-executor output storage. The hardware contract returns one
+     // winning token/logit rather than a full vocabulary vector.
+     std::vector<float> inference_logits;

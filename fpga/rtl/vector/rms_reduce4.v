@@ -8,7 +8,10 @@
 
 `default_nettype none
 
-module rms_reduce4 (
+module rms_reduce4 #(
+    // Adds head-width256 and optional L2 reduction without altering legacy RMS.
+    parameter EXTENDED_NORM = 0
+) (
     input  wire          clk,
     input  wire          rst_n,
 
@@ -17,6 +20,7 @@ module rms_reduce4 (
     input  wire [12:0]   cfg_rows,
     input  wire [3:0]    cfg_lane_mask,
     input  wire [31:0]   cfg_epsilon,
+    input  wire          cfg_l2,
     input  wire          abort_run,
     output wire          busy,
 
@@ -62,6 +66,7 @@ module rms_reduce4 (
     reg [3:0] lane_mask_q;
     reg [2:0] lane_count_q;
     reg [31:0] epsilon_q;
+    reg l2_q;
     reg [13:0] issue_count_q;
     reg [13:0] rsp_count_q;
     reg [7:0] max_exp_q [0:3];
@@ -155,13 +160,16 @@ module rms_reduce4 (
     endfunction
 
     wire cfg_rows_ok = (cfg_rows == 13'd128) ||
+                       (EXTENDED_NORM && cfg_rows == 13'd256) ||
                        (cfg_rows == 13'd2048) ||
                        (cfg_rows == 13'd2560) ||
                        (cfg_rows == 13'd4096);
     wire cfg_eps_ok = !cfg_epsilon[31] &&
                       (cfg_epsilon[30:23] != 8'd0) &&
                       (cfg_epsilon[30:23] != 8'hff);
-    wire cfg_ok = cfg_rows_ok && (cfg_lane_mask != 4'd0) && cfg_eps_ok;
+    // Non-power-of-two RMS's sum rescaling is incompatible with sum-only L2.
+    wire cfg_ok = cfg_rows_ok && (cfg_lane_mask != 4'd0) && cfg_eps_ok &&
+        !(EXTENDED_NORM && cfg_l2 && cfg_rows==13'd2560);
     wire cfg_fire = cfg_valid && cfg_ready;
 
     assign cfg_ready = rst_n && !abort_run && (state_q == ST_IDLE);
@@ -257,11 +265,11 @@ module rms_reduce4 (
     wire [7:0] selected_max_exp = max_exp_q[inv_source_lane];
     wire [47:0] selected_inverse_sum = inverse_sum_q[inv_source_lane];
 
-    rms_inverse u_inverse (
+    rms_inverse #(.ENABLE_L2(EXTENDED_NORM)) u_inverse (
         .clk(clk), .rst_n(rst_n),
         .cfg_valid(inv_cfg_valid), .cfg_ready(inv_cfg_ready),
         .cfg_rows(inverse_rows), .cfg_tokens(lane_count_q),
-        .cfg_eps(epsilon_q), .abort_run(abort_run),
+        .cfg_eps(epsilon_q), .cfg_l2(l2_q), .abort_run(abort_run),
         .busy(inv_busy), .done(inv_done), .error(inv_error),
         .status(inv_status), .s_valid(inv_s_valid), .s_ready(inv_s_ready),
         .s_token(inv_send_count_q[1:0]), .s_max_exp(selected_max_exp),
@@ -281,6 +289,7 @@ module rms_reduce4 (
             lane_mask_q <= 4'd0;
             lane_count_q <= 3'd0;
             epsilon_q <= 32'd0;
+            l2_q <= 1'b0;
             issue_count_q <= 14'd0;
             rsp_count_q <= 14'd0;
             q_valid_q <= 1'b0;
@@ -395,6 +404,7 @@ module rms_reduce4 (
                     lane_mask_q <= cfg_lane_mask;
                     lane_count_q <= mask_count(cfg_lane_mask);
                     epsilon_q <= cfg_epsilon;
+                    l2_q <= EXTENDED_NORM && cfg_l2;
                     issue_count_q <= 14'd0;
                     rsp_count_q <= 14'd0;
                     result_error_q <= !cfg_ok;

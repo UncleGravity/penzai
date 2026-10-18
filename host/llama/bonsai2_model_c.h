@@ -1,0 +1,33 @@
+#pragma once
+#include "graph_executor.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct penzai_bonsai2_session;
+struct penzai_bonsai2_asset {uint64_t address,bytes;};
+enum {PENZAI_BONSAI2_IMMUTABLE=1,PENZAI_BONSAI2_STATE=2,PENZAI_BONSAI2_WORK=3};
+struct penzai_bonsai2_callbacks {
+    void *user;
+    bool (*install)(void*,const char*,const void*,size_t,uint32_t,struct penzai_bonsai2_asset*);
+    void (*release)(void*,struct penzai_bonsai2_asset);
+    // Borrowed canonical little-endian128-byte records with virtual asset
+    // addresses. The bridge replaces every DDR slot with a handle relocation
+    // before RPC; physical addresses never cross the host protocol.
+    bool (*execute)(void*,const uint8_t*,size_t,uint32_t,uint32_t);
+    bool (*read)(void*,struct penzai_bonsai2_asset,size_t,void*,size_t);
+};
+struct penzai_bonsai2_session *penzai_bonsai2_create(const char *gguf_path,
+    const struct penzai_bonsai2_callbacks*,char *error,size_t error_capacity);
+bool penzai_bonsai2_attach(struct penzai_bonsai2_session*,struct llama_context*,uint32_t capacity);
+// Destroy the attached llama context first. Callback owner remains alive until
+// destroy returns; all installed assets are released in reverse order.
+void penzai_bonsai2_destroy(struct penzai_bonsai2_session*);
+const char *penzai_bonsai2_error(const struct penzai_bonsai2_session*);
+uint32_t penzai_bonsai2_position(const struct penzai_bonsai2_session*);
+bool penzai_bonsai2_poisoned(const struct penzai_bonsai2_session*);
+#ifdef __cplusplus
+}
+#endif

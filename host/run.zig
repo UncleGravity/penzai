@@ -27,6 +27,7 @@ pub const LlamaOptions = struct {
     n_ctx: u32 = 4096,
     n_batch: u32 = 32,
     n_ubatch: u32 = 16,
+    frontend: enum { direct, graph } = .direct,
 };
 
 pub fn tcpCapabilities(
@@ -65,6 +66,7 @@ pub fn runTcpLlama(
         .n_ctx = options.n_ctx,
         .n_batch = options.n_batch,
         .n_ubatch = options.n_ubatch,
+        .frontend = @enumFromInt(@intFromEnum(options.frontend)),
     });
 }
 
@@ -78,7 +80,7 @@ pub fn runTcpLogitsCheck(
     if (!build_options.enable_llama) return error.LlamaDisabled;
     var link = try link_mod.TcpLink.connect(allocator, io, spec);
     defer link.deinit();
-    return llama_mod.runLogitsCheck(allocator, writer, link_mod.Client.init(&link), .{
+    return llama_mod.runLogitsCheck(io, allocator, writer, link_mod.Client.init(&link), .{
         .model_path = options.model_path,
         .prompt = options.prompt,
         .prompt_tokens = options.prompt_tokens,
@@ -94,5 +96,6 @@ pub fn runTcpLogitsCheck(
         .n_ctx = options.n_ctx,
         .n_batch = options.n_batch,
         .n_ubatch = options.n_ubatch,
+        .frontend = @enumFromInt(@intFromEnum(options.frontend)),
     });
 }

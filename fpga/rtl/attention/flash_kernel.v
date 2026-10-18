@@ -247,8 +247,8 @@ module flash_kernel #(
     fp_dot u_dot (.clk(clk), .rst_n(rst_n), .valid_in(dot_fire_qq),
         .q(q_rd_q), .k(k_rd_q), .valid_out(dot_v), .sum(dot_beat));
 
-    // ---- reduction tree: sum the per-beat partials (zero-padded, latency 16) ----
-    wire [511:0] tree_in;
+    // ---- reduction tree: zero-padded per-beat partials; width follows MAXB. ----
+    wire [MAXB*32-1:0] tree_in;
     genvar g;
     generate
         for (g = 0; g < MAXB; g = g + 1) begin : g_tree_in

@@ -15,6 +15,7 @@ module rms_reduce4_tb;
     reg [12:0] cfg_rows = 13'd128;
     reg [3:0] cfg_lane_mask = 4'b1010;
     reg [31:0] cfg_epsilon = 32'h3727_c5ac;
+    wire cfg_l2 = 1'b0;
     reg abort_run = 1'b0;
     wire busy;
 

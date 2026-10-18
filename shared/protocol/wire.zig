@@ -1,7 +1,8 @@
 //! Versioned host-to-daemon control protocol for the resident inference engine.
 //!
-//! Model execution is intentionally opaque here. The only data-plane operation
-//! is `inference`, whose payload is defined by `shared/engine/rpc.zig`.
+//! Execution payloads are opaque here. The normal `inference` payload is
+//! defined by `shared/engine/rpc.zig`; the separately advertised `bonsai2` tag
+//! is opt-in and is rejected by the production Qwen runtime.
 const std = @import("std");
 
 pub const version: u16 = 20;
@@ -15,6 +16,7 @@ pub const RequestTag = enum(u16) {
     upload = 4,
     capabilities = 8,
     inference = 9,
+    bonsai2 = 10,
 };
 
 pub const InferenceAction = enum(u16) {
@@ -82,6 +84,8 @@ pub const InferenceRequest = struct {
     bytes: []const u8,
 };
 
+pub const Bonsai2Request = struct { request_id: u64, action: u16, bytes: []const u8 };
+
 pub const Request = union(RequestTag) {
     hello: u64,
     alloc: AllocRequest,
@@ -89,6 +93,7 @@ pub const Request = union(RequestTag) {
     upload: TransferRequest,
     capabilities: u64,
     inference: InferenceRequest,
+    bonsai2: Bonsai2Request,
 
     pub fn requestId(self: Request) u64 {
         return switch (self) {
@@ -97,6 +102,7 @@ pub const Request = union(RequestTag) {
             .free => |request| request.request_id,
             .upload => |request| request.request_id,
             .inference => |request| request.request_id,
+            .bonsai2 => |request| request.request_id,
         };
     }
 };
@@ -166,6 +172,15 @@ pub fn encodeInference(
     return cursor;
 }
 
+pub fn encodeBonsai2(out: []u8, request_id: u64, action: u16) EncodeError!usize {
+    if (out.len < 24) return error.OutputTooSmall;
+    var cursor = try encodeHeader(out, .bonsai2, request_id);
+    putU16(out, &cursor, action);
+    putU16(out, &cursor, 0);
+    putU32(out, &cursor, 0);
+    return cursor;
+}
+
 pub fn decodeRequest(metadata: []const u8, payload: []const u8) DecodeError!Request {
     var cursor: usize = 0;
     if (try takeU16(metadata, &cursor) != version)
@@ -215,6 +230,12 @@ pub fn decodeRequest(metadata: []const u8, payload: []const u8) DecodeError!Requ
                 .range = range,
                 .bytes = payload,
             } };
+        },
+        .bonsai2 => blk: {
+            const action = try takeU16(metadata, &cursor);
+            if (try takeU16(metadata, &cursor) != 0 or try takeU32(metadata, &cursor) != 0) return error.InvalidFlags;
+            if (cursor != metadata.len) return error.InvalidLength;
+            break :blk .{ .bonsai2 = .{ .request_id = request_id, .action = action, .bytes = payload } };
         },
         .inference => blk: {
             const action = enumFromInt(

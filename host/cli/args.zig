@@ -5,6 +5,7 @@ pub const default_device = "tcp:127.0.0.1:29092";
 pub const ParseError = error{
     InvalidCommand,
     InvalidDevice,
+    InvalidFrontend,
     InvalidMetrics,
     InvalidNumber,
     InvalidOption,
@@ -22,6 +23,8 @@ pub const Metrics = enum {
         return if (@intFromEnum(self) < @intFromEnum(minimum)) minimum else self;
     }
 };
+
+pub const Frontend = enum { direct, graph };
 
 pub const Endpoint = struct {
     label: []const u8 = default_device,
@@ -44,6 +47,7 @@ pub const InferenceOptions = struct {
     batch: u32 = 32,
     ubatch: u32 = 16,
     metrics: Metrics = .none,
+    frontend: Frontend = .direct,
 };
 
 pub const ServeOptions = struct {
@@ -118,6 +122,10 @@ fn parseInference(argv: []const []const u8, mode: InferenceMode) ParseError!Infe
             options.endpoint = try parseEndpoint(try nextValue(argv, &i));
         } else if (inlineValue(arg, "--device")) |value| {
             options.endpoint = try parseEndpoint(value);
+        } else if (std.mem.eql(u8, arg, "--frontend")) {
+            options.frontend = try parseFrontend(try nextValue(argv, &i));
+        } else if (inlineValue(arg, "--frontend")) |value| {
+            options.frontend = try parseFrontend(value);
         } else if (std.mem.eql(u8, arg, "--prompt")) {
             options.prompt = try nextValue(argv, &i);
         } else if (inlineValue(arg, "--prompt")) |value| {
@@ -279,6 +287,10 @@ fn parseMetrics(value: []const u8) ParseError!Metrics {
     return std.meta.stringToEnum(Metrics, value) orelse error.InvalidMetrics;
 }
 
+fn parseFrontend(value: []const u8) ParseError!Frontend {
+    return std.meta.stringToEnum(Frontend, value) orelse error.InvalidFrontend;
+}
+
 fn parseU16(value: []const u8) ParseError!u16 {
     return std.fmt.parseInt(u16, value, 10) catch error.InvalidNumber;
 }
@@ -343,6 +355,26 @@ test "benchmark modes enforce their minimum instrumentation" {
     const diagnostic = try parse(&.{ "benchmark", "hardware", "-m", "bonsai.gguf", "--metrics", "full" });
     try std.testing.expectEqual(.full, diagnostic.benchmark_hardware.metrics);
     try std.testing.expectError(error.InvalidOption, parse(&.{ "benchmark", "hardware", "-m", "bonsai.gguf", "--rows", "32" }));
+}
+
+test "graph frontend is opt-in and limited to inference commands" {
+    const default = try parse(&.{ "run", "-m", "model.gguf" });
+    try std.testing.expectEqual(.direct, default.run.frontend);
+    const direct = try parse(&.{ "run", "-m", "model.gguf", "--frontend", "direct" });
+    try std.testing.expectEqual(.direct, direct.run.frontend);
+    const graph = try parse(&.{ "run", "-m", "model.gguf", "--frontend=graph" });
+    try std.testing.expectEqual(.graph, graph.run.frontend);
+    const inference = try parse(&.{ "benchmark", "inference", "-m", "model.gguf", "--frontend", "graph" });
+    try std.testing.expectEqual(.graph, inference.benchmark_inference.frontend);
+    const hardware = try parse(&.{ "benchmark", "hardware", "-m", "model.gguf", "--frontend", "graph" });
+    try std.testing.expectEqual(.graph, hardware.benchmark_hardware.frontend);
+    const logits = try parse(&.{ "verify", "logits", "-m", "model.gguf", "--frontend", "graph" });
+    try std.testing.expectEqual(.graph, logits.verify_logits.frontend);
+    try std.testing.expectError(error.InvalidFrontend, parse(&.{ "run", "-m", "model.gguf", "--frontend", "unknown" }));
+    try std.testing.expectError(error.InvalidFrontend, parse(&.{ "run", "-m", "model.gguf", "--frontend=" }));
+    try std.testing.expectError(error.MissingValue, parse(&.{ "run", "-m", "model.gguf", "--frontend" }));
+    try std.testing.expectError(error.InvalidOption, parse(&.{ "serve", "-m", "model.gguf", "--frontend", "graph" }));
+    try std.testing.expectError(error.InvalidOption, parse(&.{ "inspect", "device", "--frontend=graph" }));
 }
 
 test "serve fixes parallelism at one and separates device from listener" {

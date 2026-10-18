@@ -11,7 +11,11 @@
 
 `default_nettype none
 
-module rms_inverse (
+module rms_inverse #(
+    // Opt-in L2 norm: omit division by rows, then inverse-sqrt(max(sum,eps)).
+    // cfg_eps is the squared norm floor in this mode. Default RMS is unchanged.
+    parameter ENABLE_L2 = 0
+) (
     input  wire         clk,
     input  wire         rst_n,
 
@@ -20,6 +24,7 @@ module rms_inverse (
     input  wire [13:0]  cfg_rows,
     input  wire [2:0]   cfg_tokens,
     input  wire [31:0]  cfg_eps,
+    input  wire         cfg_l2,
 
     input  wire         abort_run,
     output wire         busy,
@@ -74,6 +79,7 @@ module rms_inverse (
     reg [13:0] run_rows_q;
     reg [2:0] run_tokens_q;
     reg [31:0] run_eps_q;
+    reg run_l2_q;
     reg [3:0] run_row_shift_q;
     reg [1:0] token_q;
     reg [1:0] record_token_q;
@@ -191,9 +197,10 @@ module rms_inverse (
 
     wire add_issue = (state_q == ST_ADD_ISSUE) ||
                      (state_q == ST_CORR_ISSUE);
-    wire [31:0] add_a = state_q == ST_ADD_ISSUE ? mean_q :
+    wire [31:0] adjusted_input = run_l2_q && mean_q < run_eps_q ? run_eps_q : mean_q;
+    wire [31:0] add_a = state_q == ST_ADD_ISSUE ? adjusted_input :
                         FP32_ONE_POINT_FIVE;
-    wire [31:0] add_b = state_q == ST_ADD_ISSUE ? run_eps_q :
+    wire [31:0] add_b = state_q == ST_ADD_ISSUE ? (run_l2_q ? 32'd0 : run_eps_q) :
                         {1'b1, scaled_q[30:0]};
     wire add_out_valid;
     wire [31:0] add_out;
@@ -240,6 +247,7 @@ module rms_inverse (
             run_rows_q <= 14'd0;
             run_tokens_q <= 3'd0;
             run_eps_q <= 32'd0;
+            run_l2_q <= 1'b0;
             run_row_shift_q <= 4'd0;
             token_q <= 2'd0;
             record_token_q <= 2'd0;
@@ -299,7 +307,8 @@ module rms_inverse (
                         run_rows_q <= cfg_rows;
                         run_tokens_q <= cfg_tokens;
                         run_eps_q <= cfg_eps;
-                        run_row_shift_q <= log2_rows(cfg_rows);
+                        run_l2_q <= ENABLE_L2 && cfg_l2;
+                        run_row_shift_q <= ENABLE_L2 && cfg_l2 ? 4'd0 : log2_rows(cfg_rows);
                         state_q <= ST_INPUT;
                     end
                 end

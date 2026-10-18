@@ -1,0 +1,21 @@
+# Closed baseline source set; relative to the repository or frozen snapshot.
+fpga/experiments/bonsai2_compute/engine.sv
+fpga/experiments/bonsai2_compute/norm.v
+fpga/experiments/bonsai2_compute/fwht512.v
+fpga/experiments/bonsai2_compute/pack.v
+fpga/experiments/bonsai2_compute/projection.v
+fpga/experiments/bonsai2_bounded/scratch.v
+fpga/rtl/engine/arenas.v
+fpga/rtl/vector/rms_reduce4.v
+fpga/rtl/vector/rms_inverse.v
+fpga/rtl/vector/q8_block.v
+fpga/rtl/projection/engine.v
+fpga/rtl/projection/dot4.v
+fpga/rtl/projection/digit_accum.v
+fpga/rtl/projection/ternary_select.v
+fpga/rtl/projection/gemm.v
+fpga/rtl/projection/emit_stream.v
+fpga/rtl/lib/fma.v
+fpga/rtl/lib/fmul.v
+fpga/rtl/lib/fadd.v
+fpga/rtl/lib/fmt.vh

@@ -35,6 +35,10 @@ pub const MetricsAggregate = struct {
     level: engine_metrics.Level = .none,
     executions: u64 = 0,
     device_cycles: u64 = 0,
+    // Callback wall time includes the RPC, response checks and optional audit.
+    // Device RPC time is reported by the daemon (service plus response encode).
+    execute_callback_wall_ns: u64 = 0,
+    execute_device_rpc_ns: u64 = 0,
     overflow: [4]u32 = @splat(0),
     values: [engine_metrics.metric_count]u64 = @splat(0),
 
@@ -82,6 +86,7 @@ pub const Device = struct {
     engine_clock_hz: u32,
     metrics_level: engine_metrics.Level = .none,
     metrics_aggregate: MetricsAggregate = .{},
+    metrics_clock: ?std.Io = null,
     // Captured by value at creation; there is no layout mutator. An installed
     // model keeps the exact recorded program included in its identity.
     buffers: engine.runner.Buffers = .{},
@@ -124,6 +129,47 @@ pub const Device = struct {
         return self;
     }
 
+    /// Experimental graph path: the caller supplies the actual graph-owned
+    /// tensor bytes and a program derived from that graph. Sources are borrowed
+    /// only for synchronous provisioning; no second model load or runner is used.
+    /// Destroy the returned session before destroying this device.
+    pub fn installGraph(
+        self: *Self,
+        sources: engine.model.ModelSources,
+        program: shared.engine.program.Program,
+        capacity_tokens: u32,
+    ) !*GraphSession {
+        const spec = try sources.validate();
+        try validateGraphProgram(spec, sources.weight_format, &program, capacity_tokens);
+        const graph = try self.allocator.create(GraphSession);
+        errdefer self.allocator.destroy(graph);
+        const model = try self.allocator.create(ModelHandle);
+        errdefer self.allocator.destroy(model);
+
+        try installModel(self, sources, program);
+        errdefer {
+            self.releaseModel();
+            auditSimple("model.unload");
+        }
+        model.* = .{
+            .device = self,
+            .context_tokens = spec.context_length,
+            .vocabulary_size = spec.vocab_size,
+            .mock = false,
+        };
+        auditSimple("model.load");
+        var params: CSessionParams = std.mem.zeroes(CSessionParams);
+        params.struct_size = @sizeOf(CSessionParams);
+        params.capacity_tokens = capacity_tokens;
+        var raw_session: ?*anyopaque = null;
+        try graphStatus(openSession(model, &params, &raw_session));
+        graph.* = .{
+            .model = model,
+            .session = @ptrCast(@alignCast(raw_session.?)),
+        };
+        return graph;
+    }
+
     pub fn destroy(self: *Self) void {
         self.releaseModel();
         self.allocator.destroy(self);
@@ -160,6 +206,10 @@ pub const Device = struct {
         const result = self.metrics_aggregate;
         self.metrics_aggregate = .{ .level = self.metrics_level };
         return result;
+    }
+
+    pub fn setMetricsClock(self: *Self, io: std.Io) void {
+        self.metrics_clock = io;
     }
 
     pub fn metricsTimeNs(self: *const Self, cycles: u64) u64 {
@@ -264,14 +314,48 @@ const ImageWriter = struct {
     }
 };
 
-fn installModel(self: *Device, sources: engine.model.ModelSources) !void {
+fn installationProgram(
+    spec: model_spec.ModelSpec,
+    buffers: engine.runner.Buffers,
+    supplied_program: ?shared.engine.program.Program,
+) !shared.engine.program.Program {
+    if (supplied_program) |program| {
+        try program.validate(try shared.engine.program.Shape.fromModel(spec));
+        return program;
+    }
+    return engine.runner.qwen3WithBuffers(spec, buffers);
+}
+
+fn validateGraphProgram(
+    spec: model_spec.ModelSpec,
+    format: model_spec.WeightFormat,
+    program: *const shared.engine.program.Program,
+    capacity_tokens: u32,
+) !void {
+    const supported = switch (spec.id) {
+        .bonsai_1_7b => format == .q1_0 or format == .q2_0,
+        .bonsai_4b => format == .q1_0,
+        else => false,
+    };
+    if (!supported)
+        return error.UnsupportedGraphModel;
+    if (capacity_tokens == 0 or capacity_tokens > spec.context_length)
+        return error.InvalidGraphCapacity;
+    try program.validate(try shared.engine.program.Shape.fromModel(spec));
+}
+
+fn installModel(
+    self: *Device,
+    sources: engine.model.ModelSources,
+    supplied_program: ?shared.engine.program.Program,
+) !void {
     if (!self.inference_capable) return error.Unsupported;
     if (self.residency.phase != .idle) return error.ModelAlreadyPrepared;
     if (!formatSupported(self.inference_format_mask, sources.weight_format))
         return error.UnsupportedWeightFormat;
 
     const spec = try sources.validate();
-    const program = try engine.runner.qwen3WithBuffers(spec, self.buffers);
+    const program = try installationProgram(spec, self.buffers, supplied_program);
     const plan = try engine.model.planImage(spec, sources.weight_format, 0);
     const allocation = try self.link.alloc(plan.image_bytes, @intCast(model_spec.ddr_alignment));
     const image = allocation.range;
@@ -339,6 +423,77 @@ const SessionHandle = struct {
     script_cursor: usize = 0,
     open: bool = true,
 };
+
+pub const GraphSessionError = error{
+    InvalidGraphRequest,
+    GraphUnsupported,
+    GraphBackendFailure,
+    GraphDeviceFailure,
+    GraphState,
+};
+
+pub const GraphResult = struct {
+    token: ?u32,
+    winning_logit: f32,
+    committed_tokens: u32,
+    device_cycles: u64,
+    device_time_ns: u64,
+};
+
+/// Owns the ordinary backend model/session handles. All execution, response
+/// validation, metrics and cleanup follow the existing inference callbacks.
+pub const GraphSession = struct {
+    model: *ModelHandle,
+    session: *SessionHandle,
+
+    pub fn execute(
+        self: *GraphSession,
+        tokens: []const u32,
+        first_position: u32,
+        emit: bool,
+    ) GraphSessionError!GraphResult {
+        if (tokens.len == 0 or tokens.len > model_spec.token_tile_max)
+            return error.InvalidGraphRequest;
+        var request: CExecuteRequest = std.mem.zeroes(CExecuteRequest);
+        request.struct_size = @sizeOf(CExecuteRequest);
+        request.first_position = first_position;
+        request.token_count = @intCast(tokens.len);
+        request.flags = if (emit) 1 else 0;
+        request.token_ids = tokens.ptr;
+        var result: CExecuteResult = std.mem.zeroes(CExecuteResult);
+        result.struct_size = @sizeOf(CExecuteResult);
+        try graphStatus(executeInference(self.session, &request, &result));
+        return .{
+            .token = if (result.flags & 1 != 0) result.token_id else null,
+            .winning_logit = result.winning_logit,
+            .committed_tokens = result.committed_tokens,
+            .device_cycles = result.device_cycles,
+            .device_time_ns = result.device_time_ns,
+        };
+    }
+
+    pub fn reset(self: *GraphSession) GraphSessionError!void {
+        try graphStatus(resetSession(self.session));
+    }
+
+    pub fn destroy(self: *GraphSession) void {
+        const allocator = self.model.device.allocator;
+        closeSession(self.session);
+        unloadModel(self.model);
+        allocator.destroy(self);
+    }
+};
+
+fn graphStatus(status: c_int) GraphSessionError!void {
+    return switch (status) {
+        Status.ok => {},
+        Status.invalid_argument => error.InvalidGraphRequest,
+        Status.unsupported => error.GraphUnsupported,
+        Status.io => error.GraphBackendFailure,
+        Status.device => error.GraphDeviceFailure,
+        else => error.GraphState,
+    };
+}
 
 fn weightFormat(raw: u32) !model_spec.WeightFormat {
     return switch (raw) {
@@ -547,7 +702,7 @@ fn loadModel(
             return errorStatus(err);
         };
         defer converted.deinit(device.allocator);
-        installModel(device, converted.sources) catch |err| {
+        installModel(device, converted.sources, null) catch |err| {
             device.allocator.destroy(handle);
             return errorStatus(err);
         };
@@ -643,7 +798,7 @@ fn resetSession(session_context: ?*anyopaque) callconv(.c) c_int {
     return Status.ok;
 }
 
-fn execute(
+fn executeInference(
     session_context: ?*anyopaque,
     request: ?*const CExecuteRequest,
     result: ?*CExecuteResult,
@@ -661,6 +816,12 @@ fn execute(
         command.first_position > session.capacity_tokens or
         command.token_count > session.capacity_tokens - command.first_position)
         return Status.invalid_argument;
+
+    const device = session.model.device;
+    const timing_io = if (device.metrics_level != .none) device.metrics_clock else null;
+    const callback_start = shared.timing.nowNs(timing_io);
+    defer device.metrics_aggregate.execute_callback_wall_ns +|=
+        shared.timing.elapsed(callback_start, shared.timing.nowNs(timing_io));
 
     var tokens = [_]u32{0} ** model_spec.token_tile_max;
     for (tokens[0..command.token_count], command.token_ids[0..command.token_count]) |*dst, token| {
@@ -706,6 +867,8 @@ fn execute(
         }
         cycles = response.cycles;
         session.model.device.metrics_aggregate.add(response);
+        if (device.metrics_level != .none)
+            device.metrics_aggregate.execute_device_rpc_ns +|= reply.timing.device_rpc_ns;
         session.next_request_id +%= 1;
         if (session.next_request_id == 0) session.next_request_id = 1;
     }
@@ -756,7 +919,7 @@ const api = CApi{
     .open_session = &openSession,
     .close_session = &closeSession,
     .reset_session = &resetSession,
-    .execute = &execute,
+    .execute = &executeInference,
     .status_message = &statusMessage,
     .reserved = [_]?*anyopaque{null} ** 8,
 };
@@ -994,4 +1157,150 @@ test "metrics aggregate preserves phase totals and overflow" {
         aggregate.values[@intFromEnum(engine_metrics.MetricId.projection_selector_high_water)],
     );
     try std.testing.expectEqual(@as(u32, 2), aggregate.overflow[1]);
+}
+
+const GraphTestLink = struct {
+    allocations: usize = 0,
+    executions: usize = 0,
+    opens: usize = 0,
+    closes: usize = 0,
+    uninstalls: usize = 0,
+    resets: usize = 0,
+    last_epoch: u32 = 0,
+    bad_commit: bool = false,
+
+    pub fn hello(_: *@This()) link_mod.LinkError!void {}
+    pub fn capabilities(_: *@This()) link_mod.LinkError!shared.capabilities.Report {
+        return .{};
+    }
+    pub fn alloc(self: *@This(), _: u64, _: u32) link_mod.LinkError!link_mod.AllocResult {
+        self.allocations += 1;
+        return error.RemoteOutOfMemory;
+    }
+    pub fn free(_: *@This(), _: wire.TensorRange) link_mod.LinkError!link_mod.OpTiming {
+        return .{};
+    }
+    pub fn upload(_: *@This(), _: wire.TensorRange, _: []const u8) link_mod.LinkError!link_mod.OpTiming {
+        return error.RemoteUnsupportedOp;
+    }
+    pub fn inference(self: *@This(), payload: shared.engine.rpc.Payload) link_mod.LinkError!link_mod.InferenceReply {
+        switch (payload) {
+            .open_session => self.opens += 1,
+            .close_session => self.closes += 1,
+            .uninstall_model => self.uninstalls += 1,
+            .reset_session => self.resets += 1,
+            .execute => |command| {
+                self.executions += 1;
+                self.last_epoch = command.session_epoch;
+                const emit = command.flags & shared.engine.command.Flags.emit_logits != 0;
+                return .{ .result = .{
+                    .session_slot = command.session_slot,
+                    .epoch = command.session_epoch,
+                    .committed_tokens = command.first_position + command.valid_tokens + @as(u32, @intFromBool(self.bad_commit)),
+                    .flags = if (emit) shared.engine.rpc.ResultFlags.has_token else 0,
+                    .token_id = if (emit) 25 else 0,
+                    .logit = if (emit) 1.25 else 0,
+                    .status = 0,
+                    .cycles = 225,
+                    .metrics_level = command.metrics_level,
+                } };
+            },
+            else => return error.RemoteUnsupportedOp,
+        }
+        return .{};
+    }
+};
+
+test "graph program is validated and preserved without invoking the default runner" {
+    const spec = model_spec.bonsai_1_7b;
+    const original = try engine.runner.qwen3(spec);
+    var external = original;
+    std.mem.copyBackwards(u32, external.words[1 .. external.len + 1], external.words[0..external.len]);
+    external.words[0] = @intFromEnum(shared.engine.program.Stage.nop);
+    external.len += 1;
+    try validateGraphProgram(spec, .q1_0, &external, 32);
+    const selected = try installationProgram(spec, .{}, external);
+    try std.testing.expectEqualSlices(u32, external.slice(), selected.slice());
+    const normal = try installationProgram(spec, .{}, null);
+    try std.testing.expectEqualSlices(u32, original.slice(), normal.slice());
+    try std.testing.expect(modelHash(spec, .q1_0, &selected) != modelHash(spec, .q1_0, &normal));
+    external.words[1] |= 1 << 5;
+    try std.testing.expectError(error.InvalidProgramWord, installationProgram(spec, .{}, external));
+    try std.testing.expectEqual(@as(u32, 0), selected.words[1]);
+    const four_b = try engine.runner.qwen3(model_spec.bonsai_4b);
+    try validateGraphProgram(model_spec.bonsai_4b, .q1_0, &four_b, 32);
+    try std.testing.expectError(error.InvalidProgramSequence, validateGraphProgram(model_spec.bonsai_4b, .q1_0, &original, 32));
+    try std.testing.expectError(error.UnsupportedGraphModel, validateGraphProgram(model_spec.bonsai_8b, .q1_0, &original, 32));
+    try validateGraphProgram(spec, .q2_0, &original, 32);
+    try std.testing.expect(modelHash(spec, .q1_0, &original) != modelHash(spec, .q2_0, &original));
+    try std.testing.expectError(error.UnsupportedGraphModel, validateGraphProgram(model_spec.bonsai_4b, .q2_0, &four_b, 32));
+    try std.testing.expectError(error.UnsupportedGraphModel, validateGraphProgram(model_spec.bonsai_8b, .q2_0, &original, 32));
+    try std.testing.expectError(error.InvalidGraphCapacity, validateGraphProgram(spec, .q1_0, &original, 0));
+    try std.testing.expectError(error.InvalidGraphCapacity, validateGraphProgram(spec, .q1_0, &original, spec.context_length + 1));
+}
+
+test "graph install rejects invalid source metadata before allocation even in mock mode" {
+    var link: GraphTestLink = .{};
+    const device = try Device.create(std.testing.allocator, link_mod.Client.init(&link));
+    defer device.destroy();
+    device.enableMockExecutor();
+    var byte = [_]u8{0};
+    const sources: engine.model.ModelSources = .{
+        .metadata = std.mem.zeroes(model_spec.GgufMetadata),
+        .weight_format = .q1_0,
+        .embedding = .{ .identity = 1, .format = .q1_0, .shape = engine.model.TensorShape.matrix(1, 1), .bytes = &byte },
+        .lm_head = null,
+        .output_norm = .{ .identity = 2, .shape = engine.model.TensorShape.vector(1), .bytes = &byte },
+        .layers = &.{},
+    };
+    const program = try engine.runner.qwen3(model_spec.bonsai_1_7b);
+    try std.testing.expectError(error.MetadataMismatch, device.installGraph(sources, program, 32));
+    try std.testing.expectEqual(@as(usize, 0), link.allocations);
+    try std.testing.expectEqual(@as(usize, 0), link.opens);
+    try std.testing.expectEqual(ResidencyPhase.idle, device.residency.phase);
+}
+
+test "graph session reuses validated execution reset and cleanup callbacks" {
+    var link: GraphTestLink = .{};
+    const device = try Device.create(std.testing.allocator, link_mod.Client.init(&link));
+    defer device.destroy();
+    device.engine_clock_hz = 225_000_000;
+    device.residency.phase = .installed;
+    {
+        const model = try std.testing.allocator.create(ModelHandle);
+        model.* = .{ .device = device, .context_tokens = 32, .vocabulary_size = 32, .mock = false };
+        var params: CSessionParams = std.mem.zeroes(CSessionParams);
+        params.struct_size = @sizeOf(CSessionParams);
+        params.capacity_tokens = 16;
+        var raw: ?*anyopaque = null;
+        try graphStatus(openSession(model, &params, &raw));
+        const session = try std.testing.allocator.create(GraphSession);
+        session.* = .{ .model = model, .session = @ptrCast(@alignCast(raw.?)) };
+        defer session.destroy();
+        const prefill = try session.execute(&.{ 9, 4 }, 0, false);
+        try std.testing.expectEqual(@as(?u32, null), prefill.token);
+        try std.testing.expectEqual(@as(u32, 2), prefill.committed_tokens);
+        const output = try session.execute(&.{5}, 2, true);
+        try std.testing.expectEqual(@as(?u32, 25), output.token);
+        try std.testing.expectEqual(@as(f32, 1.25), output.winning_logit);
+        try std.testing.expectEqual(@as(u64, 225), output.device_cycles);
+        try std.testing.expectEqual(@as(u64, 1000), output.device_time_ns);
+        try std.testing.expectError(error.InvalidGraphRequest, session.execute(&.{5}, 0, true));
+        try std.testing.expectError(error.InvalidGraphRequest, session.execute(&.{32}, 3, true));
+        try std.testing.expectError(error.InvalidGraphRequest, session.execute(&.{}, 3, false));
+        try std.testing.expectEqual(@as(usize, 2), link.executions);
+        link.bad_commit = true;
+        try std.testing.expectError(error.GraphDeviceFailure, session.execute(&.{5}, 3, true));
+        try std.testing.expectEqual(@as(u32, 3), session.session.committed_tokens);
+        link.bad_commit = false;
+        try session.reset();
+        try std.testing.expectEqual(@as(usize, 1), link.resets);
+        const restarted = try session.execute(&.{7}, 0, true);
+        try std.testing.expectEqual(@as(u32, 1), restarted.committed_tokens);
+        try std.testing.expectEqual(@as(u32, 2), link.last_epoch);
+    }
+    try std.testing.expectEqual(@as(usize, 1), link.opens);
+    try std.testing.expectEqual(@as(usize, 1), link.closes);
+    try std.testing.expectEqual(@as(usize, 1), link.uninstalls);
+    try std.testing.expectEqual(ResidencyPhase.idle, device.residency.phase);
 }

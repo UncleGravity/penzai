@@ -1,0 +1,254 @@
+`default_nettype none
+
+// Bounded experimental command/DDR composition, scratch protocol v2. Exactly
+// one compute fabric and one arena set are instantiated. No production Qwen3
+// datapath, implicit allocator, graph scheduler or second projection engine.
+// Opcodes0..3 match bonsai2_compute;4=raw DMA load,5=raw DMA store,
+//6=vector,7=GDN,8=elementwise,9=RoPE,10=embedding,11=attention,12=F16.
+// Embedding/attention use the same four-port reader with exclusive ownership.
+// cfg_external_address names a port-major packed projection
+// weight tile or DMA bytes; cfg_byte_count is authoritative only for DMA and
+// ignored by compute. Projection weights always contain144/432 beats per port.
+// The caller supplies all weight-row bindings and the ordered finite recipe.
+//
+// All descriptors are captured at admission. Child completion is consumed into
+// a joint held result only after scratch ownership and both AXI islands drain.
+// On failure, accepted writes are not rolled back. Clear cancels completion and
+// scratch responses, but old AXI ownership quarantines host/config until drain.
+// Status0 success;1..7 compute status;0x1x DMA status;0x2x weight-reader status;
+//0x80 invalid opcode,0x81 invalid full weight range,0x82 internal child tag.
+module bonsai2_system #(parameter integer ADDR_W=40) (
+    input wire clk,rst_n,clear,
+    output wire [31:0] protocol_version,
+    input wire cfg_valid,output wire cfg_ready,
+    input wire [7:0] cfg_op,input wire [31:0] cfg_tag,
+    input wire [3:0] cfg_tokens,input wire [15:0] cfg_columns,input wire cfg_l2,
+    input wire [31:0] cfg_epsilon,
+    input wire [1:0] cfg_source_region,cfg_destination_region,cfg_aux_region,
+    input wire [16:0] cfg_source_offset,cfg_destination_offset,cfg_aux_offset,
+    input wire [16:0] cfg_output_stride,input wire [2:0] cfg_first_token,
+    input wire [7:0] cfg_first_block,
+    input wire [11:0] cfg_regions,input wire [101:0] cfg_offsets,
+    input wire [255:0] cfg_parameters,input wire [255:0] cfg_addresses,
+    input wire [63:0] cfg_external_address,input wire [16:0] cfg_byte_count,
+    output wire busy,output wire done_valid,input wire done_ready,
+    output wire [31:0] done_tag,output wire [7:0] done_status,
+    input wire host_req_valid,output wire host_req_ready,
+    input wire [63:0] host_req_control,input wire [271:0] host_req_data,
+    output wire host_rsp_valid,input wire host_rsp_ready,
+    output wire [31:0] host_rsp_tag,output wire [7:0] host_rsp_status,
+    output wire [271:0] host_rsp_data,
+    output wire [4*ADDR_W-1:0] m_axi_weight_araddr,
+    output wire [31:0] m_axi_weight_arlen,output wire [11:0] m_axi_weight_arsize,
+    output wire [7:0] m_axi_weight_arburst,
+    output wire [3:0] m_axi_weight_arvalid,input wire [3:0] m_axi_weight_arready,
+    input wire [511:0] m_axi_weight_rdata,input wire [7:0] m_axi_weight_rresp,
+    input wire [3:0] m_axi_weight_rlast,m_axi_weight_rvalid,
+    output wire [3:0] m_axi_weight_rready,
+    output wire [ADDR_W-1:0] m_axi_dma_araddr,
+    output wire [7:0] m_axi_dma_arlen,output wire [2:0] m_axi_dma_arsize,
+    output wire [1:0] m_axi_dma_arburst,
+    output wire m_axi_dma_arvalid,input wire m_axi_dma_arready,
+    input wire [127:0] m_axi_dma_rdata,input wire [1:0] m_axi_dma_rresp,
+    input wire m_axi_dma_rlast,m_axi_dma_rvalid,output wire m_axi_dma_rready,
+    output wire [ADDR_W-1:0] m_axi_dma_awaddr,
+    output wire [7:0] m_axi_dma_awlen,output wire [2:0] m_axi_dma_awsize,
+    output wire [1:0] m_axi_dma_awburst,
+    output wire m_axi_dma_awvalid,input wire m_axi_dma_awready,
+    output wire [127:0] m_axi_dma_wdata,output wire [15:0] m_axi_dma_wstrb,
+    output wire m_axi_dma_wlast,m_axi_dma_wvalid,input wire m_axi_dma_wready,
+    input wire [1:0] m_axi_dma_bresp,input wire m_axi_dma_bvalid,
+    output wire m_axi_dma_bready
+);
+    localparam [1:0] IDLE=0,START=1,RUN=2,DONE=3;
+    reg [1:0] state_q;
+    reg [7:0] op_q,status_q;
+    reg [31:0] tag_q,epsilon_q;
+    reg [3:0] tokens_q;
+    reg [15:0] columns_q;
+    reg l2_q;
+    reg [1:0] source_region_q,destination_region_q,aux_region_q;
+    reg [16:0] source_offset_q,destination_offset_q,aux_offset_q,stride_q,byte_count_q;
+    reg [2:0] first_token_q;
+    reg [7:0] first_block_q;
+    reg [11:0] regions_q;
+    reg [101:0] offsets_q;
+    reg [255:0] parameters_q,addresses_q;
+    reg [63:0] external_address_q;
+    reg compute_completed_q,dma_completed_q,weights_started_q,weights_completed_q,weights_aborted_q;
+    reg inject_weight_error_q;
+    wire enabled=rst_n&&!clear;
+    wire projection=op_q==8'd3;
+    wire dma_owner=op_q==8'd4 || op_q==8'd5;
+    wire [31:0] weight_beats=columns_q==16'd6144 ? 32'd432:32'd144;
+    wire [64:0] proposed_weight_end={1'b0,cfg_external_address}+
+        (cfg_columns==16'd6144 ? 65'd27648:65'd9216);
+    wire weight_range_ok=cfg_external_address!=0 && cfg_external_address[3:0]==0 &&
+        (cfg_external_address>>ADDR_W)==0 && proposed_weight_end<=(65'd1<<ADDR_W);
+    assign protocol_version=32'd2;
+
+    wire compute_ready,compute_busy,compute_done,compute_done_ready;
+    wire [31:0] compute_tag;
+    wire [7:0] compute_status;
+    wire dma_ready,dma_busy,dma_done,dma_done_ready;
+    wire [31:0] dma_tag;
+    wire [7:0] dma_status;
+    wire weight_cmd_ready,weight_busy,weight_done,weight_done_error;
+    wire [7:0] weight_done_status;
+    wire host_enabled=enabled && state_q==IDLE && dma_ready && weight_cmd_ready;
+    wire compute_host_ready,compute_host_rsp;
+    assign host_req_ready=host_enabled && compute_host_ready;
+    assign host_rsp_valid=host_enabled && compute_host_rsp;
+    wire all_idle=compute_ready && !compute_busy && dma_ready && !dma_busy &&
+        weight_cmd_ready && !weight_busy;
+    assign cfg_ready=enabled && state_q==IDLE && all_idle && !host_req_valid;
+    assign busy=state_q!=IDLE || compute_busy || dma_busy || weight_busy || !dma_ready || !weight_cmd_ready;
+    assign done_valid=enabled && state_q==DONE;
+    assign done_tag=tag_q;
+    assign done_status=status_q;
+    wire compute_start=enabled && state_q==START && !dma_owner;
+    wire dma_start=enabled && state_q==START && dma_owner;
+    assign compute_done_ready=enabled && state_q==RUN && !dma_owner && !compute_completed_q;
+    assign dma_done_ready=enabled && state_q==RUN && dma_owner && !dma_completed_q;
+    wire compute_finish=compute_done && compute_done_ready;
+    wire dma_finish=dma_done && dma_done_ready;
+
+    wire compute_req,compute_req_ready,compute_rsp,compute_rsp_ready;
+    wire [63:0] compute_control;
+    wire [271:0] compute_data;
+    wire dma_req,dma_req_ready,dma_rsp,dma_rsp_ready;
+    wire [63:0] dma_control;
+    wire [271:0] dma_data;
+    wire memory_req,memory_ready,memory_rsp,memory_rsp_ready;
+    wire [63:0] memory_control;
+    wire [271:0] memory_request_data,memory_response_data;
+    wire [31:0] memory_tag;
+    wire [7:0] memory_status;
+    wire use_dma=state_q!=IDLE && dma_owner;
+    assign memory_req=use_dma?dma_req:compute_req;
+    assign memory_control=use_dma?dma_control:compute_control;
+    assign memory_request_data=use_dma?dma_data:compute_data;
+    assign memory_rsp_ready=use_dma?dma_rsp_ready:compute_rsp_ready;
+    assign dma_req_ready=use_dma&&memory_ready;
+    assign compute_req_ready=!use_dma&&memory_ready;
+    assign dma_rsp=use_dma&&memory_rsp;
+    assign compute_rsp=!use_dma&&memory_rsp;
+    bonsai2_memory memory(.clk(clk),.rst_n(rst_n),.clear(clear),
+        .req_valid(memory_req),.req_ready(memory_ready),.req_control(memory_control),.req_data(memory_request_data),
+        .rsp_valid(memory_rsp),.rsp_ready(memory_rsp_ready),.rsp_tag(memory_tag),.rsp_status(memory_status),.rsp_data(memory_response_data));
+
+    wire compute_weight_ready;
+    wire [511:0] weight_data;
+    wire weight_valid,weight_ready,weight_last,weight_error;
+    wire weight_active=enabled && state_q==RUN && projection && !compute_completed_q;
+    wire weight_cmd_valid=weight_active && !weights_started_q && !compute_done && compute_weight_ready;
+    wire weight_finish=weight_done && enabled && state_q==RUN && projection;
+    wire weight_abort=enabled && state_q==RUN && projection && weights_started_q &&
+        !weights_completed_q && !weights_aborted_q && compute_finish && compute_status!=0;
+    wire extra_reader=op_q==10 || op_q==11;
+    wire service_read_cmd,service_read_abort,service_read_ready,service_read_done_ready;
+    wire [63:0] service_read_address;wire [31:0] service_read_beats;wire [3:0] service_read_mask;
+    assign weight_ready=extra_reader?service_read_ready:(weight_active && !inject_weight_error_q && compute_weight_ready);
+    bonsai2_services compute(
+        .clk(clk),.rst_n(rst_n),.clear(clear),.cfg_valid(compute_start),.cfg_ready(compute_ready),
+        .cfg_op(op_q),.cfg_tag(tag_q),.cfg_tokens(tokens_q),.cfg_columns(columns_q),.cfg_l2(l2_q),.cfg_epsilon(epsilon_q),
+        .cfg_source_region(source_region_q),.cfg_destination_region(destination_region_q),.cfg_aux_region(aux_region_q),
+        .cfg_source_offset(source_offset_q),.cfg_destination_offset(destination_offset_q),.cfg_aux_offset(aux_offset_q),
+        .cfg_output_stride(stride_q),.cfg_first_token(first_token_q),.cfg_first_block(first_block_q),
+        .cfg_regions(regions_q),.cfg_offsets(offsets_q),.cfg_parameters(parameters_q),.cfg_addresses(addresses_q),
+        .busy(compute_busy),.done_valid(compute_done),.done_ready(compute_done_ready),.done_tag(compute_tag),.done_status(compute_status),
+        .weight_valid(weight_active && (inject_weight_error_q || weight_valid)),.weight_ready(compute_weight_ready),
+        .weight_data(inject_weight_error_q?512'd0:weight_data),
+        .weight_last(!inject_weight_error_q && weight_last),.weight_error(inject_weight_error_q || weight_error),
+        .read_cmd_valid(service_read_cmd),.read_cmd_ready(weight_cmd_ready),.read_cmd_base_addr(service_read_address),
+        .read_cmd_port_beats(service_read_beats),.read_cmd_port_mask(service_read_mask),.read_abort(service_read_abort),
+        .read_data(weight_data),.read_valid(extra_reader && weight_valid),.read_ready(service_read_ready),
+        .read_last(weight_last),.read_error(weight_error),.read_busy(weight_busy),.read_done_valid(extra_reader && weight_done),
+        .read_done_ready(service_read_done_ready),.read_done_error(weight_done_error),.read_done_status(weight_done_status),
+        .host_req_valid(host_enabled && host_req_valid),.host_req_ready(compute_host_ready),
+        .host_req_control(host_req_control),.host_req_data(host_req_data),
+        .host_rsp_valid(compute_host_rsp),.host_rsp_ready(host_enabled && host_rsp_ready),
+        .host_rsp_tag(host_rsp_tag),.host_rsp_status(host_rsp_status),.host_rsp_data(host_rsp_data),
+        .mem_req_valid(compute_req),.mem_req_ready(compute_req_ready),.mem_req_control(compute_control),.mem_req_data(compute_data),
+        .mem_rsp_valid(compute_rsp),.mem_rsp_ready(compute_rsp_ready),.mem_rsp_tag(memory_tag),.mem_rsp_status(memory_status),.mem_rsp_data(memory_response_data));
+    weight_quad128 #(.ADDR_W(ADDR_W)) weights(
+        .clk(clk),.rst_n(rst_n),.clear(clear),.abort_run(weight_abort || (extra_reader && service_read_abort)),
+        .cmd_valid(extra_reader?service_read_cmd:weight_cmd_valid),.cmd_ready(weight_cmd_ready),.cmd_base_addr(extra_reader?service_read_address:external_address_q),
+        .cmd_port_beats(extra_reader?service_read_beats:weight_beats),.cmd_port_mask(extra_reader?service_read_mask:4'b1111),
+        .weight_data(weight_data),.weight_valid(weight_valid),.weight_ready(weight_ready),.weight_last(weight_last),.weight_error(weight_error),
+        .busy(weight_busy),.done_valid(weight_done),.done_ready(extra_reader?service_read_done_ready:(enabled && state_q==RUN && projection)),
+        .done_error(weight_done_error),.done_status(weight_done_status),
+        .m_axi_araddr(m_axi_weight_araddr),.m_axi_arlen(m_axi_weight_arlen),.m_axi_arsize(m_axi_weight_arsize),
+        .m_axi_arburst(m_axi_weight_arburst),.m_axi_arvalid(m_axi_weight_arvalid),.m_axi_arready(m_axi_weight_arready),
+        .m_axi_rdata(m_axi_weight_rdata),.m_axi_rresp(m_axi_weight_rresp),.m_axi_rlast(m_axi_weight_rlast),
+        .m_axi_rvalid(m_axi_weight_rvalid),.m_axi_rready(m_axi_weight_rready),
+        .metrics_axi_r_beats(),.metrics_axi_r_gap_ports(),.metrics_zip_skew());
+    bonsai2_dma #(.ADDR_W(ADDR_W)) dma(
+        .clk(clk),.rst_n(rst_n),.clear(clear),.cfg_valid(dma_start),.cfg_ready(dma_ready),.cfg_tag(tag_q),
+        .cfg_store(op_q==5),.cfg_region(op_q==5?source_region_q:destination_region_q),
+        .cfg_external_address(external_address_q),.cfg_scratch_offset(op_q==5?source_offset_q:destination_offset_q),.cfg_byte_count(byte_count_q),
+        .busy(dma_busy),.done_valid(dma_done),.done_ready(dma_done_ready),.done_tag(dma_tag),.done_status(dma_status),
+        .mem_req_valid(dma_req),.mem_req_ready(dma_req_ready),.mem_req_control(dma_control),.mem_req_data(dma_data),
+        .mem_rsp_valid(dma_rsp),.mem_rsp_ready(dma_rsp_ready),.mem_rsp_tag(memory_tag),.mem_rsp_status(memory_status),.mem_rsp_data(memory_response_data),
+        .m_axi_araddr(m_axi_dma_araddr),.m_axi_arlen(m_axi_dma_arlen),.m_axi_arsize(m_axi_dma_arsize),.m_axi_arburst(m_axi_dma_arburst),
+        .m_axi_arvalid(m_axi_dma_arvalid),.m_axi_arready(m_axi_dma_arready),.m_axi_rdata(m_axi_dma_rdata),.m_axi_rresp(m_axi_dma_rresp),
+        .m_axi_rlast(m_axi_dma_rlast),.m_axi_rvalid(m_axi_dma_rvalid),.m_axi_rready(m_axi_dma_rready),
+        .m_axi_awaddr(m_axi_dma_awaddr),.m_axi_awlen(m_axi_dma_awlen),.m_axi_awsize(m_axi_dma_awsize),.m_axi_awburst(m_axi_dma_awburst),
+        .m_axi_awvalid(m_axi_dma_awvalid),.m_axi_awready(m_axi_dma_awready),.m_axi_wdata(m_axi_dma_wdata),.m_axi_wstrb(m_axi_dma_wstrb),
+        .m_axi_wlast(m_axi_dma_wlast),.m_axi_wvalid(m_axi_dma_wvalid),.m_axi_wready(m_axi_dma_wready),
+        .m_axi_bresp(m_axi_dma_bresp),.m_axi_bvalid(m_axi_dma_bvalid),.m_axi_bready(m_axi_dma_bready));
+
+    always @(posedge clk)begin
+        if(!rst_n || clear)begin
+            state_q<=IDLE;op_q<=0;status_q<=0;tag_q<=0;tokens_q<=0;columns_q<=0;l2_q<=0;epsilon_q<=0;
+            source_region_q<=0;destination_region_q<=0;aux_region_q<=0;
+            source_offset_q<=0;destination_offset_q<=0;aux_offset_q<=0;stride_q<=0;first_token_q<=0;
+            first_block_q<=0;regions_q<=0;offsets_q<=0;parameters_q<=0;addresses_q<=0;
+            external_address_q<=0;byte_count_q<=0;compute_completed_q<=0;dma_completed_q<=0;
+            weights_started_q<=0;weights_completed_q<=0;weights_aborted_q<=0;inject_weight_error_q<=0;
+        end else case(state_q)
+            IDLE:if(cfg_valid && cfg_ready)begin
+                op_q<=cfg_op;tag_q<=cfg_tag;tokens_q<=cfg_tokens;columns_q<=cfg_columns;l2_q<=cfg_l2;epsilon_q<=cfg_epsilon;
+                source_region_q<=cfg_source_region;destination_region_q<=cfg_destination_region;aux_region_q<=cfg_aux_region;
+                source_offset_q<=cfg_source_offset;destination_offset_q<=cfg_destination_offset;aux_offset_q<=cfg_aux_offset;
+                stride_q<=cfg_output_stride;first_token_q<=cfg_first_token;external_address_q<=cfg_external_address;byte_count_q<=cfg_byte_count;
+                first_block_q<=cfg_first_block;regions_q<=cfg_regions;offsets_q<=cfg_offsets;parameters_q<=cfg_parameters;addresses_q<=cfg_addresses;
+                compute_completed_q<=0;dma_completed_q<=0;weights_started_q<=0;weights_completed_q<=0;weights_aborted_q<=0;inject_weight_error_q<=0;
+                status_q<=cfg_op>12?8'h80:(cfg_op==3 && !weight_range_ok)?8'h81:
+                    (cfg_op>=6 && (cfg_byte_count!=0 || (cfg_op!=10 && cfg_op!=11 && cfg_external_address!=0)))?8'd3:0;
+                state_q<=(cfg_op>12 || (cfg_op==3 && !weight_range_ok) ||
+                    (cfg_op>=6 && (cfg_byte_count!=0 || (cfg_op!=10 && cfg_op!=11 && cfg_external_address!=0))))?DONE:START;
+            end
+            START:if(dma_owner?dma_ready:compute_ready)state_q<=RUN;
+            RUN:begin
+                if(weight_cmd_valid && weight_cmd_ready)weights_started_q<=1;
+                if(weight_abort)weights_aborted_q<=1;
+                if(inject_weight_error_q && compute_weight_ready)inject_weight_error_q<=0;
+                if(weight_finish)begin
+                    weights_completed_q<=1;
+                    if(weight_done_error)begin
+                        if(status_q==0)status_q<=8'h20|weight_done_status;
+                        inject_weight_error_q<=1;
+                    end
+                end
+                if(compute_finish)begin
+                    compute_completed_q<=1;inject_weight_error_q<=0;
+                    // First observed error sticks; a simultaneous terminal
+                    // compute error takes precedence over weight completion.
+                    if(compute_tag!=tag_q)status_q<=8'h82;
+                    else if(status_q==0 && compute_status!=0)status_q<=compute_status;
+                end
+                if(dma_finish)begin
+                    dma_completed_q<=1;
+                    if(dma_tag!=tag_q)status_q<=8'h82;
+                    else if(dma_status!=0)status_q<=8'h10|dma_status;
+                end
+                if(all_idle && (dma_owner?dma_completed_q:
+                    (compute_completed_q && (!projection || !weights_started_q || weights_completed_q || weights_aborted_q))))state_q<=DONE;
+            end
+            DONE:if(done_ready)state_q<=IDLE;
+            default:begin state_q<=DONE;status_q<=8'h80;end
+        endcase
+    end
+endmodule
+`default_nettype wire

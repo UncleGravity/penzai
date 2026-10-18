@@ -1,14 +1,15 @@
-//! Thin llama.cpp integration for the default whole-token executor.
+//! llama.cpp integration for the direct and validated graph frontends.
 //!
 //! Model loading and context execution intentionally use llama.cpp's public
-//! APIs. The selected Penzai ggml device advertises `penzai.inference.v1`, so
-//! this CLI, llama-cli, and llama-server all exercise the same patched path.
+//! APIs. The default uses `penzai.inference.v1`; the opt-in graph frontend
+//! validates real CPU-built graphs and executes their plans on the device.
 const std = @import("std");
 const c = @import("c");
 const build_options = @import("build_options");
 const shared = @import("shared");
 const backend_mod = @import("backend");
 const link_mod = @import("link");
+const GraphRuntime = @import("graph_runtime.zig").Runtime;
 
 const clock = shared.timing;
 const metrics = shared.engine.metrics;
@@ -27,9 +28,12 @@ pub const Error = error{
     BackendHandshakeFailed,
     MetricsUnsupported,
     InvalidSampledResult,
+    GraphInitFailed,
+    GraphAttachFailed,
 } || std.mem.Allocator.Error || std.Io.Writer.Error;
 
 pub const Options = struct {
+    frontend: enum { direct, graph } = .direct,
     model_path: []const u8 = build_options.default_model_path,
     prompt: []const u8 = "Hello",
     prompt_tokens: ?u32 = null,
@@ -103,6 +107,7 @@ pub fn runPrompt(
     const device = backend_mod.Device.createWithBuffers(allocator, link, options.buffers) catch
         return error.BackendHandshakeFailed;
     defer device.destroy();
+    device.setMetricsClock(io);
     device.setMetricsLevel(options.metrics) catch |err| switch (err) {
         error.MetricsUnsupported => return error.MetricsUnsupported,
         else => return error.BackendHandshakeFailed,
@@ -114,9 +119,9 @@ pub fn runPrompt(
     defer c.llama_backend_free();
     c.llama_log_set(&quietLog, null);
 
-    var model_params = acceleratedModelParams();
+    var model_params = frontendModelParams(options);
     var devices = [_]c.ggml_backend_dev_t{ @ptrCast(device.ggmlDevice()), null };
-    model_params.devices = &devices;
+    if (options.frontend == .direct) model_params.devices = &devices;
     const load_start = clock.nowNs(io);
     const model = c.llama_model_load_from_file(model_path.ptr, model_params) orelse
         return error.ModelLoadFailed;
@@ -124,10 +129,17 @@ pub fn runPrompt(
     defer c.llama_model_free(model);
 
     const vocab = c.llama_model_get_vocab(model) orelse return error.ModelLoadFailed;
-    const ctx_params = contextParams(options);
+    var graph_runtime: ?GraphRuntime = if (options.frontend == .graph)
+        GraphRuntime.init(allocator, io, device, model, options.n_ctx, options.buffers) catch return error.GraphInitFailed
+    else
+        null;
+    defer if (graph_runtime) |*runtime| runtime.deinit();
+    var ctx_params = contextParams(options);
+    if (graph_runtime) |*runtime| runtime.contextParams(&ctx_params);
     const ctx = c.llama_init_from_model(model, ctx_params) orelse
         return error.ContextInitFailed;
     defer c.llama_free(ctx);
+    if (graph_runtime) |*runtime| try runtime.attach(ctx);
 
     var sampler_params = c.llama_sampler_chain_default_params();
     sampler_params.no_perf = true;
@@ -161,7 +173,7 @@ pub fn runPrompt(
 
     const prefill_start = clock.nowNs(io);
     _ = device.takeMetrics();
-    try decodeTokenBatches(ctx, tokens[0..n_past], 0, options.n_batch);
+    try decodeTokenBatches(ctx, tokens[0..n_past], 0, batchLimit(options));
     const prefill_end = clock.nowNs(io);
     const prefill_ns = clock.elapsed(prefill_start, prefill_end);
     const prefill_metrics = device.takeMetrics();
@@ -202,12 +214,14 @@ pub fn runPrompt(
         clock.elapsed(prefill_start, first_output_ns);
 
     if (!options.token_ids and generated > 0) try writer.writeByte('\n');
+    if (graph_runtime) |*runtime| try runtime.report(writer);
     try writer.print(
-        "benchmark_result schema=2 device={s} prompt_tokens={d} generated_tokens={d}" ++
+        "benchmark_result schema=2 device={s} frontend={s} prompt_tokens={d} generated_tokens={d}" ++
             " model_load_ns={d} prefill_wall_ns={d} generation_wall_ns={d}" ++
             " output_ttft_ns={d} metrics={s}\n",
         .{
             options.device_label,
+            @tagName(options.frontend),
             token_buffer.prompt_len,
             generated,
             model_load_ns,
@@ -232,6 +246,8 @@ pub fn runPrompt(
             .engine_cycles = prefill_metrics.device_cycles +| decode_metrics.device_cycles,
         };
         try writeMetricsSummary(writer, summary, options.metrics);
+        try writeExecutionTiming(writer, "prefill", prefill_metrics);
+        try writeExecutionTiming(writer, "decode", decode_metrics);
         if (options.hardware_metrics) {
             try writeHardwareMetrics(writer, "prefill", prefill_metrics);
             try writeHardwareMetrics(writer, "decode", decode_metrics);
@@ -240,6 +256,7 @@ pub fn runPrompt(
 }
 
 pub fn runLogitsCheck(
+    io: std.Io,
     allocator: std.mem.Allocator,
     writer: *std.Io.Writer,
     link: link_mod.Client,
@@ -263,13 +280,14 @@ pub fn runLogitsCheck(
     const device = backend_mod.Device.createWithBuffers(allocator, link, options.buffers) catch
         return error.BackendHandshakeFailed;
     defer device.destroy();
+    device.setMetricsClock(io);
     device.setMetricsLevel(options.metrics) catch |err| switch (err) {
         error.MetricsUnsupported => return error.MetricsUnsupported,
         else => return error.BackendHandshakeFailed,
     };
-    var accelerated_params = acceleratedModelParams();
+    var accelerated_params = frontendModelParams(options);
     var devices = [_]c.ggml_backend_dev_t{ @ptrCast(device.ggmlDevice()), null };
-    accelerated_params.devices = &devices;
+    if (options.frontend == .direct) accelerated_params.devices = &devices;
     const accelerated_model = c.llama_model_load_from_file(model_path.ptr, accelerated_params) orelse
         return error.ModelLoadFailed;
     defer c.llama_model_free(accelerated_model);
@@ -286,10 +304,17 @@ pub fn runLogitsCheck(
     const cpu_ctx = c.llama_init_from_model(cpu_model, cpu_context_params) orelse
         return error.ContextInitFailed;
     defer c.llama_free(cpu_ctx);
-    const accelerated_context_params = contextParams(options);
+    var graph_runtime: ?GraphRuntime = if (options.frontend == .graph)
+        GraphRuntime.init(allocator, io, device, accelerated_model, options.n_ctx, options.buffers) catch return error.GraphInitFailed
+    else
+        null;
+    defer if (graph_runtime) |*runtime| runtime.deinit();
+    var accelerated_context_params = contextParams(options);
+    if (graph_runtime) |*runtime| runtime.contextParams(&accelerated_context_params);
     const accelerated_ctx = c.llama_init_from_model(accelerated_model, accelerated_context_params) orelse
         return error.ContextInitFailed;
     defer c.llama_free(accelerated_ctx);
+    if (graph_runtime) |*runtime| try runtime.attach(accelerated_ctx);
 
     const prepared = try preparePrompt(
         allocator,
@@ -312,8 +337,8 @@ pub fn runLogitsCheck(
     if (n_past + options.max_tokens > options.n_ctx) return error.ContextInitFailed;
 
     _ = device.takeMetrics();
-    try decodeTokenBatches(cpu_ctx, tokens[0..n_past], 0, options.n_batch);
-    try decodeTokenBatches(accelerated_ctx, tokens[0..n_past], 0, options.n_batch);
+    try decodeTokenBatches(cpu_ctx, tokens[0..n_past], 0, batchLimit(options));
+    try decodeTokenBatches(accelerated_ctx, tokens[0..n_past], 0, batchLimit(options));
 
     try writer.writeAll("penzai verify logits\n");
     try writer.print("prompt_tokens={d} requested_steps={d} vocab={d}\n", .{
@@ -326,18 +351,10 @@ pub fn runLogitsCheck(
     var max_winner_diff: f32 = 0;
     while (steps < options.max_tokens) : (steps += 1) {
         const cpu_logits = try currentRawLogits(cpu_ctx, vocab_count);
-        const accelerated_logits = try currentRawLogits(accelerated_ctx, vocab_count);
         const cpu_winner = argmaxIndex(cpu_logits);
-        const accelerated_raw_winner = argmaxIndex(accelerated_logits);
-        const accelerated_sampled_token = try currentSampledToken(
-            accelerated_ctx,
-            vocab_count,
-        );
-        if (accelerated_sampled_token != accelerated_raw_winner) {
-            return error.InvalidSampledResult;
-        }
-        const accelerated_winner = accelerated_sampled_token;
-        const accelerated_winner_logit = accelerated_logits[accelerated_winner];
+        const winner = try currentDeviceWinner(accelerated_ctx, vocab_count, options);
+        const accelerated_winner = winner.token;
+        const accelerated_winner_logit = winner.logit;
         const winner_diff = @abs(cpu_logits[cpu_winner] - accelerated_winner_logit);
         max_winner_diff = @max(max_winner_diff, winner_diff);
         if (cpu_winner != accelerated_winner) mismatches += 1;
@@ -363,9 +380,9 @@ pub fn runLogitsCheck(
             options.exact_tokens,
             steps + 1,
             options.max_tokens,
-            c.llama_vocab_is_eog(cpu_vocab, @intCast(cpu_winner)),
+            c.llama_vocab_is_eog(cpu_vocab, @intCast(accelerated_winner)),
         )) break;
-        tokens[n_past] = @intCast(cpu_winner);
+        tokens[n_past] = @intCast(accelerated_winner);
         n_past += 1;
         try decodeTokens(cpu_ctx, tokens[n_past - 1 .. n_past], n_past - 1, true);
         try decodeTokens(accelerated_ctx, tokens[n_past - 1 .. n_past], n_past - 1, true);
@@ -382,6 +399,7 @@ pub fn runLogitsCheck(
         try writer.flush();
         return error.LogitMismatch;
     }
+    if (graph_runtime) |*runtime| try runtime.report(writer);
     try writer.writeAll("check=ok\n");
     if (options.metrics != .none) {
         const measured = device.takeMetrics();
@@ -396,7 +414,14 @@ pub fn runLogitsCheck(
         );
         if (options.hardware_metrics)
             try writeHardwareMetrics(writer, "verification", measured);
+        try writeExecutionTiming(writer, "verification", measured);
     }
+}
+
+fn writeExecutionTiming(writer: *std.Io.Writer, phase: []const u8, measured: backend_mod.MetricsAggregate) std.Io.Writer.Error!void {
+    try writer.print("execution_timing schema=1 phase={s} executions={d} callback_wall_ns={d} device_rpc_ns={d}\n", .{
+        phase, measured.executions, measured.execute_callback_wall_ns, measured.execute_device_rpc_ns,
+    });
 }
 
 fn shouldStopVerification(
@@ -464,6 +489,34 @@ fn writeHardwareMetrics(
     }
 }
 
+fn currentDeviceWinner(ctx: *c.llama_context, vocab_count: usize, options: Options) Error!struct { token: usize, logit: f32 } {
+    if (options.frontend == .graph) {
+        var result: c.struct_penzai_graph_result = std.mem.zeroes(c.struct_penzai_graph_result);
+        result.struct_size = @sizeOf(c.struct_penzai_graph_result);
+        if (!c.penzai_llama_get_graph_result(ctx, &result) or result.flags != c.PENZAI_GRAPH_RESULT_HAS_WINNER or
+            !std.math.isFinite(result.winning_logit)) return error.InvalidSampledResult;
+        const token = try validateSampledToken(result.token, vocab_count);
+        if (token != try currentSampledToken(ctx, vocab_count)) return error.InvalidSampledResult;
+        return .{ .token = token, .logit = result.winning_logit };
+    }
+    const logits = try currentRawLogits(ctx, vocab_count);
+    const token = try currentSampledToken(ctx, vocab_count);
+    if (token != argmaxIndex(logits)) return error.InvalidSampledResult;
+    return .{ .token = token, .logit = logits[token] };
+}
+
+fn batchLimit(options: Options) u32 {
+    return if (options.frontend == .graph) @min(8, options.n_batch, options.n_ubatch) else options.n_batch;
+}
+
+fn frontendModelParams(options: Options) c.llama_model_params {
+    if (options.frontend == .direct) return acceleratedModelParams();
+    var params = c.llama_model_default_params();
+    params.n_gpu_layers = 0;
+    params.use_extra_bufts = false;
+    return params;
+}
+
 fn acceleratedModelParams() c.llama_model_params {
     var params = c.llama_model_default_params();
     params.n_gpu_layers = 999;
@@ -474,8 +527,8 @@ fn acceleratedModelParams() c.llama_model_params {
 fn contextParams(options: Options) c.llama_context_params {
     var params = c.llama_context_default_params();
     params.n_ctx = options.n_ctx;
-    params.n_batch = options.n_batch;
-    params.n_ubatch = options.n_ubatch;
+    params.n_batch = batchLimit(options);
+    params.n_ubatch = if (options.frontend == .graph) batchLimit(options) else options.n_ubatch;
     params.n_seq_max = 1;
     params.n_threads = @intCast(options.threads);
     params.n_threads_batch = @intCast(options.threads);

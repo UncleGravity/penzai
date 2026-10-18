@@ -79,7 +79,7 @@
 
           mkLlamaCpp =
             { pname
-            , patches ? [ ./patches/llama-inference-v1.patch ]
+            , patches ? [ ./patches/llama-inference-v1.patch ./patches/llama-graph-executor.patch ]
             , withUi ? false
             , extraCmakeFlags
             , buildPhase
@@ -491,6 +491,11 @@
         rec {
           packages = rec {
             inherit llama-cpp llama-cpp-dl penzai-backend-so llama-cli-penzai llama-server-penzai;
+
+            # Explicit reference tools for the Bonsai2 experiments. Lazy exports
+            # do not replace the production llama dependency or model profiles.
+            llama-cpp-bonsai2 = (import ./nix/llama-bonsai2.nix { inherit pkgs; }).library;
+            llama-cpp-bonsai2-src = (import ./nix/llama-bonsai2.nix { inherit pkgs; }).source;
 
             penzai = penzai-app;
             penzaid = mkPenzaid "releasefast" "ReleaseFast";

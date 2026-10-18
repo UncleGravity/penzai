@@ -514,6 +514,7 @@ module projection_sink (
         .cfg_ready(reduce_cfg_ready), .cfg_rows(13'd128),
         .cfg_lane_mask(wave_mask(token_mask_q, wave_q)),
         .cfg_epsilon(epsilon_q), .abort_run(child_abort),
+        .cfg_l2(1'b0),
         .busy(reduce_busy),
         .src_req_valid(reduce_src_req_valid),
         .src_req_ready(reduce_src_req_ready),

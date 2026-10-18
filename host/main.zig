@@ -76,6 +76,7 @@ fn runInference(
     options.n_ctx = parsed.context;
     options.n_batch = parsed.batch;
     options.n_ubatch = parsed.ubatch;
+    options.frontend = @enumFromInt(@intFromEnum(parsed.frontend));
     try run_mod.runTcpLlama(init.io, init.gpa, writer, tcpSpec(parsed.endpoint), options);
 }
 
@@ -95,6 +96,7 @@ fn verifyLogits(init: std.process.Init, writer: *std.Io.Writer, parsed: cli.Infe
     options.n_ctx = parsed.context;
     options.n_batch = parsed.batch;
     options.n_ubatch = parsed.ubatch;
+    options.frontend = @enumFromInt(@intFromEnum(parsed.frontend));
     try run_mod.runTcpLogitsCheck(init.io, init.gpa, writer, tcpSpec(parsed.endpoint), options);
 }
 
@@ -240,15 +242,16 @@ fn tcpSpec(endpoint: cli.Endpoint) protocol_transport.TcpSpec {
 fn writeUsage(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll(
         \\usage:
-        \\  penzai run -m MODEL.gguf [--device tcp:HOST:PORT] [--prompt TEXT] [--max-tokens N] [--metrics none|summary|full]
+        \\  penzai run -m MODEL.gguf [--device tcp:HOST:PORT] [--prompt TEXT] [--max-tokens N] [--metrics none|summary|full] [--frontend direct|graph]
         \\  penzai serve -m MODEL.gguf [--device tcp:HOST:PORT] [--host ADDRESS] [--port N] [--context N] [--batch N] [--ubatch N]
-        \\  penzai benchmark inference -m MODEL.gguf [--device tcp:HOST:PORT] [--prompt TEXT] [--max-tokens N] [--metrics summary|full]
-        \\  penzai benchmark hardware -m MODEL.gguf [--device tcp:HOST:PORT] [--prompt TEXT] [--max-tokens N] [--metrics summary|full]
-        \\  penzai verify logits -m MODEL.gguf [--device tcp:HOST:PORT] [--prompt TEXT] [--max-tokens N] [--exact-tokens] [--tolerance F]
+        \\  penzai benchmark inference -m MODEL.gguf [--device tcp:HOST:PORT] [--prompt TEXT] [--max-tokens N] [--metrics summary|full] [--frontend direct|graph]
+        \\  penzai benchmark hardware -m MODEL.gguf [--device tcp:HOST:PORT] [--prompt TEXT] [--max-tokens N] [--metrics summary|full] [--frontend direct|graph]
+        \\  penzai verify logits -m MODEL.gguf [--device tcp:HOST:PORT] [--prompt TEXT] [--max-tokens N] [--exact-tokens] [--tolerance F] [--frontend direct|graph]
         \\  penzai inspect device [--device tcp:HOST:PORT]
         \\  penzai help
         \\
         \\The default device is tcp:127.0.0.1:29092.
+        \\The default frontend is direct; graph supports Bonsai 1.7B/4B Q1 and ternary 1.7B Q2_0_g64.
         \\`serve` launches a persistent server with one active greedy sequence; PENZAI_LLAMA_SERVER overrides the executable.
         \\
     );

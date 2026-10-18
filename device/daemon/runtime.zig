@@ -104,6 +104,7 @@ pub fn RuntimeFor(comptime Heap: type, comptime HardwareDriver: type) type {
                 .free => |release_request| self.release(release_request),
                 .upload => |upload_request| self.upload(upload_request),
                 .inference => |inference| self.dispatchInference(inference),
+                .bonsai2 => error.UnsupportedOp,
             };
         }
 
@@ -334,4 +335,10 @@ test "test runtime reports no accelerator and rejects inference" {
             .bytes = &[_]u8{0} ** rpc.slot_len,
         },
     }, null));
+}
+
+test "production runtime explicitly rejects Bonsai command extension" {
+    var runtime = try Runtime.init(std.testing.allocator, 4096);
+    defer runtime.deinit();
+    try std.testing.expectError(error.UnsupportedOp, runtime.dispatch(.{ .bonsai2 = .{ .request_id = 19, .action = 1, .bytes = &.{} } }, null));
 }

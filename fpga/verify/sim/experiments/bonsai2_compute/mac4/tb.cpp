@@ -1,0 +1,77 @@
+#include "Vbonsai2_mac4.h"
+#include "verilated.h"
+#include "../gdn/oracle.h"
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <vector>
+using gdn_test::bits;
+using gdn_test::value;
+using Words=std::array<uint32_t,4>;
+struct Beat{Words data,weight;};
+static void check(bool ok,const char*s){if(!ok){std::fprintf(stderr,"FAIL %s\n",s);std::abort();}}
+struct Sim{
+    Vbonsai2_mac4 d;uint64_t cycles=0,cases=0,accepted=0,cancelled=0;uint32_t tag=0;
+    double max_abs=0,max_relative=0;
+    Sim(){d.rst_n=0;step();step();d.rst_n=1;step();}
+    void step(){d.clk=0;d.eval();d.clk=1;d.eval();d.clk=0;d.eval();++cycles;}
+    void start(unsigned count){
+        check(d.cfg_ready,"MAC launch readiness");d.cfg_valid=1;d.cfg_terms=count;d.cfg_tag=++tag;d.done_ready=0;step();
+        d.cfg_valid=0;d.cfg_terms=0;d.cfg_tag=0;d.eval();
+    }
+    void send(const Beat&b,bool last){
+        for(unsigned age=0;!d.input_ready;++age){check(age<30&&!d.done_valid,"MAC input readiness timeout");step();}
+        for(unsigned idle=0;idle<cycles%3;++idle)step();
+        d.input_valid=1;d.input_last=last;for(unsigned i=0;i<4;++i){d.input_data[i]=b.data[i];d.input_weight[i]=b.weight[i];}step();++accepted;
+        d.input_valid=0;for(unsigned i=0;i<4;++i){d.input_data[i]=0x7fc00000;d.input_weight[i]=0x7fc00000;}d.eval();
+    }
+    void finish(unsigned status,const Words&result={}){
+        for(unsigned age=0;!d.done_valid;++age){check(age<30,"MAC completion timeout");step();}
+        check(d.done_tag==tag&&d.done_status==status,"MAC tag/status");
+        for(unsigned hold=0;hold<5;++hold){
+            check(d.done_valid&&d.done_tag==tag&&d.done_status==status&&!d.input_ready&&!d.cfg_ready,"MAC held completion");
+            for(unsigned i=0;i<4;++i)if(d.done_result[i]!=(status?0:result[i])){std::fprintf(stderr,"tag%u lane%u result%08x expected%08x status%u\n",tag,i,d.done_result[i],result[i],status);check(false,"MAC exact integer oracle");}step();
+        }
+        d.done_ready=1;step();check(d.cfg_ready&&!d.done_valid,"MAC retired");++cases;
+    }
+    void run(const std::vector<Beat>&data){
+        Words result{};std::array<float,4>cpu{};start(unsigned(data.size()));
+        for(unsigned t=0;t<data.size();++t){
+            for(unsigned i=0;i<4;++i){result[i]=gdn_test::add(result[i],gdn_test::multiply(data[t].data[i],data[t].weight[i]));cpu[i]+=value(data[t].data[i])*value(data[t].weight[i]);}
+            send(data[t],t+1==data.size());
+        }
+        finish(0,result);double error2=0,ref2=0;
+        for(unsigned i=0;i<4;++i){double e=std::abs(double(value(result[i]))-cpu[i]);max_abs=std::max(max_abs,e);error2+=e*e;ref2+=double(cpu[i])*cpu[i];}
+        max_relative=std::max(max_relative,std::sqrt(error2/std::max(ref2,1e-30)));
+    }
+};
+int main(int argc,char**argv){
+    Verilated::commandArgs(argc,argv);Sim s;uint32_t random=0x8923fb15;
+    auto next=[&](){random^=random<<13;random^=random>>17;random^=random<<5;return bits(float(int(random%20001)-10000)/4096);};
+    for(unsigned n:{1u,2u,3u,4u,31u,128u,2048u,8192u})for(unsigned trial=0;trial<8;++trial){
+        std::vector<Beat>data(n);for(auto&b:data)for(unsigned i=0;i<4;++i){b.data[i]=next();b.weight[i]=next();}s.run(data);
+    }
+    for(unsigned n:{0u,8193u,16383u}){s.start(n);s.finish(1);}
+    Beat base{{bits(1),bits(2),bits(-3),bits(0)}, {bits(-1),bits(0.25f),bits(2),bits(1)}};
+    s.start(4);s.send(base,true);s.finish(7);
+    s.start(1);s.send(base,false);s.finish(7);
+    for(unsigned lane=0;lane<4;++lane)for(unsigned operand=0;operand<2;++operand)for(uint32_t u:{1u,0x80000001u,0x7f800000u,0xff800000u,0x7fc00001u}){
+        Beat b=base;(operand?b.weight:b.data)[lane]=u;s.start(1);s.send(b,true);s.finish(4);
+    }
+    Beat large=base;large.data[0]=0x7f7fffff;large.weight[0]=bits(2);s.start(1);s.send(large,true);s.finish(8);
+    large.data[0]=0x7effffff;large.weight[0]=bits(1);s.start(2);s.send(large,false);s.send(large,true);s.finish(8);
+    for(unsigned age=0;age<24;++age)for(bool reset:{false,true}){
+        s.start(1);s.send(base,true);for(unsigned i=0;i<age;++i)s.step();
+        if(reset)s.d.rst_n=0;else s.d.clear=1;s.step();check(!s.d.done_valid&&!s.d.cfg_ready&&!s.d.input_ready,"MAC cancellation ports");
+        s.d.rst_n=1;s.d.clear=0;s.step();for(unsigned i=0;i<24;++i){check(!s.d.done_valid,"stale MAC completion");s.step();}++s.cancelled;s.run({base});
+    }
+    if(argc==2){
+        std::ifstream f(argv[1]);check(bool(f),"real MAC vectors");unsigned count=0;f>>count;
+        for(unsigned c=0;c<count;++c){unsigned terms=0;f>>std::dec>>terms;check(terms>0&&terms<=8192,"real MAC term count");std::vector<Beat>data(terms);
+            for(auto&b:data){for(auto&u:b.data)f>>std::hex>>u;for(auto&u:b.weight)f>>std::hex>>u;}check(bool(f),"real MAC vector payload");s.run(data);
+        }
+    }else check(argc==1,"usage: mac4-test [vectors.hex]");
+    std::printf("PASS Bonsai2 MAC4 cases=%llu accepted_beats=%llu cancellations=%llu cycles=%llu max_cpu_abs=%.9g max_case_relative_l2=%.9g\n",(unsigned long long)s.cases,(unsigned long long)s.accepted,(unsigned long long)s.cancelled,(unsigned long long)s.cycles,s.max_abs,s.max_relative);
+}

@@ -1,0 +1,337 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -327,6 +327,25 @@
+         throw std::invalid_argument("penalty_present must be finite");
+     }
+     const llama_vocab * vocab = llama_model_get_vocab(model);
++
++    if (penzai_llama_model_has_inference_v1(model)) {
++        int32_t n_suppress = 0;
++        llama_vocab_get_suppress_tokens(vocab, &n_suppress);
++        const bool unsupported = n_suppress != 0 ||
++            params.temp > 0.0f || params.dynatemp_range != 0.0f ||
++            params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f ||
++            params.dry_multiplier != 0.0f || params.xtc_probability != 0.0f ||
++            params.adaptive_target >= 0.0f || params.mirostat != 0 || params.ignore_eos ||
++            params.n_probs != 0 || !params.logit_bias.empty() || !params.grammar.empty() ||
++            params.reasoning_budget_tokens >= 0 || params.reasoning_control || params.backend_sampling;
++        if (unsupported) {
++            throw std::invalid_argument(
++                "penzai.inference.v1 supports raw greedy generation only; use temperature 0 without "
++                "penalties, grammar, logit bias, logprobs, reasoning control, or backend sampling");
++        }
++    }
++
++
+     llama_sampler_chain_params lparams = llama_sampler_chain_default_params();
+ 
+     lparams.no_perf = params.no_perf;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1182,6 +1182,11 @@
+     for (auto * lora : loras) {
+         delete lora;
+     }
++
++    if (inference_model != nullptr && inference_v1 != nullptr) {
++        inference_v1->unload_model(inference_model);
++        inference_model = nullptr;
++    }
+ }
+ 
+ void llama_model_base::load_stats(llama_model_loader & ml) {
+@@ -1546,6 +1551,52 @@
+     vocab.load(ml, kv);
+ }
+ 
++static uint32_t penzai_inference_weight_format(ggml_type type) {
++    switch (type) {
++        case GGML_TYPE_F32:  return PENZAI_INFERENCE_WEIGHT_F32_V1;
++        case GGML_TYPE_F16:  return PENZAI_INFERENCE_WEIGHT_F16_V1;
++        case GGML_TYPE_Q1_0: return PENZAI_INFERENCE_WEIGHT_Q1_0_V1;
++        case GGML_TYPE_Q2_0: return PENZAI_INFERENCE_WEIGHT_Q2_0_V1;
++        default:             return PENZAI_INFERENCE_WEIGHT_NONE_V1;
++    }
++}
++
++static penzai_inference_tensor_source_v1 penzai_inference_tensor_source(
++        const llama_model_loader & ml,
++        const ggml_tensor * tensor) {
++    if (tensor == nullptr) {
++        return {};
++    }
++
++    const auto & weight = ml.require_weight(ggml_get_name(tensor));
++    const auto & mapping = ml.mappings.at(weight.idx);
++
++    penzai_inference_tensor_source_v1 result = {};
++    result.struct_size = sizeof(result);
++    result.format = penzai_inference_weight_format(tensor->type);
++    result.rank = static_cast<uint32_t>(ggml_n_dims(tensor));
++    for (uint32_t i = 0; i < 4; ++i) {
++        result.dimensions[i] = static_cast<uint64_t>(tensor->ne[i]);
++    }
++    result.data = static_cast<const uint8_t *>(mapping->addr()) + weight.offs;
++    result.data_size = static_cast<uint64_t>(ggml_nbytes(tensor));
++    result.name = ggml_get_name(tensor);
++    result.name_size = static_cast<uint32_t>(strlen(result.name));
++    return result;
++}
++
++static bool penzai_inference_same_source(
++        const llama_model_loader & ml,
++        const ggml_tensor * first,
++        const ggml_tensor * second) {
++    if (first == nullptr || second == nullptr) {
++        return false;
++    }
++    const auto & a = ml.require_weight(ggml_get_name(first));
++    const auto & b = ml.require_weight(ggml_get_name(second));
++    return a.idx == b.idx && a.offs == b.offs && ggml_nbytes(first) == ggml_nbytes(second);
++}
++
+ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     if (params.dspark_head_source && arch != LLM_ARCH_DSPARK) {
+         throw std::runtime_error("Shared target head is supported only for DSpark");
+@@ -1579,57 +1630,74 @@
+     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (load_mode = %s)\n",
+         __func__, load_mode_name);
+ 
+-    // build a list of buffer types for the CPU and GPU devices
+-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+-    for (const auto & dev : devices) {
+-        buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
+-        // add CPU buffer types as a fallback
+-        buft_list.insert(buft_list.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
+-        pimpl->gpu_buft_list.emplace(dev.dev, std::move(buft_list));
+-    }
+-
+     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+     if (cpu_dev == nullptr) {
+         throw std::runtime_error(format("%s: no CPU backend found", __func__));
+     }
+ 
++    // A whole-token executor needs GGML tensors only as structural metadata for
++    // locating mmap sources. Never ask that device for graph buffer support.
++    if (inference_v1 != nullptr) {
++        ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
++        if (cpu_buft == nullptr) {
++            throw std::runtime_error(format("%s: CPU backend has no buffer type", __func__));
++        }
++        pimpl->cpu_buft_list.emplace_back(cpu_dev, cpu_buft);
++    } else {
++        // build a list of buffer types for the CPU and GPU devices
++        pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
++        for (const auto & dev : devices) {
++            buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
++            // add CPU buffer types as a fallback
++            buft_list.insert(buft_list.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
++            pimpl->gpu_buft_list.emplace(dev.dev, std::move(buft_list));
++        }
++    }
++
+     // calculate the split points
+-    bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
+     std::vector<float> splits(n_devices());
+-    if (all_zero) {
+-        // default split, by free memory
++    if (inference_v1 == nullptr) {
++        const bool all_zero = tensor_split == nullptr ||
++            std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
++        if (all_zero) {
++            // default split, by free memory
++            for (size_t i = 0; i < n_devices(); ++i) {
++                ggml_backend_dev_t dev = devices[i].dev;
++                size_t total;
++                size_t free;
++                ggml_backend_dev_memory(dev, &free, &total);
++
++                // devices can return 0 bytes for free and total memory if they do not
++                // have any to report. in this case, we will use the host memory as a fallback
++                // fixes: https://github.com/ggml-org/llama.cpp/issues/18577
++                if (free == 0 && total == 0) {
++                    ggml_backend_dev_memory(cpu_dev, &free, &total);
++                }
++                splits[i] = free;
++            }
++        } else {
++            std::copy(tensor_split, tensor_split + n_devices(), splits.begin());
++        }
++
++        // sum and normalize the splits to get the split points
++        float split_sum = 0.0f;
+         for (size_t i = 0; i < n_devices(); ++i) {
+-            ggml_backend_dev_t dev = devices[i].dev;
+-            size_t total;
+-            size_t free;
+-            ggml_backend_dev_memory(dev, &free, &total);
+-
+-            // devices can return 0 bytes for free and total memory if they do not
+-            // have any to report. in this case, we will use the host memory as a fallback
+-            // fixes: https://github.com/ggml-org/llama.cpp/issues/18577
+-            if (free == 0 && total == 0) {
+-                ggml_backend_dev_memory(cpu_dev, &free, &total);
+-            }
+-            splits[i] = free;
+-        }
+-    } else {
+-        std::copy(tensor_split, tensor_split + n_devices(), splits.begin());
+-    }
+-
+-    // sum and normalize the splits to get the split points
+-    float split_sum = 0.0f;
+-    for (size_t i = 0; i < n_devices(); ++i) {
+-        split_sum += splits[i];
+-        splits[i] = split_sum;
+-    }
+-    for (size_t i = 0; i < n_devices(); ++i) {
+-        splits[i] /= split_sum;
++            split_sum += splits[i];
++            splits[i] = split_sum;
++        }
++        for (size_t i = 0; i < n_devices(); ++i) {
++            splits[i] /= split_sum;
++        }
+     }
+ 
+     const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
+     const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
+         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
++        if (inference_v1 != nullptr) {
++            LLAMA_LOG_DEBUG("load_tensors: layer %3d uses CPU structural metadata, is_swa = %d\n", il, is_swa);
++            return {cpu_dev, &pimpl->cpu_buft_list};
++        }
+         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
+             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
+             return {cpu_dev, &pimpl->cpu_buft_list};
+@@ -1846,6 +1914,116 @@
+ 
+     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+     pimpl->mappings.reserve(ml.mappings.size());
++
++    if (inference_v1 != nullptr) {
++        if (!ml.use_mmap || ml.files.empty()) {
++            throw std::runtime_error("penzai.inference.v1 requires a memory-mapped GGUF file");
++        }
++
++        if (ml.check_tensors) {
++            for (const auto & [_, ctx_ptr] : ml.ctx_map) {
++                for (ggml_tensor * tensor = ggml_get_first_tensor(ctx_ptr.get()); tensor != nullptr;
++                     tensor = ggml_get_next_tensor(ctx_ptr.get(), tensor)) {
++                    const auto source = penzai_inference_tensor_source(ml, tensor);
++                    if (!ggml_validate_row_data(tensor->type, source.data, static_cast<size_t>(source.data_size))) {
++                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(tensor)));
++                    }
++                }
++            }
++        }
++
++        std::vector<penzai_inference_layer_v1> inference_layers;
++        inference_layers.reserve(layers.size());
++        for (const auto & layer : layers) {
++            penzai_inference_layer_v1 layer_descriptor = {};
++            layer_descriptor.struct_size = sizeof(layer_descriptor);
++            layer_descriptor.query = penzai_inference_tensor_source(ml, layer.wq);
++            layer_descriptor.key = penzai_inference_tensor_source(ml, layer.wk);
++            layer_descriptor.value = penzai_inference_tensor_source(ml, layer.wv);
++            layer_descriptor.attention_output = penzai_inference_tensor_source(ml, layer.wo);
++            layer_descriptor.gate = penzai_inference_tensor_source(ml, layer.ffn_gate);
++            layer_descriptor.up = penzai_inference_tensor_source(ml, layer.ffn_up);
++            layer_descriptor.ffn_down = penzai_inference_tensor_source(ml, layer.ffn_down);
++            layer_descriptor.attention_norm = penzai_inference_tensor_source(ml, layer.attn_norm);
++            layer_descriptor.attention_q_norm = penzai_inference_tensor_source(ml, layer.attn_q_norm);
++            layer_descriptor.attention_k_norm = penzai_inference_tensor_source(ml, layer.attn_k_norm);
++            layer_descriptor.ffn_norm = penzai_inference_tensor_source(ml, layer.ffn_norm);
++            inference_layers.push_back(layer_descriptor);
++        }
++
++        const std::string architecture = arch_name();
++        const bool tied_output = penzai_inference_same_source(ml, tok_embd, output);
++        penzai_inference_model_descriptor_v1 descriptor = {};
++        descriptor.struct_size = sizeof(descriptor);
++        descriptor.flags = PENZAI_INFERENCE_MODEL_SOURCE_EPHEMERAL_V1 |
++            (tied_output ? PENZAI_INFERENCE_MODEL_TIED_OUTPUT_V1 : 0);
++        descriptor.architecture = architecture.c_str();
++        descriptor.architecture_size = static_cast<uint32_t>(architecture.size());
++        descriptor.block_count = static_cast<uint32_t>(layers.size());
++        descriptor.context_length = hparams.n_ctx_train;
++        descriptor.embedding_length = hparams.n_embd;
++        descriptor.feed_forward_length = hparams.n_ff(0);
++        descriptor.attention_head_count = hparams.n_head(0);
++        descriptor.attention_head_count_kv = hparams.n_head_kv(0);
++        descriptor.attention_key_length = hparams.n_embd_head_k(0);
++        descriptor.attention_value_length = hparams.n_embd_head_v(0);
++        descriptor.vocabulary_size = static_cast<uint32_t>(vocab.n_tokens());
++        descriptor.rope_original_context = hparams.n_ctx_orig_yarn;
++        descriptor.rope_scaling_factor = 1.0f / hparams.rope_freq_scale_train;
++        descriptor.rope_frequency_base = hparams.rope_freq_base_train;
++        descriptor.rms_epsilon = hparams.f_norm_rms_eps;
++        descriptor.embedding = penzai_inference_tensor_source(ml, tok_embd);
++        if (!tied_output) {
++            descriptor.output = penzai_inference_tensor_source(ml, output);
++        }
++        descriptor.output_norm = penzai_inference_tensor_source(ml, output_norm);
++        descriptor.layers = inference_layers.data();
++        descriptor.layer_count = static_cast<uint32_t>(inference_layers.size());
++
++        penzai_inference_model_result_v1 result = {};
++        result.struct_size = sizeof(result);
++        const int32_t status = inference_v1->load_model(inference_device, &descriptor, &result);
++        if (status != PENZAI_INFERENCE_STATUS_OK_V1) {
++            const char * detail = inference_v1->status_message ? inference_v1->status_message(status) : nullptr;
++            if (result.model != nullptr) {
++                inference_v1->unload_model(result.model);
++            }
++            throw std::runtime_error(format("penzai.inference.v1 model load failed: status=%d%s%s",
++                    status, detail ? ", " : "", detail ? detail : ""));
++        }
++
++        const uint64_t required_features = PENZAI_INFERENCE_FEATURE_GREEDY_ONLY_V1 |
++            PENZAI_INFERENCE_FEATURE_SINGLE_SEQUENCE_V1 |
++            PENZAI_INFERENCE_FEATURE_WINNER_LOGIT_V1;
++        if (result.model == nullptr || result.max_context_tokens == 0 || result.max_tile_tokens == 0 ||
++            (result.features & required_features) != required_features) {
++            if (result.model != nullptr) {
++                inference_v1->unload_model(result.model);
++            }
++            throw std::runtime_error("penzai.inference.v1 returned an invalid model contract");
++        }
++
++        inference_model = result.model;
++        inference_max_context_tokens = result.max_context_tokens;
++        inference_max_tile_tokens = result.max_tile_tokens;
++        inference_features = result.features;
++
++        if (params.progress_callback && !params.progress_callback(1.0f, params.progress_callback_user_data)) {
++            inference_v1->unload_model(inference_model);
++            inference_model = nullptr;
++            return false;
++        }
++
++        // The direct executor consumed all tensor sources synchronously. Keep
++        // tensor metadata for model inspection, but allocate no weight buffers.
++        for (auto & [_, ctx_ptr] : ml.ctx_map) {
++            pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::vector<ggml_backend_buffer_ptr>{});
++        }
++
++        LLAMA_LOG_INFO("%s: model provisioned by penzai.inference.v1 (tile=%u, context=%u)\n",
++                __func__, inference_max_tile_tokens, inference_max_context_tokens);
++        return true;
++    }
+ 
+     // create the backend buffers
+     std::vector<std::pair<ggml_context *, llama_buf_map>> ctx_buf_maps;
+@@ -2185,6 +2363,10 @@
+ 
+ size_t llama_model::n_devices() const {
+     return devices.size();
++}
++
++bool llama_model::has_inference_v1() const {
++    return inference_v1 != nullptr && inference_model != nullptr;
+ }
+ 
+ const float * llama_model::tensor_split() const {

@@ -8,7 +8,12 @@
 
 `default_nettype none
 
-module embedding_decode (
+module embedding_decode #(
+    // Legacy tables group all row blocks by port. Experimental recipes store
+    // each M16 tile followed by its four port streams, sharing the exact same
+    // weight image with per-tile projection commands.
+    parameter integer TILE_MAJOR = 0
+) (
     input  wire          clk,
     input  wire          rst_n,
     input  wire          clear,
@@ -259,8 +264,9 @@ module embedding_decode (
                             state_q <= ST_IDLE;
                         end else begin
                             port_lane_q <= selected_token_id[1:0];
-                            linear_rowblock_q <= selected_rowblock +
-                                selected_port * rowblock_count;
+                            linear_rowblock_q <= (TILE_MAJOR != 0) ?
+                                (selected_rowblock << 2) + {16'd0, selected_port} :
+                                selected_rowblock + selected_port * rowblock_count;
                             state_q <= ST_GROUP;
                         end
                     end

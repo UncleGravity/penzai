@@ -92,6 +92,7 @@ module rms_inverse_harness(input wire clk);
         .clk(clk), .rst_n(rst_n),
         .cfg_valid(cfg_valid), .cfg_ready(cfg_ready),
         .cfg_rows(cfg_rows), .cfg_tokens(cfg_tokens), .cfg_eps(cfg_eps),
+        .cfg_l2(1'b0),
         .abort_run(abort_run), .busy(busy), .done(done),
         .error(error), .status(status),
         .s_valid(input_valid), .s_ready(input_ready),
