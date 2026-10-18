@@ -49,26 +49,52 @@ struct Backend{
 };
 static bool noCPU(ggml_tensor*,bool ask,void*user){if(ask)++*static_cast<unsigned*>(user);return false;}
 static llama_context*context(llama_model*m,ggml_backend_sched_eval_callback cb,void*user){auto p=llama_context_default_params();p.n_ctx=512;p.n_batch=p.n_ubatch=8;p.n_seq_max=1;p.n_rs_seq=0;p.n_threads=p.n_threads_batch=4;p.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;p.op_offload=false;p.cb_eval=cb;p.cb_eval_user_data=user;auto*ctx=llama_init_from_model(m,p);require(ctx,"model context");return ctx;}
-static int decode(llama_context*ctx,llama_token token,unsigned position){auto b=llama_batch_init(1,0,1);b.n_tokens=1;b.token[0]=token;b.pos[0]=position;b.n_seq_id[0]=1;b.seq_id[0][0]=0;b.logits[0]=1;int status=llama_decode(ctx,b);llama_batch_free(b);return status;}
+static int decode(llama_context*ctx,const std::vector<llama_token>&tokens,unsigned position){
+    auto b=llama_batch_init(int(tokens.size()),0,1);b.n_tokens=int(tokens.size());
+    for(unsigned i=0;i<tokens.size();++i){b.token[i]=tokens[i];b.pos[i]=int(position+i);b.n_seq_id[i]=1;b.seq_id[i][0]=0;b.logits[i]=i+1==tokens.size();}
+    int status=llama_decode(ctx,b);llama_batch_free(b);return status;
+}
+static unsigned count(const std::string&text){size_t used=0;unsigned long n=std::stoul(text,&used);require(used==text.size()&&n>=1&&n<=8,"model test count1..8");return unsigned(n);}
+static std::vector<unsigned>batchPattern(int argc,char**argv){
+    require(argc==2||argc==3,"usage: model-recipe MODEL [STEPS1..8 | --batches=8,1,8]");
+    if(argc==2)return {1,1};
+    const std::string argument=argv[2],prefix="--batches=";
+    if(argument.rfind(prefix,0)!=0)return std::vector<unsigned>(count(argument),1);
+    std::vector<unsigned>pattern;size_t begin=prefix.size();
+    while(begin<argument.size()){size_t end=argument.find(',',begin);if(end==std::string::npos)end=argument.size();
+        require(end>begin,"empty batch entry");pattern.push_back(count(argument.substr(begin,end-begin)));
+        require(pattern.size()<=8,"at most8 model requests");
+        if(end==argument.size())break;
+        begin=end+1;require(begin<argument.size(),"trailing empty batch entry");
+    }
+    require(!pattern.empty(),"empty model batch pattern");return pattern;
+}
 int main(int argc,char**argv){
-    Verilated::commandArgs(argc,argv);require(argc==2||argc==3,"usage: model-recipe MODEL [STEPS1..8]");unsigned steps=argc==3?unsigned(std::stoul(argv[2])):2;require(steps>=1&&steps<=8,"model test steps");
+    Verilated::commandArgs(argc,argv);const auto pattern=batchPattern(argc,argv);unsigned total_tokens=0;for(unsigned n:pattern)total_tokens+=n;require(total_tokens<=512,"model test context");
+    std::printf("{\"full_model_rtl_pattern\":[");for(size_t i=0;i<pattern.size();++i)std::printf("%s%u",i?",":"",pattern[i]);std::printf("],\"total_tokens\":%u,\"input_policy\":\"prior shared greedy winner followed by deterministic varied tokens\"}\n",total_tokens);std::fflush(stdout);
     llama_log_set(quiet,nullptr);llama_backend_init();bg::Profile profile(argv[1]);auto mp=llama_model_default_params();ggml_backend_dev_t devices[]={nullptr};mp.devices=devices;mp.n_gpu_layers=0;mp.use_extra_bufts=false;auto*model=llama_model_load_from_file(argv[1],mp);require(model,"model load");
     Reference reference;auto*cpu=context(model,Reference::capture,&reference);unsigned cpu_graph_calls=0;auto*hardware=context(model,noCPU,&cpu_graph_calls);
     Backend backend(reference);
     {
         bm::Session session(profile,{&backend,Backend::install,Backend::release},{&backend,Backend::execute,Backend::read});require(penzai_llama_set_graph_executor(hardware,512,bm::Session::intercept,&session),"install finite graph executor");
-        llama_token token=123;
-        for(unsigned position=0;position<steps;++position){reference.values.clear();require(decode(cpu,token,position)==0,"CPU model reference");const float*p=llama_get_logits(cpu);require(p,"CPU logits");std::vector<float>expected(p,p+248320);
-            int status=decode(hardware,token,position);if(status)std::fprintf(stderr,"RTL graph error: %s\n",session.error().c_str());require(status==0&&!session.poisoned(),"RTL whole model decode");
+        llama_token token=123;unsigned position=0,request_index=0;
+        for(unsigned n:pattern){std::vector<llama_token>input(n);input[0]=token;
+            // Both contexts see exactly the same inputs. Extra prefill tokens
+            // vary across requests; only the first token follows generation.
+            for(unsigned i=1;i<n;++i)input[i]=123+int(((position+i)*17)%1000);
+            reference.values.clear();require(decode(cpu,input,position)==0,"CPU model reference");require(reference.values.size()==25,"all CPU layer checkpoints captured");
+            const float*p=llama_get_logits_ith(cpu,-1);require(p,"CPU final-token logits");std::vector<float>expected(p,p+248320);
+            int status=decode(hardware,input,position);if(status)std::fprintf(stderr,"RTL graph error: %s\n",session.error().c_str());require(status==0&&!session.poisoned(),"RTL whole model decode");
             compare(backend.logits,expected,"logits",position);uint32_t cpu_winner=unsigned(std::max_element(expected.begin(),expected.end())-expected.begin()),rtl_winner=unsigned(std::max_element(backend.logits.begin(),backend.logits.end())-backend.logits.begin());
             unsigned cpu_rank=0;for(float x:expected)cpu_rank+=x>expected[rtl_winner];
-            penzai_graph_result result{};result.struct_size=sizeof(result);require(penzai_llama_get_graph_result(hardware,&result)&&result.token==int(rtl_winner)&&result.committed_tokens==position+1,"published RTL winner");
-            std::printf("{\"position\":%u,\"input_token\":%d,\"cpu_winner\":%u,\"rtl_winner\":%u,\"rtl_winner_cpu_rank\":%u,\"cpu_winning_logit\":%.9g,\"rtl_winning_logit\":%.9g,\"cpu_graph_calls_in_device_session\":%u}\n",position,token,cpu_winner,rtl_winner,cpu_rank,expected[cpu_winner],backend.logits[rtl_winner],cpu_graph_calls);std::fflush(stdout);
-            require(cpu_winner==rtl_winner,"full model greedy mismatch");require(cpu_graph_calls==0&&session.position()==position+1&&llama_get_logits(hardware)==nullptr,"device graph isolation");token=int(cpu_winner);
+            penzai_graph_result result{};result.struct_size=sizeof(result);require(penzai_llama_get_graph_result(hardware,&result)&&result.flags==PENZAI_GRAPH_RESULT_HAS_WINNER&&result.token==int(rtl_winner)&&result.committed_tokens==position+n,"published RTL winner");
+            std::printf("{\"request_index\":%u,\"position\":%u,\"tokens\":%u,\"input_token\":%d,\"input_tokens\":[",request_index,position,n,token);for(unsigned i=0;i<n;++i)std::printf("%s%d",i?",":"",input[i]);
+            std::printf("],\"cpu_winner\":%u,\"rtl_winner\":%u,\"rtl_winner_cpu_rank\":%u,\"cpu_winning_logit\":%.9g,\"rtl_winning_logit\":%.9g,\"cpu_graph_calls_in_device_session\":%u}\n",cpu_winner,rtl_winner,cpu_rank,expected[cpu_winner],backend.logits[rtl_winner],cpu_graph_calls);std::fflush(stdout);
+            require(cpu_winner==rtl_winner,"full model greedy mismatch");require(cpu_graph_calls==0&&session.position()==position+n&&backend.position==position+n&&llama_get_logits(hardware)==nullptr,"device graph isolation");token=int(cpu_winner);position+=n;++request_index;
         }
         require(backend.installed==373,"model installed once");
         llama_free(hardware);
     }
     require(backend.pool.buffers.empty(),"model allocation cleanup");llama_free(cpu);llama_model_free(model);llama_backend_free();
-    std::printf("PASS actual complete model RTL steps=%u commands=%llu cycles=%llu cpu_graph_calls=0\n",steps,(unsigned long long)backend.device.recipe_commands,(unsigned long long)backend.device.cycle);
+    std::printf("PASS actual complete model RTL steps=%zu tokens=%u commands=%llu cycles=%llu cpu_graph_calls=0\n",pattern.size(),total_tokens,(unsigned long long)backend.device.recipe_commands,(unsigned long long)backend.device.cycle);
 }
