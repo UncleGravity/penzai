@@ -12,7 +12,7 @@ python3 "$here/../snapshot.py" begin "$repo" "$work" "${sources[@]}" \
 "${VERILATOR:-verilator}" --cc --exe --assert -Wall -Wno-fatal \
  -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-PROCASSINIT \
  -I"$repo/fpga/rtl/attention" -I"$repo/fpga/rtl/lib" -I"$repo/fpga/rtl/vector" -I"$repo/fpga/experiments/bonsai2_compute" \
- --top-module bonsai2_command_sim --Mdir "$work/obj" -CFLAGS '-std=c++17 -O2' \
+ --top-module bonsai2_command_sim --Mdir "$work/obj" -CFLAGS '-std=c++17 -O2 -ffp-contract=off -fno-fast-math' \
  "${sources[@]}" "$repo/fpga/experiments/bonsai2_compute/command_decode.sv" \
  "$repo/fpga/experiments/bonsai2_compute/command_mailbox.sv" "$here/sim.sv" "$here/tb.cpp" \
  > "$work/verilate.log" 2>&1 || { cat "$work/verilate.log" >&2;exit 1; }
