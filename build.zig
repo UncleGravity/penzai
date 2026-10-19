@@ -84,6 +84,7 @@ pub fn build(b: *std.Build) void {
             .{ .directory = "pack_groups", .name = "pack-groups" },
             .{ .directory = "layer_recipe", .name = "layer-recipe" },
             .{ .directory = "model_recipe", .name = "model-recipe" },
+            .{ .directory = "ffn_select", .name = "ffn-select" },
         }) |test_case| {
             const run = b.addSystemCommand(&.{ "bash", b.fmt("fpga/verify/sim/experiments/bonsai2_compute/{s}/run.sh", .{test_case.directory}) });
             run.addArgs(&.{ model_path, llama_config.src, llama_config.lib });
@@ -92,7 +93,7 @@ pub fn build(b: *std.Build) void {
         addGgmlReferenceTest(b, target, optimize, llama_config, .{
             .name = "bonsai2-model",
             .source = "host/llama/bonsai2_model_test.cpp",
-            .extra_sources = &.{ "host/llama/bonsai2_model.cpp", "host/llama/bonsai2_graph.cpp", "host/llama/graph_capture.cpp", "host/engine/experimental/bonsai2_recipe.cpp" },
+            .extra_sources = &.{ "host/llama/bonsai2_model.cpp", "host/llama/bonsai2_model_c.cpp", "host/llama/bonsai2_graph.cpp", "host/llama/graph_capture.cpp", "host/engine/experimental/bonsai2_recipe.cpp" },
             .with_llama = true,
             .description = "Validate finite model installation and graph session lifecycle (requires opt-in Prism llama and -Dmodel)",
             .model = model_path,

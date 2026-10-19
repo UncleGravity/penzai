@@ -24,12 +24,17 @@ struct Plan{
 // A validated layer recipe consumes and updates the active token-major prefix
 // of Residual. It has no host arithmetic or activation callbacks. State updates
 // commit incrementally; the session must poison on any command failure and
-// advance its position only after the whole graph succeeds. tokens is1..8.
+// advance its position only after the whole graph succeeds. tokens is 1..8.
 // Building a plan performs no device writes and validates every asset first.
 Plan recurrent(const Recurrent&,uint32_t tokens);
-Plan feedForward(const FeedForward&,uint32_t tokens);
+// FFN has no persistent state. It updates only the selected contiguous
+// Residual rows [first_token, first_token+tokens), using local Query/Q8 rows
+// starting at zero. Other Residual rows are neither read nor overwritten.
+Plan feedForward(const FeedForward&,uint32_t tokens,uint32_t first_token=0);
 Plan attention(const Attention&,uint32_t tokens,uint32_t position);
 Plan embedding(const Embedding&,const uint32_t*token_ids,uint32_t tokens);
 Plan output(const Output&,uint32_t tokens);
+// Every token runs every stateful layer. The final stateless FFN runs only on
+// the last token when emitting logits, and is omitted for no-output requests.
 Plan wholeModel(const Model&,const uint32_t*token_ids,uint32_t tokens,uint32_t position,bool emit);
 } // namespace penzai::experimental::bonsai2::recipes

@@ -41,6 +41,22 @@ struct ExecuteCallbacks {
     bool (*execute)(void*,const recipes::Plan&,uint32_t position,uint32_t tokens)=nullptr;
     bool (*read)(void*,recipes::Asset,size_t offset,void *output,size_t bytes)=nullptr;
 };
+struct Options {bool graph_cache=true,plan_cache=true;};
+struct Statistics {
+    uint64_t requests=0,graph_hits=0,graph_misses=0,plan_hits=0,plan_misses=0;
+    uint64_t capture_ns=0,recognize_ns=0,plan_ns=0,install_ns=0,execute_ns=0,readback_ns=0;
+};
+// Two model-local templates. Only the documented dynamic fields are patched;
+// ownership/model assets must outlive this object. Returned plan is borrowed
+// until the next call. No position-indexed or unbounded command cache exists.
+class Plans {
+public:
+    explicit Plans(const recipes::Model&);
+    ~Plans();
+    const recipes::Plan &get(const uint32_t*ids,uint32_t tokens,uint32_t position,bool emit,bool reuse,bool &hit);
+private:
+    struct Impl;std::unique_ptr<Impl>impl;
+};
 // Private append-only graph executor. First validated request installs the
 // immutable model and zeroed device state. No CPU model arithmetic is invoked.
 // Any recognition/install/execute/readback error permanently poisons Session;
@@ -57,6 +73,8 @@ public:
     bool poisoned()const noexcept;
     const std::string &error()const noexcept;
     const InstalledModel *model()const noexcept;
+    bool setOptions(Options)noexcept;
+    const Statistics &statistics()const noexcept;
 private:
     struct Impl;
     std::unique_ptr<Impl>impl;

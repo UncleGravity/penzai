@@ -41,6 +41,9 @@ pub const Heap = struct {
     }
 };
 pub const Driver = struct {
+    counters: @import("driver.zig").Counters = .{},
+    invalidations: usize = 0,
+    last_mode: ?rpc.StagingMode = null,
     released: ?*bool = null,
     calls: usize = 0,
     fail_at: usize = std.math.maxInt(usize),
@@ -55,6 +58,12 @@ pub const Driver = struct {
         if (s.released) |p| p.* = true;
     }
     pub fn identity(_: *Driver) !void {}
+    pub fn invalidateShadow(s: *Driver) void {
+        s.invalidations += 1;
+    }
+    pub fn resetCounters(s: *Driver) void {
+        s.counters = .{};
+    }
     pub fn ready(s: *Driver) bool {
         return !s.quarantined;
     }
@@ -62,6 +71,7 @@ pub const Driver = struct {
         if (!s.ready()) return error.Busy;
     }
     pub fn clearRun(s: *Driver) !void {
+        s.invalidateShadow();
         if (s.drain_failure) {
             s.quarantined = true;
             return error.Timeout;
@@ -69,10 +79,16 @@ pub const Driver = struct {
         s.quarantined = false;
     }
     pub fn execute(s: *Driver, r: rpc.Record) !@import("driver.zig").Completion {
+        return s.executeMode(r, .full);
+    }
+    pub fn executeMode(s: *Driver, r: rpc.Record, mode: rpc.StagingMode) !@import("driver.zig").Completion {
         s.last = r;
+        s.last_mode = mode;
         const fail = s.calls == s.fail_at;
         s.calls += 1;
+        s.counters.submitted_records +|= 1;
         if (fail and s.transport_error) return error.Timeout;
+        s.counters.completed_records +|= 1;
         return .{ .status = if (fail) 7 else 0, .cycles = 100 };
     }
 };
@@ -193,3 +209,116 @@ test "transport failure poisons even when clear drains successfully" {
     try std.testing.expect(result.poisoned and !result.quarantined);
     try std.testing.expectEqual(@as(u32, 0x100), result.status);
 }
+
+test "profiled preflight and failed completions retain position and opcode accounting" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var bytes = try f.batch();
+    bytes[128 + 26 * 4] = 1;
+    try std.testing.expectError(error.InvalidRequest, f.session.executeProfiled(std.testing.allocator, &f.heap, f.header(), &bytes, .dirty, null));
+    try std.testing.expectEqual(@as(usize, 0), f.session.driver.calls);
+    bytes = try f.batch();
+    f.session.driver.fail_at = 1;
+    const failed = try f.session.executeProfiled(std.testing.allocator, &f.heap, f.header(), &bytes, .dirty, null);
+    try std.testing.expectEqual(@as(u32, 0), failed.result.committed_tokens);
+    try std.testing.expectEqual(@as(u32, 1), failed.result.completed_records);
+    try std.testing.expectEqual(@as(u64, 2), failed.metrics.submitted_records);
+    try std.testing.expectEqual(@as(u64, 2), failed.metrics.completed_records);
+    try std.testing.expectEqual(@as(u64, 100), failed.metrics.opcodes[4].cycles);
+    try std.testing.expectEqual(@as(u64, 100), failed.metrics.opcodes[5].cycles);
+    try std.testing.expectEqual(@as(u64, 1), failed.metrics.opcodes[5].count);
+    try std.testing.expectEqual(rpc.StagingMode.dirty, f.session.driver.last_mode.?);
+    _ = try f.session.reset(&f.heap, .{ .session = 1, .epoch = 2 });
+    f.session.driver.fail_at = f.session.driver.calls;
+    f.session.driver.transport_error = true;
+    const transport = try f.session.executeProfiled(std.testing.allocator, &f.heap, f.header(), &bytes, .full, null);
+    try std.testing.expectEqual(@as(u64, 1), transport.metrics.submitted_records);
+    try std.testing.expectEqual(@as(u64, 0), transport.metrics.completed_records);
+    try std.testing.expectEqual(@as(u64, 0), transport.metrics.opcodes[4].count);
+}
+
+const Mailbox = struct {
+    const State = struct {
+        record: rpc.Record = @splat(0xdeadbeef),
+        history: [6]rpc.Record = undefined,
+        count: usize = 0,
+        status: u32 = 1,
+    };
+    state: *State,
+    pub fn rd(s: Mailbox, offset: u32) u32 {
+        return switch (offset) {
+            0 => rpc.identity,
+            4 => rpc.interface_version,
+            8 => @truncate(rpc.layout),
+            12 => @truncate(rpc.layout >> 32),
+            16 => rpc.scratch_version,
+            20 => 0x1fff,
+            24 => s.state.status,
+            32 => s.state.record[1],
+            36 => 0,
+            40 => 97,
+            else => unreachable,
+        };
+    }
+    pub fn wr(s: Mailbox, offset: u32, value: u32) void {
+        if (offset >= 0x100) {
+            s.state.record[(offset - 0x100) / 4] = value;
+        } else if (offset == 28 and value == 1) {
+            s.state.history[s.state.count] = s.state.record;
+            s.state.count += 1;
+            s.state.status = 4;
+        } else if (offset == 28 and (value == 2 or value == 4)) {
+            s.state.status = 1;
+        } else unreachable;
+    }
+    pub fn deinit(_: Mailbox) void {}
+};
+
+test "session relocates before dirty comparison and preserves hardware records across reset" {
+    var heap = try Heap.init(std.testing.allocator, 4096);
+    defer heap.deinit();
+    heap.base = 0x7f00000000; // Exercise both halves of resolved physical addresses.
+    const work = try heap.allocate(64, 64);
+    var mailbox: Mailbox.State = .{};
+    const RealDriver = @import("driver.zig").DriverFor(Mailbox, 8);
+    var session = SessionForReal.init(try RealDriver.initWindow(.{ .state = &mailbox }));
+    defer std.debug.assert(session.tryDeinit());
+    var binding_bytes: [rpc.binding_len]u8 = undefined;
+    try rpc.encodeBinding(&binding_bytes, .{ .range = work, .kind = .work });
+    _ = try session.install(&heap, .{ .epoch = 1, .binding_count = 1 }, &binding_bytes);
+    var bytes: [3 * rpc.record_len + 2 * rpc.relocation_len]u8 = undefined;
+    var record: rpc.Record = @splat(0);
+    record[0] = 0x10004;
+    record[1] = 10;
+    record[3] = 16;
+    try rpc.encodeRecord(record, bytes[0..128]);
+    record[0] = 0x10005;
+    record[1] = 11;
+    try rpc.encodeRecord(record, bytes[128..256]);
+    record = @splat(0);
+    record[0] = 0x1000c;
+    record[1] = 12;
+    record[2] = 8 << 16 | 1;
+    try rpc.encodeRecord(record, bytes[256..384]);
+    const range: Range = .{ .handle = work.handle, .offset = 0, .nbytes = 16 };
+    for (0..2) |i| try rpc.encodeRelocation(bytes[384 + i * 40 ..][0..40], .{ .record_index = @intCast(i), .address_slot = 0, .range = range });
+    var header: rpc.Header = .{ .session = 1, .epoch = 1, .token_count = 1, .record_count = 3, .relocation_count = 2 };
+    const full = try session.executeProfiled(std.testing.allocator, &heap, header, &bytes, .full, null);
+    _ = try session.reset(&heap, .{ .session = 1, .epoch = 2 });
+    header.epoch = 2;
+    const dirty = try session.executeProfiled(std.testing.allocator, &heap, header, &bytes, .dirty, null);
+    try std.testing.expectEqualDeep(mailbox.history[0..3], mailbox.history[3..6]);
+    try std.testing.expectEqual(@as(u32, 0x7f), mailbox.history[3][19]);
+    try std.testing.expectEqual(@as(u32, 0), mailbox.history[5][19]);
+    try std.testing.expectEqual(@as(u64, 96), full.metrics.descriptor_writes);
+    try std.testing.expectEqual(@as(u64, 39), dirty.metrics.descriptor_writes);
+    try std.testing.expectEqual(@as(u64, 45), dirty.metrics.mmio_writes);
+    try std.testing.expectEqual(@as(u64, 25), dirty.metrics.mmio_reads);
+    try std.testing.expectEqual(@as(u64, 6), dirty.metrics.poll_reads);
+    try std.testing.expectEqual(@as(u64, 3), dirty.metrics.completed_records);
+    try std.testing.expectEqual(@as(u64, 97), dirty.metrics.opcodes[12].cycles);
+    try std.testing.expectEqual(@as(u64, 0), dirty.metrics.preflight_ns);
+    try std.testing.expectEqual(@as(u64, 0), dirty.metrics.dispatch_ns);
+    try std.testing.expectEqual(@as(u64, 291), dirty.result.cycles);
+}
+const SessionForReal = @import("session.zig").SessionFor(@import("driver.zig").DriverFor(Mailbox, 8));

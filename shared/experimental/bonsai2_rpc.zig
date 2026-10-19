@@ -16,7 +16,39 @@ pub const max_records: usize = 262144;
 pub const max_relocations: usize = 524288;
 pub const max_batch_len = header_len + max_records * record_len + max_relocations * relocation_len;
 pub const Record = [32]u32;
-pub const Action = enum(u16) { inspect = 1, install = 2, reset = 3, close = 4, execute = 5, download = 6 };
+pub const Action = enum(u16) { inspect = 1, install = 2, reset = 3, close = 4, execute = 5, download = 6, execute_profiled = 7, execute_cached = 8 };
+pub const StagingMode = enum(u32) { full = 0, dirty = 1 };
+pub const profile_options_len: usize = 8;
+pub const max_profiled_batch_len = max_batch_len + profile_options_len;
+pub fn encodeProfileOptions(mode: StagingMode, out: []u8) Error!void {
+    if (out.len < profile_options_len) return error.OutputTooSmall;
+    put32(out, 0, @intFromEnum(mode));
+    put32(out, 4, 0);
+}
+pub fn decodeProfileOptions(b: []const u8) Error!StagingMode {
+    if (b.len != profile_options_len) return error.InvalidLength;
+    if (get32(b, 4) != 0) return error.InvalidReserved;
+    return std.enums.fromInt(StagingMode, get32(b, 0)) orelse error.InvalidOperand;
+}
+pub const CacheKind = enum(u32) { full = 0, delta = 1 };
+pub const CacheOptions = struct { kind: CacheKind, body_len: u32, base_generation: u64 = 0, patch_count: u32 = 0 };
+pub const cache_options_len: usize = 24;
+pub const cache_patch_len: usize = 8;
+pub const cached_result_len = result_len + metrics_len + 8;
+pub const max_cached_batch_len = max_profiled_batch_len + cache_options_len;
+pub fn encodeCacheOptions(options: CacheOptions, out: []u8) Error!void {
+    if (out.len < cache_options_len) return error.OutputTooSmall;
+    @memset(out[0..cache_options_len], 0);
+    put32(out, 0, @intFromEnum(options.kind));
+    put32(out, 4, options.body_len);
+    put64(out, 8, options.base_generation);
+    put32(out, 16, options.patch_count);
+}
+pub fn decodeCacheOptions(b: []const u8) Error!CacheOptions {
+    if (b.len != cache_options_len) return error.InvalidLength;
+    if (get32(b, 20) != 0) return error.InvalidReserved;
+    return .{ .kind = std.enums.fromInt(CacheKind, get32(b, 0)) orelse return error.InvalidOperand, .body_len = get32(b, 4), .base_generation = get64(b, 8), .patch_count = get32(b, 16) };
+}
 pub const Kind = enum(u32) { immutable = 1, state = 2, work = 3 };
 pub const Binding = struct { range: wire.TensorRange, kind: Kind };
 pub const Relocation = struct { record_index: u32, address_slot: u32, range: wire.TensorRange };
@@ -293,13 +325,109 @@ pub fn decodeResult(b: []const u8) Error!Result {
     if (get32(b, 28) & ~@as(u32, 3) != 0 or !zero(b[40..])) return error.InvalidReserved;
     return .{ .session = get64(b, 0), .epoch = get32(b, 8), .committed_tokens = get32(b, 12), .completed_records = get32(b, 16), .failed_record = get32(b, 20), .status = get32(b, 24), .poisoned = get32(b, 28) & 1 != 0, .quarantined = get32(b, 28) & 2 != 0, .cycles = get64(b, 32) };
 }
+/// One profiled batch, including prepare/ack and any error-drain MMIO. Counts
+/// saturate; opcode counts include returned error completions, unlike Result's
+/// successful-record count. Times are coarse phase intervals, never per-MMIO.
+pub const opcode_count = 13;
+pub const metrics_version: u32 = 1;
+pub const metrics_len: usize = 80 + opcode_count * 16;
+pub const OpcodeMetrics = struct { count: u64 = 0, cycles: u64 = 0 };
+pub const Metrics = struct {
+    staging_mode: StagingMode = .full,
+    preflight_ns: u64 = 0,
+    dispatch_ns: u64 = 0,
+    mmio_reads: u64 = 0,
+    mmio_writes: u64 = 0,
+    poll_reads: u64 = 0,
+    descriptor_writes: u64 = 0,
+    submitted_records: u64 = 0,
+    completed_records: u64 = 0,
+    opcodes: [opcode_count]OpcodeMetrics = @splat(.{}),
+};
+const metric_fields = .{ "preflight_ns", "dispatch_ns", "mmio_reads", "mmio_writes", "poll_reads", "descriptor_writes", "submitted_records", "completed_records" };
+pub fn encodeMetrics(m: Metrics, b: []u8) Error!void {
+    if (b.len < metrics_len) return error.OutputTooSmall;
+    @memset(b[0..metrics_len], 0);
+    put32(b, 0, metrics_version);
+    put32(b, 4, metrics_len);
+    put32(b, 8, @intFromEnum(m.staging_mode));
+    inline for (metric_fields, 0..) |field, i| put64(b, 16 + i * 8, @field(m, field));
+    for (m.opcodes, 0..) |o, i| {
+        put64(b, 80 + i * 16, o.count);
+        put64(b, 88 + i * 16, o.cycles);
+    }
+}
+pub fn decodeMetrics(b: []const u8) Error!Metrics {
+    if (b.len != metrics_len or get32(b, 4) != metrics_len) return error.InvalidLength;
+    if (get32(b, 0) != metrics_version) return error.InvalidIdentity;
+    if (get32(b, 12) != 0) return error.InvalidReserved;
+    var m: Metrics = .{ .staging_mode = std.enums.fromInt(StagingMode, get32(b, 8)) orelse return error.InvalidOperand };
+    inline for (metric_fields, 0..) |field, i| @field(m, field) = get64(b, 16 + i * 8);
+    var completed: u64 = 0;
+    for (&m.opcodes, 0..) |*o, i| {
+        o.* = .{ .count = get64(b, 80 + i * 16), .cycles = get64(b, 88 + i * 16) };
+        completed +|= o.count;
+    }
+    if (m.poll_reads > m.mmio_reads or m.descriptor_writes > m.mmio_writes or m.completed_records > m.submitted_records or completed != m.completed_records) return error.InvalidOperand;
+    return m;
+}
 test "experimental protocol fits existing frame budget and keeps identity strict" {
     try std.testing.expect(max_batch_len < 64 * 1024 * 1024);
+    try std.testing.expect(max_profiled_batch_len < 64 * 1024 * 1024);
+    try std.testing.expect(max_cached_batch_len < 64 * 1024 * 1024);
     var h: [header_len]u8 = undefined;
     try encodeHeader(.{ .session = 7, .epoch = 3 }, &h);
     try std.testing.expectEqual(@as(u64, 7), (try decodeHeader(&h)).session);
     h[16] ^= 1;
     try std.testing.expectError(error.InvalidIdentity, decodeHeader(&h));
+}
+
+test "cached execution options preserve exact schema and reserved zeros" {
+    var bytes: [cache_options_len]u8 = undefined;
+    const options: CacheOptions = .{ .kind = .delta, .body_len = 1000, .base_generation = 0x100000000, .patch_count = 3 };
+    try encodeCacheOptions(options, &bytes);
+    try std.testing.expectEqualDeep(options, try decodeCacheOptions(&bytes));
+    try std.testing.expectError(error.InvalidLength, decodeCacheOptions(bytes[0..23]));
+    bytes[20] = 1;
+    try std.testing.expectError(error.InvalidReserved, decodeCacheOptions(&bytes));
+    bytes[20] = 0;
+    bytes[0] = 2;
+    try std.testing.expectError(error.InvalidOperand, decodeCacheOptions(&bytes));
+    try std.testing.expectEqual(@as(usize, 344), cached_result_len);
+}
+
+test "profile options and metrics reject malformed versions lengths reserved fields and counts" {
+    var options: [profile_options_len]u8 = undefined;
+    for ([_]StagingMode{ .full, .dirty }) |mode| {
+        try encodeProfileOptions(mode, &options);
+        try std.testing.expectEqual(mode, try decodeProfileOptions(&options));
+    }
+    try std.testing.expectError(error.InvalidLength, decodeProfileOptions(options[0..7]));
+    options[4] = 1;
+    try std.testing.expectError(error.InvalidReserved, decodeProfileOptions(&options));
+    options[4] = 0;
+    options[0] = 2;
+    try std.testing.expectError(error.InvalidOperand, decodeProfileOptions(&options));
+    var metrics: Metrics = .{ .staging_mode = .dirty, .preflight_ns = 37, .dispatch_ns = 800, .mmio_reads = 29, .mmio_writes = 39, .poll_reads = 8, .descriptor_writes = 35, .submitted_records = 2, .completed_records = 2 };
+    metrics.opcodes[4] = .{ .count = 1, .cycles = 123 };
+    metrics.opcodes[12] = .{ .count = 1, .cycles = 987 };
+    var encoded: [metrics_len]u8 = undefined;
+    try encodeMetrics(metrics, &encoded);
+    try std.testing.expectEqualDeep(metrics, try decodeMetrics(&encoded));
+    try std.testing.expectError(error.InvalidLength, decodeMetrics(encoded[0 .. metrics_len - 1]));
+    for ([_]usize{ 0, 4, 8, 12, 48, 56, 64, 72, 80 }) |field_offset| {
+        var invalid = encoded;
+        put32(&invalid, field_offset, if (field_offset == 64) 0 else 0xffffffff);
+        try std.testing.expect(if (decodeMetrics(&invalid)) |_| false else |_| true);
+    }
+    // The legacy result remains exactly 48 bytes, with its reserved tail intact.
+    var reply: [result_len + metrics_len]u8 = undefined;
+    const result: Result = .{ .session = 9, .epoch = 1, .committed_tokens = 2, .completed_records = 2, .cycles = 1110 };
+    try encodeResult(result, &reply);
+    try encodeMetrics(metrics, reply[result_len..]);
+    try std.testing.expectEqualDeep(result, try decodeResult(reply[0..result_len]));
+    try std.testing.expectEqualDeep(metrics, try decodeMetrics(reply[result_len..]));
+    try std.testing.expectError(error.InvalidLength, decodeResult(&reply));
 }
 test "record validates raw extent and rejects physical address injection" {
     var r: Record = @splat(0);

@@ -7,12 +7,37 @@ const shared = @import("shared");
 const rpc = shared.bonsai2;
 const Range = shared.wire.TensorRange;
 
+// Cumulative phase measurements. RPC wall time includes transport and server
+// work; server time is nested within it, not an additional duration.
+pub const Metrics = struct {
+    prepare_ns: u64 = 0,
+    execute_rpc_ns: u64 = 0,
+    execute_server_ns: u64 = 0,
+    read_rpc_ns: u64 = 0,
+    read_server_ns: u64 = 0,
+    execute_bytes: u64 = 0,
+    read_bytes: u64 = 0,
+    records: u64 = 0,
+    relocations: u64 = 0,
+    cache_encode_ns: u64 = 0,
+    cache_full_requests: u64 = 0,
+    cache_delta_requests: u64 = 0,
+    cache_patch_words: u64 = 0,
+};
+
 pub fn Bridge(comptime Link: type) type {
     return struct {
         const Self = @This();
         const Allocation = struct { address: u64, range: Range, kind: rpc.Kind };
         allocator: std.mem.Allocator,
         link: *Link,
+        io: ?std.Io = null,
+        metrics: Metrics = .{},
+        staging_mode: ?rpc.StagingMode = null,
+        transport_cache: bool = false,
+        cached_payload: ?[]u8 = null,
+        cache_generation: u64 = 0,
+        last_device_metrics: ?rpc.Metrics = null,
         allocations: std.ArrayList(Allocation) = .empty,
         next_address: u64 = 0x100000,
         session: u64 = 0,
@@ -41,6 +66,11 @@ pub fn Bridge(comptime Link: type) type {
             };
             self.allocations.deinit(self.allocator);
             self.readback.deinit(self.allocator);
+        }
+        fn invalidateCache(self: *Self) void {
+            if (self.cached_payload) |bytes| self.allocator.free(bytes);
+            self.cached_payload = null;
+            self.cache_generation = 0;
         }
         fn owner(user: ?*anyopaque) *Self {
             return @ptrCast(@alignCast(user.?));
@@ -154,28 +184,107 @@ pub fn Bridge(comptime Link: type) type {
                 try rpc.encodeRecord(record, copy[i * rpc.record_len ..][0..rpc.record_len]);
             }
             if (relocated.items.len > rpc.max_relocations) return error.TooManyRelocations;
-            const payload = try self.allocator.alloc(u8, rpc.header_len + records.len + relocated.items.len * rpc.relocation_len);
+            const body_start = rpc.header_len + @as(usize, if (self.staging_mode != null) rpc.profile_options_len else 0);
+            const payload = try self.allocator.alloc(u8, body_start + records.len + relocated.items.len * rpc.relocation_len);
             errdefer self.allocator.free(payload);
             try rpc.encodeHeader(.{ .session = self.session, .epoch = self.epoch, .first_position = position, .token_count = tokens, .record_count = @intCast(count), .relocation_count = @intCast(relocated.items.len) }, payload);
-            @memcpy(payload[rpc.header_len..][0..copy.len], copy);
-            for (relocated.items, 0..) |r, i| try rpc.encodeRelocation(payload[rpc.header_len + copy.len + i * rpc.relocation_len ..][0..rpc.relocation_len], r);
+            if (self.staging_mode) |mode| try rpc.encodeProfileOptions(mode, payload[rpc.header_len..][0..rpc.profile_options_len]);
+            @memcpy(payload[body_start..][0..copy.len], copy);
+            for (relocated.items, 0..) |r, i| try rpc.encodeRelocation(payload[body_start + copy.len + i * rpc.relocation_len ..][0..rpc.relocation_len], r);
             return payload;
+        }
+        // Transport compression only: the reconstructed canonical body still
+        // receives the daemon's complete record, relocation and range checks.
+        fn cachedPayload(self: *Self, prepared: []const u8) ![]u8 {
+            const start = rpc.header_len + rpc.profile_options_len;
+            const body = prepared[start..];
+            var count: usize = 0;
+            var delta = false;
+            if (self.cached_payload) |base| {
+                if (self.cache_generation != 0 and base.len == prepared.len and
+                    rpc.get64(base, 24) == rpc.get64(prepared, 24) and
+                    rpc.get32(base, 32) == rpc.get32(prepared, 32) and
+                    rpc.get32(base, 44) == rpc.get32(prepared, 44) and
+                    rpc.get32(base, 48) == rpc.get32(prepared, 48))
+                {
+                    for (0..body.len / 4) |i| {
+                        if (rpc.get32(base, start + i * 4) != rpc.get32(body, i * 4)) count += 1;
+                    }
+                    delta = count * rpc.cache_patch_len < body.len;
+                }
+            }
+            const bytes = try self.allocator.alloc(u8, start + rpc.cache_options_len + if (delta) count * rpc.cache_patch_len else body.len);
+            errdefer self.allocator.free(bytes);
+            @memcpy(bytes[0..start], prepared[0..start]);
+            try rpc.encodeCacheOptions(.{ .kind = if (delta) .delta else .full, .body_len = @intCast(body.len), .base_generation = if (delta) self.cache_generation else 0, .patch_count = if (delta) @intCast(count) else 0 }, bytes[start..][0..rpc.cache_options_len]);
+            const out = bytes[start + rpc.cache_options_len ..];
+            if (delta) {
+                const base = self.cached_payload.?;
+                var index: usize = 0;
+                for (0..body.len / 4) |i| {
+                    const word = rpc.get32(body, i * 4);
+                    if (rpc.get32(base, start + i * 4) == word) continue;
+                    rpc.put32(out, index, @intCast(i * 4));
+                    rpc.put32(out, index + 4, word);
+                    index += rpc.cache_patch_len;
+                }
+                self.metrics.cache_delta_requests +|= 1;
+                self.metrics.cache_patch_words +|= count;
+            } else {
+                @memcpy(out, body);
+                self.metrics.cache_full_requests +|= 1;
+            }
+            return bytes;
         }
         pub fn execute(self: *Self, records: []const u8, position: u32, tokens: u32) !void {
             if (self.poisoned) return error.Poisoned;
-            errdefer self.poisoned = true;
+            errdefer {
+                self.poisoned = true;
+                self.invalidateCache();
+            }
+            const cached = self.transport_cache and self.staging_mode != null;
+            if (!cached) self.invalidateCache();
+            self.last_device_metrics = null;
             // First validate with virtual addresses; installation itself has
             // no graph execution. Then bind once and update only the header.
+            const prepare_start = shared.timing.nowNs(self.io);
             const payload = try self.prepare(records, position, tokens);
-            defer self.allocator.free(payload);
+            self.metrics.prepare_ns +|= shared.timing.elapsed(prepare_start, shared.timing.nowNs(self.io));
+            var retain_payload = false;
+            defer if (!retain_payload) self.allocator.free(payload);
             try self.bind();
             rpc.put64(payload, 24, self.session);
             rpc.put32(payload, 32, self.epoch);
-            var reply = try self.link.bonsai2(.execute, payload);
+            const cache_start = shared.timing.nowNs(self.io);
+            const wire_payload = if (cached) try self.cachedPayload(payload) else payload;
+            defer if (cached) self.allocator.free(wire_payload);
+            self.metrics.cache_encode_ns +|= shared.timing.elapsed(cache_start, shared.timing.nowNs(self.io));
+            const rpc_start = shared.timing.nowNs(self.io);
+            var reply = try self.link.bonsai2(if (cached) .execute_cached else if (self.staging_mode != null) .execute_profiled else .execute, wire_payload);
             defer reply.deinit(self.allocator);
-            const result = try rpc.decodeResult(reply.payload);
+            self.metrics.execute_rpc_ns +|= shared.timing.elapsed(rpc_start, shared.timing.nowNs(self.io));
+            self.metrics.execute_server_ns +|= reply.timing.device_rpc_ns;
+            self.metrics.execute_bytes +|= wire_payload.len;
+            self.metrics.records +|= records.len / rpc.record_len;
+            self.metrics.relocations +|= rpc.get32(payload, 48);
+            const expected_reply = if (cached) rpc.cached_result_len else rpc.result_len + @as(usize, if (self.staging_mode != null) rpc.metrics_len else 0);
+            if (reply.payload.len != expected_reply) return error.InvalidExecutionReply;
+            const result = try rpc.decodeResult(reply.payload[0..rpc.result_len]);
+            if (self.staging_mode) |mode| {
+                const measured = try rpc.decodeMetrics(reply.payload[rpc.result_len..][0..rpc.metrics_len]);
+                if (measured.staging_mode != mode) return error.InvalidExecutionMetrics;
+                self.last_device_metrics = measured;
+            }
             self.device_cycles +|= result.cycles;
             if (result.session != self.session or result.epoch != self.epoch or result.status != 0 or result.poisoned or result.quarantined or result.failed_record != 0xffffffff or result.completed_records != records.len / rpc.record_len or result.committed_tokens != position + tokens) return error.RemoteExecutionFailed;
+            if (cached) {
+                const generation = rpc.get64(reply.payload, rpc.result_len + rpc.metrics_len);
+                if (generation == 0 or generation <= self.cache_generation) return error.InvalidCacheGeneration;
+                self.invalidateCache();
+                self.cached_payload = payload;
+                self.cache_generation = generation;
+                retain_payload = true;
+            }
             self.committed = result.committed_tokens;
             self.executions += 1;
         }
@@ -186,8 +295,12 @@ pub fn Bridge(comptime Link: type) type {
             var payload: [rpc.header_len + 24]u8 = undefined;
             try rpc.encodeHeader(.{ .session = self.session, .epoch = self.epoch }, &payload);
             rpc.putRange(&payload, rpc.header_len, range);
+            const rpc_start = shared.timing.nowNs(self.io);
             var reply = try self.link.bonsai2(.download, &payload);
             defer reply.deinit(self.allocator);
+            self.metrics.read_rpc_ns +|= shared.timing.elapsed(rpc_start, shared.timing.nowNs(self.io));
+            self.metrics.read_server_ns +|= reply.timing.device_rpc_ns;
+            self.metrics.read_bytes +|= reply.payload.len;
             if (reply.payload.len != output.len) return error.InvalidReadback;
             @memcpy(output, reply.payload);
             if (self.preserve_readback) {
@@ -196,6 +309,7 @@ pub fn Bridge(comptime Link: type) type {
             }
         }
         pub fn close(self: *Self) !void {
+            self.invalidateCache();
             if (self.close_failed) return error.RemoteCloseFailed;
             if (self.session == 0) return;
             var payload: [rpc.header_len]u8 = undefined;
@@ -221,7 +335,7 @@ pub fn Bridge(comptime Link: type) type {
 }
 
 const MockLink = struct {
-    const Fault = enum { none, install_sync, install_lost, execute_status, execute_lost, read_short, close_quarantine, close_status, close_completed, close_failed_index };
+    const Fault = enum { none, install_sync, install_lost, execute_status, execute_lost, profile_mode, profile_reserved, cache_zero_generation, cache_stale_generation, read_short, close_quarantine, close_status, close_completed, close_failed_index };
     allocator: std.mem.Allocator = std.testing.allocator,
     fault: Fault = .none,
     next_handle: u64 = 1,
@@ -235,14 +349,18 @@ const MockLink = struct {
     bound: bool = false,
     committed: u32 = 0,
     last: std.ArrayList(u8) = .empty,
+    cached_body: std.ArrayList(u8) = .empty,
+    cache_generation: u64 = 0,
     const Reply = struct {
         payload: []u8,
+        timing: struct { device_rpc_ns: u64 = 0 } = .{},
         fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
             allocator.free(self.payload);
         }
     };
     fn deinit(self: *@This()) void {
         self.last.deinit(self.allocator);
+        self.cached_body.deinit(self.allocator);
     }
     fn alloc(self: *@This(), bytes: u64, alignment: u32) !struct { range: Range } {
         try std.testing.expectEqual(@as(u32, 64), alignment);
@@ -264,6 +382,7 @@ const MockLink = struct {
         try self.last.resize(self.allocator, payload.len);
         @memcpy(self.last.items, payload);
         const h = try rpc.decodeHeader(payload);
+        var mode: rpc.StagingMode = .full;
         var result: rpc.Result = .{ .session = 99, .epoch = 1, .committed_tokens = self.committed, .completed_records = 0 };
         switch (action) {
             .install => {
@@ -280,15 +399,40 @@ const MockLink = struct {
                     result.poisoned = true;
                 }
             },
-            .execute => {
+            .execute, .execute_profiled, .execute_cached => {
                 self.executes += 1;
                 try std.testing.expect(self.bound);
                 try std.testing.expectEqual(@as(u64, 99), h.session);
                 try std.testing.expectEqual(self.committed, h.first_position);
-                const start = rpc.header_len + h.record_count * rpc.record_len;
-                try std.testing.expectEqual(start + h.relocation_count * rpc.relocation_len, payload.len);
-                for (0..h.record_count) |i| try rpc.validateRecord(try rpc.decodeRecord(payload[rpc.header_len + i * rpc.record_len ..][0..rpc.record_len]));
-                for (0..h.relocation_count) |i| _ = try rpc.decodeRelocation(payload[start + i * rpc.relocation_len ..][0..rpc.relocation_len]);
+                const records_start = rpc.header_len + @as(usize, if (action != .execute) rpc.profile_options_len else 0);
+                if (action != .execute) mode = try rpc.decodeProfileOptions(payload[rpc.header_len..records_start]);
+                var body = payload[records_start..];
+                if (action == .execute_cached) {
+                    const options = try rpc.decodeCacheOptions(body[0..rpc.cache_options_len]);
+                    const transmitted = body[rpc.cache_options_len..];
+                    if (options.kind == .full) {
+                        try std.testing.expectEqual(@as(u64, 0), options.base_generation);
+                        try std.testing.expectEqual(options.body_len, transmitted.len);
+                        try self.cached_body.resize(self.allocator, transmitted.len);
+                        @memcpy(self.cached_body.items, transmitted);
+                    } else {
+                        try std.testing.expectEqual(self.cache_generation, options.base_generation);
+                        try std.testing.expectEqual(self.cached_body.items.len, options.body_len);
+                        try std.testing.expectEqual(options.patch_count * rpc.cache_patch_len, transmitted.len);
+                        var previous: ?u32 = null;
+                        for (0..options.patch_count) |i| {
+                            const offset = rpc.get32(transmitted, i * rpc.cache_patch_len);
+                            try std.testing.expect(offset % 4 == 0 and offset + 4 <= self.cached_body.items.len and (previous == null or offset > previous.?));
+                            rpc.put32(self.cached_body.items, offset, rpc.get32(transmitted, i * rpc.cache_patch_len + 4));
+                            previous = offset;
+                        }
+                    }
+                    body = self.cached_body.items;
+                }
+                const start = h.record_count * rpc.record_len;
+                try std.testing.expectEqual(start + h.relocation_count * rpc.relocation_len, body.len);
+                for (0..h.record_count) |i| try rpc.validateRecord(try rpc.decodeRecord(body[i * rpc.record_len ..][0..rpc.record_len]));
+                for (0..h.relocation_count) |i| _ = try rpc.decodeRelocation(body[start + i * rpc.relocation_len ..][0..rpc.relocation_len]);
                 if (self.fault == .execute_lost) return error.ConnectionLost;
                 if (self.fault == .execute_status) {
                     result.status = 5;
@@ -300,6 +444,7 @@ const MockLink = struct {
                     result.committed_tokens = self.committed;
                     result.completed_records = h.record_count;
                     result.cycles = 123;
+                    if (action == .execute_cached) self.cache_generation += 1;
                 }
             },
             .close => {
@@ -321,9 +466,17 @@ const MockLink = struct {
             },
             else => return error.UnexpectedAction,
         }
-        const bytes = try self.allocator.alloc(u8, rpc.result_len);
-        try rpc.encodeResult(result, bytes);
-        return .{ .payload = bytes };
+        const profiled = action == .execute_profiled or action == .execute_cached;
+        const bytes = try self.allocator.alloc(u8, if (action == .execute_cached) rpc.cached_result_len else rpc.result_len + @as(usize, if (profiled) rpc.metrics_len else 0));
+        try rpc.encodeResult(result, bytes[0..rpc.result_len]);
+        if (profiled) {
+            var measured: rpc.Metrics = .{ .staging_mode = if (self.fault == .profile_mode) .full else mode, .submitted_records = h.record_count, .completed_records = h.record_count, .descriptor_writes = 7, .mmio_writes = 9, .mmio_reads = 6, .poll_reads = 2 };
+            measured.opcodes[4] = .{ .count = h.record_count, .cycles = result.cycles };
+            try rpc.encodeMetrics(measured, bytes[rpc.result_len..][0..rpc.metrics_len]);
+            if (self.fault == .profile_reserved) rpc.put32(bytes, rpc.result_len + 12, 1);
+        }
+        if (action == .execute_cached) rpc.put64(bytes, rpc.result_len + rpc.metrics_len, if (self.fault == .cache_zero_generation) 0 else self.cache_generation - @intFromBool(self.fault == .cache_stale_generation));
+        return .{ .payload = bytes, .timing = .{ .device_rpc_ns = 17 } };
     }
 };
 fn testDma(op: u8, tag: u32, address: u64, bytes: u32) [rpc.record_len]u8 {
@@ -336,6 +489,96 @@ fn testDma(op: u8, tag: u32, address: u64, bytes: u32) [rpc.record_len]u8 {
     var out: [rpc.record_len]u8 = undefined;
     rpc.encodeRecord(r, &out) catch unreachable;
     return out;
+}
+
+test "transport cache reconstructs exact canonical records and relocations across shape changes" {
+    var link: MockLink = .{};
+    defer link.deinit();
+    var bridge = Bridge(MockLink).init(std.testing.allocator, &link);
+    defer bridge.deinit();
+    bridge.staging_mode = .dirty;
+    bridge.transport_cache = true;
+    const asset = try bridge.install(&([_]u8{0} ** 256), 3);
+    const start = rpc.header_len + rpc.profile_options_len;
+    for (0..6) |i| {
+        const record = testDma(4, 1, asset.address + (if (i == 1) @as(u64, 64) else 0), 64);
+        const two = record ++ testDma(4, 2, asset.address + 128, 64);
+        const records: []const u8 = if (i == 3) &two else &record;
+        const expected = try bridge.prepare(records, @intCast(i), 1);
+        defer std.testing.allocator.free(expected);
+        try bridge.execute(records, @intCast(i), 1);
+        try std.testing.expectEqualSlices(u8, expected[start..], link.cached_body.items);
+        const options = try rpc.decodeCacheOptions(link.last.items[start..][0..rpc.cache_options_len]);
+        try std.testing.expectEqual(if (i == 1 or i == 2 or i == 5) rpc.CacheKind.delta else .full, options.kind);
+        if (i == 2) try std.testing.expectEqual(@as(u32, 1), options.patch_count); // Clears a prior nonzero relocation offset.
+        if (i == 5) try std.testing.expectEqual(@as(u32, 0), options.patch_count);
+        try std.testing.expectEqual(i + 1, bridge.cache_generation);
+    }
+    try std.testing.expectEqual(@as(u64, 3), bridge.metrics.cache_full_requests);
+    try std.testing.expectEqual(@as(u64, 3), bridge.metrics.cache_delta_requests);
+    bridge.transport_cache = false;
+    const record = testDma(4, 1, asset.address, 64);
+    try bridge.execute(&record, 6, 1);
+    try std.testing.expect(bridge.cached_payload == null and bridge.cache_generation == 0);
+    bridge.transport_cache = true;
+    try bridge.execute(&record, 7, 1);
+    try std.testing.expectEqual(rpc.CacheKind.full, (try rpc.decodeCacheOptions(link.last.items[start..][0..rpc.cache_options_len])).kind);
+    try bridge.close();
+    try std.testing.expect(bridge.cached_payload == null and bridge.cache_generation == 0);
+}
+
+test "cached execution failures never publish a local base or retry an uncertain request" {
+    for ([_]MockLink.Fault{ .execute_lost, .execute_status, .cache_zero_generation, .cache_stale_generation, .profile_reserved }) |fault| {
+        var link: MockLink = .{};
+        defer link.deinit();
+        var bridge = Bridge(MockLink).init(std.testing.allocator, &link);
+        defer bridge.deinit();
+        bridge.staging_mode = .dirty;
+        bridge.transport_cache = true;
+        const asset = try bridge.install(&([_]u8{0} ** 128), 3);
+        const record = testDma(4, 1, asset.address, 64);
+        try bridge.execute(&record, 0, 1);
+        link.fault = fault;
+        const expected = switch (fault) {
+            .execute_lost => error.ConnectionLost,
+            .execute_status => error.RemoteExecutionFailed,
+            .profile_reserved => error.InvalidReserved,
+            else => error.InvalidCacheGeneration,
+        };
+        try std.testing.expectError(expected, bridge.execute(&record, 1, 1));
+        try std.testing.expect(bridge.poisoned and bridge.cached_payload == null and bridge.cache_generation == 0);
+        try std.testing.expectEqual(@as(u32, 1), bridge.committed);
+        const calls = link.rpc_calls;
+        try std.testing.expectError(error.Poisoned, bridge.execute(&record, 1, 1));
+        try std.testing.expectEqual(calls, link.rpc_calls);
+    }
+}
+
+test "profiled execution preserves relocation framing and rejects invalid measurement replies" {
+    for ([_]MockLink.Fault{ .none, .profile_mode, .profile_reserved }) |fault| {
+        var link: MockLink = .{ .fault = fault };
+        defer link.deinit();
+        var bridge = Bridge(MockLink).init(std.testing.allocator, &link);
+        defer bridge.deinit();
+        bridge.staging_mode = .dirty;
+        const asset = try bridge.install(&([_]u8{0} ** 128), 3);
+        const record = testDma(4, 1, asset.address, 128);
+        if (fault == .none) {
+            try bridge.execute(&record, 0, 1);
+            try std.testing.expectEqual(@as(u32, 1), bridge.committed);
+            try std.testing.expectEqual(@as(u64, 7), bridge.last_device_metrics.?.descriptor_writes);
+            try std.testing.expectEqual(@as(u64, 1), bridge.metrics.relocations);
+            try std.testing.expectEqual(@as(u64, 17), bridge.metrics.execute_server_ns);
+            try std.testing.expectEqual(@as(u64, rpc.header_len + rpc.profile_options_len + rpc.record_len + rpc.relocation_len), bridge.metrics.execute_bytes);
+        } else {
+            if (fault == .profile_mode) try std.testing.expectError(error.InvalidExecutionMetrics, bridge.execute(&record, 0, 1)) else try std.testing.expectError(error.InvalidReserved, bridge.execute(&record, 0, 1));
+            try std.testing.expect(bridge.poisoned);
+            try std.testing.expectEqual(@as(u32, 0), bridge.committed);
+            const calls = link.rpc_calls;
+            try std.testing.expectError(error.Poisoned, bridge.execute(&record, 0, 1));
+            try std.testing.expectEqual(calls, link.rpc_calls);
+        }
+    }
 }
 
 test "bridge relocates exact spans and binds once before successful commits" {

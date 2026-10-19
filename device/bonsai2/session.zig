@@ -6,6 +6,7 @@ const shared = @import("shared");
 const rpc = shared.bonsai2;
 const Range = shared.wire.TensorRange;
 pub const Error = error{ InvalidRequest, OutOfMemory, UnknownHandle, OutOfBounds, BackendFailure };
+pub const ProfiledResult = struct { result: rpc.Result, metrics: rpc.Metrics };
 pub fn SessionFor(comptime Driver: type) type {
     return struct {
         const Self = @This();
@@ -19,7 +20,9 @@ pub fn SessionFor(comptime Driver: type) type {
         active: bool = false,
         poisoned: bool = false,
         pub fn init(driver: Driver) Self {
-            return .{ .driver = driver };
+            var self = Self{ .driver = driver };
+            self.driver.invalidateShadow();
+            return self;
         }
         pub fn tryDeinit(self: *Self) bool {
             self.driver.clearRun() catch return false;
@@ -63,6 +66,7 @@ pub fn SessionFor(comptime Driver: type) type {
                 for (bindings[0..i]) |prior| if (prior.range.handle == bindings[i].range.handle) return error.InvalidRequest;
             }
             self.driver.prepare() catch return error.BackendFailure;
+            self.driver.invalidateShadow();
             // Publish ownership before any fallible synchronization. On failure
             // the bound session remains poisoned and can only reset or close.
             self.bindings = bindings;
@@ -120,6 +124,15 @@ pub fn SessionFor(comptime Driver: type) type {
             return .{ .session = self.id, .epoch = self.epoch, .committed_tokens = self.committed, .completed_records = 0, .poisoned = self.poisoned, .quarantined = self.driver.quarantined };
         }
         pub fn execute(self: *Self, allocator: std.mem.Allocator, heap: anytype, h: rpc.Header, bytes: []const u8) Error!rpc.Result {
+            return self.executeImpl(allocator, heap, h, bytes, .full, null, null);
+        }
+        pub fn executeProfiled(self: *Self, allocator: std.mem.Allocator, heap: anytype, h: rpc.Header, bytes: []const u8, mode: rpc.StagingMode, io: ?std.Io) Error!ProfiledResult {
+            var metrics: rpc.Metrics = .{ .staging_mode = mode };
+            const result = try self.executeImpl(allocator, heap, h, bytes, mode, io, &metrics);
+            return .{ .result = result, .metrics = metrics };
+        }
+        fn executeImpl(self: *Self, allocator: std.mem.Allocator, heap: anytype, h: rpc.Header, bytes: []const u8, mode: rpc.StagingMode, io: ?std.Io, metrics: ?*rpc.Metrics) Error!rpc.Result {
+            const preflight_start = if (metrics != null) shared.timing.nowNs(io) else 0;
             try self.check(h);
             if (self.poisoned or self.driver.quarantined or h.first_position != self.committed or h.token_count == 0 or h.token_count > 8 or h.first_position > 512 - h.token_count or h.binding_count != 0 or h.record_count == 0 or h.record_count > rpc.max_records or h.relocation_count > rpc.max_relocations) return error.InvalidRequest;
             const records_len = @as(usize, h.record_count) * rpc.record_len;
@@ -146,6 +159,13 @@ pub fn SessionFor(comptime Driver: type) type {
                 }
             }
             if (relocation_index != h.relocation_count) return error.InvalidRequest;
+            const dispatch_start = if (metrics != null) shared.timing.nowNs(io) else 0;
+            if (metrics) |m| m.preflight_ns = shared.timing.elapsed(preflight_start, dispatch_start);
+            self.driver.resetCounters();
+            defer if (metrics) |m| {
+                m.dispatch_ns = shared.timing.elapsed(dispatch_start, shared.timing.nowNs(io));
+                inline for (std.meta.fields(@import("driver.zig").Counters)) |field| @field(m, field.name) = @field(self.driver.counters, field.name);
+            };
             self.driver.prepare() catch return error.BackendFailure;
             self.active = true;
             defer self.active = false;
@@ -159,7 +179,7 @@ pub fn SessionFor(comptime Driver: type) type {
                     r[18 + slot * 2] = @truncate(a);
                     r[19 + slot * 2] = @truncate(a >> 32);
                 };
-                const completion = self.driver.execute(r) catch {
+                const completion = self.driver.executeMode(r, mode) catch {
                     self.poisoned = true;
                     self.driver.clearRun() catch {};
                     result.failed_record = @intCast(i);
@@ -169,6 +189,10 @@ pub fn SessionFor(comptime Driver: type) type {
                     return result;
                 };
                 result.cycles +|= completion.cycles;
+                if (metrics) |m| {
+                    m.opcodes[rpc.op(r)].count +|= 1;
+                    m.opcodes[rpc.op(r)].cycles +|= completion.cycles;
+                }
                 if (completion.status != 0) {
                     self.poisoned = true;
                     self.driver.clearRun() catch {};

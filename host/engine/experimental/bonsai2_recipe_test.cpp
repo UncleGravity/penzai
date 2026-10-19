@@ -10,10 +10,11 @@ static void check(bool ok,const char*message){if(!ok)throw std::runtime_error(me
 struct Assets{uint64_t next=0x100000;r::Asset add(uint64_t bytes){r::Asset a{next,bytes};next+=(bytes+4095)&~uint64_t(4095);return a;}};
 struct Ledger{
     std::array<std::vector<bool>,2> raw{{std::vector<bool>(98304/16),std::vector<bool>(65536/16)}};
+    std::array<bool,65536/16> residual_reads{},residual_writes{};
     bool q8[2][8][256]{};uint64_t reads=0,writes=0;
-    explicit Ledger(unsigned tokens){std::fill_n(raw[1].begin(),tokens*8192/16,true);}
+    explicit Ledger(unsigned tokens,unsigned first=0){check(first<=8&&tokens<=8-first,"ledger input range");std::fill_n(raw[1].begin()+first*8192/16,tokens*8192/16,true);}
     void access(uint32_t view,unsigned bytes,bool write){unsigned region=(view>>17)&3,offset=view&131071;check(region<2&&offset%16==0&&bytes%16==0&&offset/16+bytes/16<=raw[region].size(),"recipe raw view bounds/alignment");
-        for(unsigned i=offset/16;i<(offset+bytes)/16;++i){if(write)raw[region][i]=true;else check(raw[region][i],"recipe reads raw storage without a producer");}if(write)writes+=bytes;else reads+=bytes;
+        for(unsigned i=offset/16;i<(offset+bytes)/16;++i){if(write)raw[region][i]=true;else check(raw[region][i],"recipe reads raw storage without a producer");if(region==1)(write?residual_writes:residual_reads)[i]=true;}if(write)writes+=bytes;else reads+=bytes;
     }
     void run(const r::Plan&plan){unsigned tag=0;for(const auto&record:plan.commands){auto&w=record.words;check(w[1]==++tag,"recipe local tag order");unsigned op=w[0]&255,n=w[2]&255,cols=w[2]>>16;auto rd=[&](unsigned i,unsigned size){access(w[4+i],size,false);};auto wr=[&](unsigned i,unsigned size){access(w[4+i],size,true);};
         if(op==0){rd(0,n*cols*4);if(!(w[0]&256))rd(2,cols*4);wr(1,n*cols*4);}
@@ -31,11 +32,21 @@ struct Ledger{
         else check(false,"unexpected recipe opcode");
     }}
 };
-template<class F>static void rejected(F f){bool threw=false;try{f();}catch(const std::invalid_argument&){threw=true;}check(threw,"invalid recipe accepted");}
+static unsigned invalid_cases=0;
+template<class F>static void rejected(F f){bool threw=false;try{f();}catch(const std::invalid_argument&){threw=true;}check(threw,"invalid recipe accepted");++invalid_cases;}
 static uint64_t matrix(unsigned columns,unsigned rows){return uint64_t(columns)/64*18*rows;}
 static r::Recurrent recurrentAssets(Assets&a){return {a.add(8192),a.add(512),a.add(98304),a.add(131072),a.add(131072),a.add(64),a.add(64),a.add(matrix(2048,6144)),a.add(matrix(2048,2048)),a.add(matrix(2048,2048)),a.add(8192),a.add(73728),a.add(524288)};}
 static r::FeedForward ffnAssets(Assets&a){return {a.add(8192),a.add(matrix(2048,6144)),a.add(matrix(2048,6144)),a.add(matrix(6144,2048)),a.add(8192),a.add(24576)};}
 static r::Attention attentionAssets(Assets&a){return {a.add(8192),a.add(matrix(2048,4096)),a.add(matrix(2048,512)),a.add(matrix(2048,512)),a.add(matrix(2048,2048)),a.add(1024),a.add(1024),a.add(8192),a.add(131072),a.add(524288),a.add(524288)};}
+static void append(r::Plan&plan,const r::Plan&part){for(auto record:part.commands){record.words[1]=uint32_t(plan.commands.size()+1);plan.commands.push_back(record);}plan.weight_bytes+=part.weight_bytes;plan.load_bytes+=part.load_bytes;plan.store_bytes+=part.store_bytes;}
+static void samePlan(const r::Plan&a,const r::Plan&b){check(a.commands.size()==b.commands.size(),"plan command count differs");for(size_t i=0;i<a.commands.size();++i)check(a.commands[i].words==b.commands[i].words,"plan command differs");check(a.weight_bytes==b.weight_bytes&&a.load_bytes==b.load_bytes&&a.store_bytes==b.store_bytes,"plan byte accounting differs");}
+// Reconstruct the previously qualified full-token path only in this test.
+// Saving its prefix before the final FFN makes skipped state updates visible.
+static r::Plan legacyModel(const r::Model&m,const uint32_t*ids,unsigned tokens,unsigned position,r::Plan&stateful_prefix){
+    r::Plan plan;append(plan,r::embedding(m.embedding,ids,tokens));
+    for(unsigned layer=0;layer<24;++layer){append(plan,layer%4==3?r::attention(m.layers[layer].attention,tokens,position):r::recurrent(m.layers[layer].recurrent,tokens));if(layer==23)stateful_prefix=plan;append(plan,r::feedForward(m.layers[layer].feed_forward,tokens));}
+    return plan;
+}
 int main(int argc,char**argv){
     check(argc<=2,"usage: recipe-test [records.bin]");Assets a;
     auto recurrent=recurrentAssets(a);auto ffn=ffnAssets(a);auto attention=attentionAssets(a);
@@ -54,18 +65,37 @@ int main(int argc,char**argv){
         run(ledger,r::attention(attention,tokens,0));run(ledger,r::attention(attention,tokens,512-tokens));
         run(ledger,r::output(final,tokens));reads+=ledger.reads;writes+=ledger.writes;
     }
+    unsigned selected_ranges=0;
+    for(unsigned first=0;first<8;++first)for(unsigned tokens=1;tokens<=8-first;++tokens){
+        Ledger ledger(tokens,first);const auto plan=r::feedForward(ffn,tokens,first);run(ledger,plan);
+        for(unsigned beat=0;beat<65536/16;++beat){const bool selected=beat>=first*8192/16&&beat<(first+tokens)*8192/16;check(ledger.residual_reads[beat]==selected&&ledger.residual_writes[beat]==selected,"FFN accessed an unselected residual row");}
+        if(first==0)samePlan(plan,r::feedForward(ffn,tokens));
+        reads+=ledger.reads;writes+=ledger.writes;++selected_ranges;
+    }
     r::Model model{};model.embedding=embedding;model.output=final;
     for(unsigned layer=0;layer<24;++layer){auto&l=model.layers[layer];l.feed_forward=ffnAssets(a);if(layer%4==3)l.attention=attentionAssets(a);else l.recurrent=recurrentAssets(a);}
-    for(unsigned tokens:{1u,8u})for(bool emit:{false,true}){
-        Ledger ledger(0);auto plan=r::wholeModel(model,ids,tokens,512-tokens,emit);
-        run(ledger,plan);reads+=ledger.reads;writes+=ledger.writes;
-        std::printf("whole_model tokens=%u emit=%u commands=%zu projection_weight_bytes=%llu load_bytes=%llu store_bytes=%llu\n",tokens,unsigned(emit),plan.commands.size(),(unsigned long long)plan.weight_bytes,(unsigned long long)plan.load_bytes,(unsigned long long)plan.store_bytes);
+    for(unsigned tokens=1;tokens<=8;++tokens){
+        r::Plan prefix;const auto legacy=legacyModel(model,ids,tokens,512-tokens,prefix);
+        const auto full_ffn=r::feedForward(model.layers.back().feed_forward,tokens);
+        const auto selected_ffn=r::feedForward(model.layers.back().feed_forward,1,tokens-1);
+        for(bool emit:{false,true}){
+            auto plan=r::wholeModel(model,ids,tokens,512-tokens,emit);auto expected=prefix;
+            if(emit){append(expected,selected_ffn);append(expected,r::output(final,tokens));}
+            samePlan(plan,expected);
+            check(prefix.commands.size()+full_ffn.commands.size()==legacy.commands.size(),"legacy final FFN boundary");
+            check(plan.store_bytes==legacy.store_bytes+(emit?final.logits_work.bytes:0),"persistent writes changed by FFN pruning");
+            if(tokens==1&&emit){auto original=legacy;append(original,r::output(final,tokens));samePlan(plan,original);}
+            if(tokens==1||tokens==3||tokens==8){Ledger ledger(0);run(ledger,plan);reads+=ledger.reads;writes+=ledger.writes;}
+            std::printf("whole_model tokens=%u emit=%u commands=%zu removed_commands=%zu projection_weight_bytes=%llu load_bytes=%llu store_bytes=%llu\n",tokens,unsigned(emit),plan.commands.size(),full_ffn.commands.size()-(emit?selected_ffn.commands.size():0),(unsigned long long)plan.weight_bytes,(unsigned long long)plan.load_bytes,(unsigned long long)plan.store_bytes);
+        }
     }
     for(unsigned tokens:{0u,9u,UINT32_MAX}){
         rejected([&]{r::recurrent(recurrent,tokens);});rejected([&]{r::feedForward(ffn,tokens);});rejected([&]{r::attention(attention,tokens,0);});rejected([&]{r::embedding(embedding,ids,tokens);});rejected([&]{r::output(final,tokens);});rejected([&]{r::wholeModel(model,ids,tokens,0,true);});
     }
     auto bad=recurrent;bad.qkv.address=0;rejected([&]{r::recurrent(bad,8);});bad=recurrent;bad.output.address=(uint64_t(1)<<40)-16;rejected([&]{r::recurrent(bad,8);});bad=recurrent;bad.alpha.bytes-=16;rejected([&]{r::recurrent(bad,8);});bad=recurrent;bad.convolution_state.address=recurrent.input_norm.address;rejected([&]{r::recurrent(bad,8);});bad=recurrent;bad.recurrent_state.address=recurrent.convolution_state.address;rejected([&]{r::recurrent(bad,8);});
     auto badffn=ffn;badffn.down.bytes-=16;rejected([&]{r::feedForward(badffn,8);});
+    for(unsigned first:{1u,7u,8u,UINT32_MAX})rejected([&]{r::feedForward(ffn,8,first);});
+    rejected([&]{r::feedForward(ffn,2,7);});rejected([&]{r::feedForward(ffn,1,8);});rejected([&]{r::feedForward(ffn,UINT32_MAX,1);});
     auto badatt=attention;badatt.v_cache.address=badatt.k_cache.address;rejected([&]{r::attention(badatt,8,0);});
     rejected([&]{r::attention(attention,8,505);});rejected([&]{r::attention(attention,1,UINT32_MAX);});
     auto bademb=embedding;bademb.tied_matrix.address+=16;rejected([&]{r::embedding(bademb,ids,8);});
@@ -76,5 +106,5 @@ int main(int argc,char**argv){
     // Verify the independent producer check actually detects missing input.
     bool missing=false;try{Ledger empty(0);empty.run(r::output(final,1));}catch(const std::runtime_error&){missing=true;}check(missing,"ledger accepted missing activation producer");
     if(output.is_open())check(bool(output),"record write failed");
-    std::printf("PASS finite full model recipes token_counts=8 commands=%llu checked_raw_reads=%llu checked_raw_writes=%llu invalid_cases=35 missing_producer_rejected=1\n",(unsigned long long)commands,(unsigned long long)reads,(unsigned long long)writes);
+    std::printf("PASS finite full model recipes token_counts=8 selected_ffn_ranges=%u commands=%llu checked_raw_reads=%llu checked_raw_writes=%llu invalid_cases=%u missing_producer_rejected=1\n",selected_ranges,(unsigned long long)commands,(unsigned long long)reads,(unsigned long long)writes,invalid_cases);
 }

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+#include <chrono>
 namespace bm=penzai::experimental::bonsai2_model;
 namespace bg=penzai::experimental::bonsai2_graph;
 namespace recipes=penzai::experimental::bonsai2::recipes;
@@ -12,6 +13,7 @@ struct penzai_bonsai2_session {
     bg::Profile profile;
     bm::Session session;
     bool attached=false;
+    uint64_t serialize_ns=0;
     static recipes::Asset install(void*user,const char*name,const void*data,size_t bytes,bm::Role role){
         auto&s=*static_cast<penzai_bonsai2_session*>(user);penzai_bonsai2_asset result{};
         if(!s.callbacks.install(s.callbacks.user,name,data,bytes,uint32_t(role),&result))throw std::runtime_error("Bonsai2 bridge installation failed");
@@ -19,8 +21,10 @@ struct penzai_bonsai2_session {
     }
     static void release(void*user,recipes::Asset a)noexcept{auto&s=*static_cast<penzai_bonsai2_session*>(user);s.callbacks.release(s.callbacks.user,{a.address,a.bytes});}
     static bool execute(void*user,const recipes::Plan&plan,uint32_t position,uint32_t tokens){
-        auto&s=*static_cast<penzai_bonsai2_session*>(user);std::vector<uint8_t>records(plan.commands.size()*128);
+        auto&s=*static_cast<penzai_bonsai2_session*>(user);const auto start=std::chrono::steady_clock::now();
+        std::vector<uint8_t>records(plan.commands.size()*128);
         for(size_t i=0;i<plan.commands.size();++i){auto encoded=plan.commands[i].encode();std::memcpy(records.data()+i*128,encoded.data(),128);}
+        s.serialize_ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count());
         return s.callbacks.execute(s.callbacks.user,records.data(),plan.commands.size(),position,tokens);
     }
     static bool read(void*user,recipes::Asset a,size_t offset,void*out,size_t bytes){auto&s=*static_cast<penzai_bonsai2_session*>(user);return s.callbacks.read(s.callbacks.user,{a.address,a.bytes},offset,out,bytes);}
@@ -43,3 +47,14 @@ extern "C" void penzai_bonsai2_destroy(penzai_bonsai2_session*s){delete s;}
 extern "C" const char*penzai_bonsai2_error(const penzai_bonsai2_session*s){return s?s->session.error().c_str():"Bonsai2 null session";}
 extern "C" uint32_t penzai_bonsai2_position(const penzai_bonsai2_session*s){return s?s->session.position():0;}
 extern "C" bool penzai_bonsai2_poisoned(const penzai_bonsai2_session*s){return !s||s->session.poisoned();}
+extern "C" bool penzai_bonsai2_set_options(penzai_bonsai2_session*s,const penzai_bonsai2_options*o){
+    if(!s||!o||o->struct_size!=sizeof(*o)||o->version!=PENZAI_BONSAI2_OPTIONS_VERSION||o->reserved||
+        (o->flags&~uint32_t(PENZAI_BONSAI2_DISABLE_GRAPH_CACHE|PENZAI_BONSAI2_DISABLE_PLAN_CACHE)))return false;
+    return s->session.setOptions({!(o->flags&PENZAI_BONSAI2_DISABLE_GRAPH_CACHE),!(o->flags&PENZAI_BONSAI2_DISABLE_PLAN_CACHE)});
+}
+extern "C" bool penzai_bonsai2_get_stats(const penzai_bonsai2_session*s,penzai_bonsai2_stats*out){
+    if(!s||!out||out->struct_size!=sizeof(*out)||out->version!=PENZAI_BONSAI2_STATS_VERSION)return false;
+    const auto&v=s->session.statistics();
+    *out={sizeof(*out),PENZAI_BONSAI2_STATS_VERSION,v.requests,v.graph_hits,v.graph_misses,v.plan_hits,v.plan_misses,
+        v.capture_ns,v.recognize_ns,v.plan_ns,v.install_ns,v.execute_ns,v.readback_ns,s->serialize_ns};return true;
+}

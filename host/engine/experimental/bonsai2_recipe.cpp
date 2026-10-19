@@ -73,11 +73,13 @@ Plan recurrent(const Recurrent&w,uint32_t tokens){
     return std::move(b.plan);
 }
 
-Plan feedForward(const FeedForward&w,uint32_t tokens){
-    Builder b(tokens);asset(w.norm,8192);asset(w.signs2048,8192);asset(w.signs6144,24576);
+Plan feedForward(const FeedForward&w,uint32_t tokens,uint32_t first_token){
+    Builder b(tokens);c::ensure(first_token<8&&tokens<=8-first_token);
+    const auto residual=c::residual(first_token*8192);
+    asset(w.norm,8192);asset(w.signs2048,8192);asset(w.signs6144,24576);
     asset(w.gate,matrixBytes(2048,6144));asset(w.up,matrixBytes(2048,6144));asset(w.down,matrixBytes(6144,2048));
     b.load(c::query(65536),w.norm,0,8192);b.load(c::query(73728),w.signs2048,0,8192);
-    b.add(c::norm(c::residual(),c::query(),c::query(65536),2048,tokens));
+    b.add(c::norm(residual,c::query(),c::query(65536),2048,tokens));
     for(unsigned t=0;t<tokens;++t)for(unsigned g=0;g<4;++g){auto x=c::query(t*8192+g*2048);b.add(c::fwht(x,x,c::query(73728+g*2048)));}
     b.add(c::pack(c::query(),c::q8(0),2048,tokens));
     for(unsigned g=0;g<12;++g){
@@ -88,7 +90,7 @@ Plan feedForward(const FeedForward&w,uint32_t tokens){
         b.add(c::pack(c::query(),c::q8(1),512,tokens,0,g*16));
     }
     b.project(w.down,6144,0,2048,c::q8(1),0,8192);
-    b.add(c::elementwise(c::Elementwise::add,c::query(),c::residual(),c::residual(),tokens*2048));
+    b.add(c::elementwise(c::Elementwise::add,c::query(),residual,residual,tokens*2048));
     return std::move(b.plan);
 }
 
@@ -154,7 +156,11 @@ Plan wholeModel(const Model&m,const uint32_t*ids,uint32_t tokens,uint32_t positi
     c::ensure(tokens>=1&&tokens<=8&&position<=512-tokens);Plan plan;
     auto append=[&](Plan part){c::ensure(plan.commands.size()+part.commands.size()<=262144);for(auto&r:part.commands){r.words[1]=uint32_t(plan.commands.size()+1);plan.commands.push_back(r);}plan.weight_bytes+=part.weight_bytes;plan.load_bytes+=part.load_bytes;plan.store_bytes+=part.store_bytes;};
     append(embedding(m.embedding,ids,tokens));
-    for(unsigned layer=0;layer<24;++layer){append(layer%4==3?attention(m.layers[layer].attention,tokens,position):recurrent(m.layers[layer].recurrent,tokens));append(feedForward(m.layers[layer].feed_forward,tokens));}
+    for(unsigned layer=0;layer<24;++layer){
+        append(layer%4==3?attention(m.layers[layer].attention,tokens,position):recurrent(m.layers[layer].recurrent,tokens));
+        if(layer+1<24)append(feedForward(m.layers[layer].feed_forward,tokens));
+        else if(emit)append(feedForward(m.layers[layer].feed_forward,1,tokens-1));
+    }
     if(emit)append(output(m.output,tokens));return plan;
 }
 } // namespace penzai::experimental::bonsai2::recipes

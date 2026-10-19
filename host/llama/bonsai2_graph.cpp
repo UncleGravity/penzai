@@ -10,6 +10,7 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <type_traits>
 
 namespace penzai::experimental::bonsai2_graph {
 namespace {
@@ -18,6 +19,17 @@ using Shape = std::array<int64_t, 4>;
 struct Spec { ggml_type type; Shape shape; };
 void require(bool ok, const std::string & message) {
     if (!ok) throw std::runtime_error("Bonsai2 graph: " + message);
+}
+void validateRequest(const penzai_graph_request &request) {
+    require(request.struct_size == sizeof request && request.reserved == 0 && request.graph != nullptr && request.generation != 0,
+            "request ABI");
+    require(request.token_count >= 1 && request.token_count <= 8 && request.capacity_tokens >= 1 && request.capacity_tokens <= 512 &&
+            uint64_t(request.first_position) + request.token_count <= request.capacity_tokens && request.tokens && request.positions,
+            "request range");
+    require(request.output_index == UINT32_MAX || request.output_index == request.token_count - 1, "output policy");
+    for (uint32_t i = 0; i < request.token_count; ++i)
+        require(request.tokens[i] >= 0 && request.tokens[i] < 248320 && request.positions[i] == int32_t(request.first_position + i),
+                "tokens/positions");
 }
 std::string layerName(uint32_t layer, const char * role) {
     return "blk." + std::to_string(layer) + "." + role;
@@ -360,16 +372,7 @@ Profile::Profile(const char * path) : impl(std::make_unique<Impl>(path)) {}
 Profile::~Profile() = default;
 
 Recognized Profile::recognize(const penzai_graph_request & request, const penzai_graph_capture & capture) const {
-    require(request.struct_size == sizeof request && request.reserved == 0 && request.graph != nullptr && request.generation != 0,
-            "request ABI");
-    require(request.token_count >= 1 && request.token_count <= 8 && request.capacity_tokens >= 1 && request.capacity_tokens <= 512 &&
-            uint64_t(request.first_position) + request.token_count <= request.capacity_tokens && request.tokens && request.positions,
-            "request range");
-    require(request.output_index == UINT32_MAX || request.output_index == request.token_count - 1, "output policy");
-    for (uint32_t i = 0; i < request.token_count; ++i) {
-        require(request.tokens[i] >= 0 && request.tokens[i] < 248320 && request.positions[i] == int32_t(request.first_position + i),
-                "tokens/positions");
-    }
+    validateRequest(request);
     require(penzai_graph_capture_ok(&capture), penzai_graph_capture_error(&capture));
     Template expected(impl->weights, request);
     const auto count = penzai_graph_capture_tensor_count(&capture);
@@ -392,6 +395,13 @@ Recognized Profile::recognize(const penzai_graph_request & request, const penzai
     };
     for (const auto & entry : expected.weights) result.weights.push_back(binding(entry.second, GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
     for (auto * s : expected.states) result.states.push_back(binding(s, GGML_BACKEND_BUFFER_USAGE_ANY));
+    size_t input_index=0;
+    for(auto *s:{expected.tokens,expected.copy,expected.positions,expected.k_indices,expected.v_indices,expected.mask,expected.out_ids}){
+        // Populated input storage may have no backend buffer. Its host span,
+        // flags and shape were already proved by the complete matcher above.
+        const auto&a=matcher.nodes[matcher.matched.at(s)];
+        result.inputs[input_index++]={s->name,a.identity,a.data,a.data_size};
+    }
     // The transforms are generated constants, not GGUF weight tensors. Verify
     // their values as well as their topology: a matching hint is insufficient.
     for (auto * s : {expected.signs2048, expected.signs6144}) {
@@ -422,5 +432,60 @@ Recognized Profile::recognize(const penzai_graph_request & request, const penzai
                     (ap + a.bytes <= bp || bp + b.bytes <= ap), "state overlaps model weights");
     }
     return result;
+}
+
+void Profile::validateLiveInputs(const penzai_graph_request &request,const Recognized &recognized) {
+    validateRequest(request);
+    const uint32_t n=request.token_count,extent=(request.first_position+n+255)/256*256;
+    require(recognized.tokens==n && recognized.kv_length==extent,"cached input shape");
+    const std::array<uint64_t,7> sizes{{n*4u,4,n*16u,n*8u,n*8u,uint64_t(extent)*n*2,
+        request.output_index==UINT32_MAX?0u:4u}};
+    for(size_t i=0;i<sizes.size();++i)
+        require(recognized.inputs[i].bytes==sizes[i] && recognized.inputs[i].tensor_identity &&
+            (!sizes[i]||recognized.inputs[i].data),"cached input span");
+    auto check=[&](size_t input,size_t index,const auto &expected) {
+        using T=std::decay_t<decltype(expected)>;T actual;
+        std::memcpy(&actual,static_cast<const uint8_t*>(recognized.inputs[input].data)+index*sizeof(T),sizeof(T));
+        require(actual==expected,"cached live input values");
+    };
+    check(1,0,int32_t(0));
+    for(uint32_t i=0;i<n;++i){
+        check(0,i,int32_t(request.tokens[i]));
+        for(uint32_t axis=0;axis<4;++axis)check(2,axis*n+i,axis<3?int32_t(request.first_position+i):int32_t(0));
+        check(3,i,int64_t(request.first_position+i));check(4,i,int64_t(request.first_position+i));
+        for(uint32_t k=0;k<extent;++k)check(5,i*extent+k,uint16_t(k<=request.first_position+i?0:0xfc00));
+    }
+    if(request.output_index!=UINT32_MAX)check(6,0,int32_t(n-1));
+}
+
+const Recognized *Cache::probe(const penzai_graph_request &request,bool reuse) {
+    validateRequest(request);
+    const auto identity=reinterpret_cast<uintptr_t>(request.graph);
+    require(request.generation>=latest_generation,"stale graph generation");
+    if(request.generation==latest_generation)require(identity==latest_graph,"changed graph within generation");
+    latest_generation=request.generation;latest_graph=identity;
+    if(!valid||generation!=request.generation)return nullptr;
+    require(graph==identity && tokens==request.token_count && capacity==request.capacity_tokens &&
+        kv==(request.first_position+request.token_count+255)/256*256 &&
+        emit==(request.output_index!=UINT32_MAX) && initial==(request.first_position==0),"changed cached graph shape");
+    if(!reuse)return nullptr;
+    Profile::validateLiveInputs(request,recognized);
+    return &recognized;
+}
+void Cache::install(const penzai_graph_request &request,Recognized candidate) {
+    validateRequest(request);
+    require(latest_generation==request.generation && latest_graph==reinterpret_cast<uintptr_t>(request.graph),"unobserved cache installation");
+    Profile::validateLiveInputs(request,candidate);
+    if(valid){
+        auto same=[](const auto&a,const auto&b){
+            require(a.size()==b.size(),"cached binding count changed");
+            for(size_t i=0;i<a.size();++i)require(a[i].name==b[i].name && a[i].tensor_identity==b[i].tensor_identity &&
+                a[i].data==b[i].data && a[i].bytes==b[i].bytes,"cached binding changed");
+        };
+        same(recognized.weights,candidate.weights);same(recognized.states,candidate.states);same(recognized.transforms,candidate.transforms);
+    }
+    recognized=std::move(candidate);generation=request.generation;graph=latest_graph;
+    tokens=request.token_count;capacity=request.capacity_tokens;kv=recognized.kv_length;
+    emit=request.output_index!=UINT32_MAX;initial=request.first_position==0;valid=true;
 }
 } // namespace penzai::experimental::bonsai2_graph

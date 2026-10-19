@@ -9,11 +9,16 @@
 #include <map>
 #include <stdexcept>
 #include <vector>
+#include <chrono>
 
 namespace penzai::experimental::bonsai2_model {
 namespace {
 using Binding=bonsai2_graph::Binding;
 void require(bool ok,const char*message){if(!ok)throw std::invalid_argument(message);}
+struct Timer {
+    uint64_t &total;std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+    ~Timer(){total+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count());}
+};
 std::string name(unsigned layer,const char*role){return "blk."+std::to_string(layer)+"."+role;}
 void equal(const std::vector<Binding>&a,const std::vector<Binding>&b){
     require(a.size()==b.size(),"Bonsai2 binding count changed");
@@ -104,9 +109,62 @@ void InstalledModel::validateBindings(const bonsai2_graph::Recognized&r)const{
     equal(impl->bindings.weights,r.weights);equal(impl->bindings.states,r.states);equal(impl->bindings.transforms,r.transforms);
 }
 
+struct Plans::Impl {
+    enum class Kind {token,position,address};
+    struct Patch {size_t record;unsigned word;Kind kind;uint64_t base=0,step=0;};
+    struct Entry {uint32_t tokens=0;bool emit=false;uint64_t used=0;recipes::Plan plan;std::vector<Patch>patches;};
+    const recipes::Model &model;std::array<Entry,2>entries{};recipes::Plan uncached;uint64_t serial=0;
+    explicit Impl(const recipes::Model&m):model(m){}
+    Entry build(uint32_t tokens,bool emit){
+        Entry entry;entry.tokens=tokens;entry.emit=emit;
+        const std::array<uint32_t,8>zero{};
+        entry.plan=recipes::wholeModel(model,zero.data(),tokens,0,emit);
+        unsigned embedding=0,rope=0,attention=0,coefficients=0,appends=0;
+        for(size_t i=0;i<entry.plan.commands.size();++i){
+            const auto&w=entry.plan.commands[i].words;const unsigned op=w[0]&255;
+            const uint64_t address=uint64_t(w[18])|(uint64_t(w[19])<<32);
+            if(op==10){++embedding;for(unsigned t=0;t<tokens;++t)entry.patches.push_back({i,10+t,Kind::token,0,t});}
+            else if(op==9){require(w[11]==0,"Bonsai2 template RoPE origin");++rope;entry.patches.push_back({i,11,Kind::position});}
+            else if(op==11){require(w[10]==0,"Bonsai2 template attention origin");++attention;entry.patches.push_back({i,10,Kind::position});}
+            else if(op==4||op==5){
+                bool coefficient=false,append=false;
+                for(unsigned layer=3;layer<24;layer+=4){const auto&a=model.layers[layer].attention;
+                    coefficient|=op==4&&address==a.rope_table.address;
+                    append|=op==5&&(address==a.k_cache.address||address==a.v_cache.address);
+                }
+                require(!(coefficient&&append),"Bonsai2 dynamic asset roles overlap");
+                if(coefficient){require(w[3]==tokens*256,"Bonsai2 coefficient template extent");++coefficients;entry.patches.push_back({i,18,Kind::address,address,256});}
+                if(append){require(w[3]==tokens*1024,"Bonsai2 append template extent");++appends;entry.patches.push_back({i,18,Kind::address,address,1024});}
+            }
+        }
+        require(embedding==1&&rope==12&&attention==6&&coefficients==12&&appends==12,"Bonsai2 dynamic template coverage");
+        return entry;
+    }
+    const recipes::Plan&get(const uint32_t*ids,uint32_t tokens,uint32_t position,bool emit,bool reuse,bool&hit){
+        require(ids&&tokens>=1&&tokens<=8&&position<=512-tokens,"Bonsai2 plan request");
+        for(unsigned i=0;i<tokens;++i)require(ids[i]<248320,"Bonsai2 plan token");
+        hit=false;
+        if(!reuse){uncached=recipes::wholeModel(model,ids,tokens,position,emit);return uncached;}
+        Entry*entry=nullptr;
+        for(auto&e:entries)if(e.tokens==tokens&&e.emit==emit){entry=&e;hit=true;break;}
+        if(!entry){entry=&*std::min_element(entries.begin(),entries.end(),[](const auto&a,const auto&b){return a.used<b.used;});*entry=build(tokens,emit);}
+        entry->used=++serial;
+        for(const auto&patch:entry->patches){auto&w=entry->plan.commands[patch.record].words;
+            if(patch.kind==Kind::token)w[patch.word]=ids[patch.step];
+            else if(patch.kind==Kind::position)w[patch.word]=position;
+            else{const uint64_t address=patch.base+uint64_t(position)*patch.step;w[patch.word]=uint32_t(address);w[patch.word+1]=uint32_t(address>>32);}
+        }
+        return entry->plan;
+    }
+};
+Plans::Plans(const recipes::Model&m):impl(std::make_unique<Impl>(m)){}
+Plans::~Plans()=default;
+const recipes::Plan&Plans::get(const uint32_t*ids,uint32_t tokens,uint32_t position,bool emit,bool reuse,bool&hit){return impl->get(ids,tokens,position,emit,reuse,hit);}
+
 struct Session::Impl{
     bonsai2_graph::Profile&profile;InstallCallbacks install;ExecuteCallbacks execute;
-    penzai_graph_capture*capture=nullptr;std::unique_ptr<InstalledModel>model;
+    penzai_graph_capture*capture=nullptr;std::unique_ptr<InstalledModel>model;std::unique_ptr<Plans>plans;
+    bonsai2_graph::Cache graph_cache;Options options;Statistics stats;
     uint32_t position=0;bool poisoned=false;std::string error;
     Impl(bonsai2_graph::Profile&p,InstallCallbacks i,ExecuteCallbacks e):profile(p),install(i),execute(e){
         require(i.install&&i.release&&e.execute&&e.read,"Bonsai2 session callbacks missing");
@@ -114,19 +172,30 @@ struct Session::Impl{
     }
     ~Impl(){penzai_graph_capture_free(capture);}
     void run(const penzai_graph_request&r,penzai_graph_result&result){
+        ++stats.requests;
         require(!poisoned,"Bonsai2 session poisoned");
         require(r.struct_size==sizeof(r)&&r.reserved==0&&r.graph&&r.generation,"Bonsai2 request ABI mismatch");
         require(r.first_position==position,"Bonsai2 position discontinuity");
-        penzai_graph_capture_reset(capture);
-        for(int i=0;i<ggml_graph_n_nodes(r.graph);++i)penzai_graph_capture_eval(ggml_graph_node(r.graph,i),true,capture);
-        auto recognized=profile.recognize(r,*capture);
-        if(!model)model=std::make_unique<InstalledModel>(recognized,install);else model->validateBindings(recognized);
+        const bonsai2_graph::Recognized*cached;
+        {Timer timer{stats.recognize_ns};cached=graph_cache.probe(r,options.graph_cache);}
+        if(cached){++stats.graph_hits;require(bool(model),"Bonsai2 cache without installation");}
+        else{
+            ++stats.graph_misses;
+            {Timer timer{stats.capture_ns};penzai_graph_capture_reset(capture);
+                for(int i=0;i<ggml_graph_n_nodes(r.graph);++i)penzai_graph_capture_eval(ggml_graph_node(r.graph,i),true,capture);}
+            bonsai2_graph::Recognized recognized;
+            {Timer timer{stats.recognize_ns};recognized=profile.recognize(r,*capture);if(model)model->validateBindings(recognized);}
+            if(!model){Timer timer{stats.install_ns};model=std::make_unique<InstalledModel>(recognized,install);plans=std::make_unique<Plans>(model->assets());}
+            {Timer timer{stats.recognize_ns};graph_cache.install(r,std::move(recognized));}
+        }
         std::array<uint32_t,8>tokens{};for(unsigned i=0;i<r.token_count;++i)tokens[i]=uint32_t(r.tokens[i]);
         const bool emit=r.output_index!=UINT32_MAX;
-        auto plan=recipes::wholeModel(model->assets(),tokens.data(),r.token_count,position,emit);
-        require(execute.execute(execute.user,plan,position,r.token_count),"Bonsai2 device execution failed");
+        const recipes::Plan*plan;bool plan_hit=false;
+        {Timer timer{stats.plan_ns};plan=&plans->get(tokens.data(),r.token_count,position,emit,options.plan_cache,plan_hit);}
+        if(plan_hit)++stats.plan_hits;else ++stats.plan_misses;
+        {Timer timer{stats.execute_ns};require(execute.execute(execute.user,*plan,position,r.token_count),"Bonsai2 device execution failed");}
         uint32_t winner=0;float winning_logit=0;
-        if(emit){std::vector<float>logits(248320);
+        if(emit){Timer timer{stats.readback_ns};std::vector<float>logits(248320);
             require(execute.read(execute.user,model->assets().output.logits_work,0,logits.data(),logits.size()*4),"Bonsai2 logits readback failed");
             for(uint32_t i=0;i<logits.size();++i){require(std::isfinite(logits[i]),"Bonsai2 nonfinite logits");
                 if(i==0||logits[i]>winning_logit){winner=i;winning_logit=logits[i];}}
@@ -147,4 +216,6 @@ uint32_t Session::position()const noexcept{return impl->position;}
 bool Session::poisoned()const noexcept{return impl->poisoned;}
 const std::string&Session::error()const noexcept{return impl->error;}
 const InstalledModel*Session::model()const noexcept{return impl->model.get();}
+bool Session::setOptions(Options options)noexcept{if(impl->stats.requests||impl->poisoned)return false;impl->options=options;return true;}
+const Statistics&Session::statistics()const noexcept{return impl->stats;}
 } // namespace penzai::experimental::bonsai2_model

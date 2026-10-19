@@ -393,7 +393,12 @@ pub fn Link(comptime Transport: type) type {
         pub fn bonsai2(self: *Self, action: bonsai2_rpc.Action, payload: []const u8) LinkError!Bonsai2Reply {
             if (!self.bonsai2_verified) _ = try self.bonsai2Inspect();
             _ = bonsai2_rpc.decodeHeader(payload) catch return error.Protocol;
-            if (payload.len > bonsai2_rpc.max_batch_len) return error.Protocol;
+            const limit = switch (action) {
+                .execute_cached => bonsai2_rpc.max_cached_batch_len,
+                .execute_profiled => bonsai2_rpc.max_profiled_batch_len,
+                else => bonsai2_rpc.max_batch_len,
+            };
+            if (payload.len > limit) return error.Protocol;
             return self.bonsai2Raw(action, payload) catch |err| {
                 self.bonsai2_verified = false;
                 return err;

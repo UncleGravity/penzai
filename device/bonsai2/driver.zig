@@ -4,12 +4,42 @@ const rpc = @import("shared").bonsai2;
 const regwin = @import("regwin");
 pub const Error = error{ BadIdentity, BadLayout, BadScratch, BadCapabilities, Busy, Timeout, BadCompletion, Quarantined };
 pub const Completion = struct { status: u8, cycles: u32 };
+pub const Counters = struct {
+    mmio_reads: u64 = 0,
+    mmio_writes: u64 = 0,
+    poll_reads: u64 = 0,
+    descriptor_writes: u64 = 0,
+    submitted_records: u64 = 0,
+    completed_records: u64 = 0,
+};
 pub const Driver = DriverFor(regwin.RegWindow, regwin.wait_limit);
 pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
     return struct {
         const Self = @This();
         win: Window,
         quarantined: bool = false,
+        counters: Counters = .{},
+        staging_mode: ?rpc.StagingMode = null,
+        shadow_valid: bool = false,
+        shadow: rpc.Record = undefined,
+        pub fn resetCounters(self: *Self) void {
+            self.counters = .{};
+        }
+        pub fn invalidateShadow(self: *Self) void {
+            self.shadow_valid = false;
+        }
+        fn read(self: *Self, off: u32) u32 {
+            self.counters.mmio_reads +|= 1;
+            return self.win.rd(off);
+        }
+        fn poll(self: *Self) u32 {
+            self.counters.poll_reads +|= 1;
+            return self.read(24);
+        }
+        fn write(self: *Self, off: u32, value: u32) void {
+            self.counters.mmio_writes +|= 1;
+            self.win.wr(off, value);
+        }
         pub fn open(base: i64) !Self {
             var win = try Window.mapWindow(base);
             errdefer win.deinit();
@@ -27,27 +57,30 @@ pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
             self.* = undefined;
         }
         pub fn identity(self: *Self) Error!void {
-            if (self.win.rd(0) != rpc.identity or self.win.rd(4) != rpc.interface_version) return error.BadIdentity;
-            if ((@as(u64, self.win.rd(8)) | (@as(u64, self.win.rd(12)) << 32)) != rpc.layout) return error.BadLayout;
-            if (self.win.rd(16) != rpc.scratch_version) return error.BadScratch;
-            if (self.win.rd(20) != 0x1fff) return error.BadCapabilities;
+            errdefer self.invalidateShadow();
+            if (self.read(0) != rpc.identity or self.read(4) != rpc.interface_version) return error.BadIdentity;
+            if ((@as(u64, self.read(8)) | (@as(u64, self.read(12)) << 32)) != rpc.layout) return error.BadLayout;
+            if (self.read(16) != rpc.scratch_version) return error.BadScratch;
+            if (self.read(20) != 0x1fff) return error.BadCapabilities;
         }
         pub fn ready(self: *Self) bool {
-            return !self.quarantined and self.win.rd(24) == 1;
+            return !self.quarantined and self.read(24) == 1;
         }
         pub fn prepare(self: *Self) Error!void {
+            errdefer self.invalidateShadow();
             if (self.quarantined) return error.Quarantined;
             try self.identity();
             if (!self.ready()) return error.Busy;
         }
         pub fn clearRun(self: *Self) Error!void {
+            self.invalidateShadow();
             self.identity() catch |err| {
                 self.quarantined = true;
                 return err;
             };
-            self.win.wr(28, 4);
+            self.write(28, 4);
             for (0..poll_limit) |_| {
-                if (self.win.rd(24) == 1) {
+                if (self.poll() == 1) {
                     self.quarantined = false;
                     return;
                 }
@@ -56,20 +89,40 @@ pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
             return error.Timeout;
         }
         pub fn execute(self: *Self, record: rpc.Record) Error!Completion {
+            return self.executeMode(record, .full);
+        }
+        pub fn executeMode(self: *Self, record: rpc.Record, mode: rpc.StagingMode) Error!Completion {
+            errdefer self.invalidateShadow();
+            if (self.staging_mode != mode) self.invalidateShadow();
+            self.staging_mode = mode;
             if (!self.ready()) return error.Busy;
-            for (record, 0..) |word, i| self.win.wr(@intCast(0x100 + i * 4), word);
-            self.win.wr(28, 1);
+            // Compare the actual relocated record, including zero-valued fields.
+            // Shadow validity belongs to this exclusive MMIO owner, not a plan.
+            for (record, 0..) |word, i| {
+                if (mode == .full or !self.shadow_valid or self.shadow[i] != word) {
+                    self.write(@intCast(0x100 + i * 4), word);
+                    self.counters.descriptor_writes +|= 1;
+                }
+            }
+            self.shadow = record;
+            self.shadow_valid = true;
+            self.write(28, 1);
+            self.counters.submitted_records +|= 1;
             for (0..poll_limit) |_| {
-                const status = self.win.rd(24);
+                const status = self.poll();
                 if (status & ~@as(u32, 15) != 0) return error.BadCompletion;
                 if (status & 4 != 0) {
-                    const tag = self.win.rd(32);
-                    const result = self.win.rd(36);
-                    const cycles = self.win.rd(40);
+                    const tag = self.read(32);
+                    const result = self.read(36);
+                    const cycles = self.read(40);
                     if (tag != record[1] or result > 255) return error.BadCompletion;
-                    self.win.wr(28, 2);
+                    self.write(28, 2);
                     for (0..poll_limit) |_| {
-                        if (self.win.rd(24) == 1) return .{ .status = @intCast(result), .cycles = cycles };
+                        if (self.poll() == 1) {
+                            self.counters.completed_records +|= 1;
+                            if (result != 0) self.invalidateShadow();
+                            return .{ .status = @intCast(result), .cycles = cycles };
+                        }
                     }
                     return error.Timeout;
                 }
@@ -79,9 +132,21 @@ pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
     };
 }
 const Fake = struct {
-    const State = struct { regs: [160]u32 = @splat(0), writes: usize = 0, submitted: bool = false, stuck: bool = false, wrong_tag: bool = false };
+    const State = struct {
+        regs: [160]u32 = @splat(0),
+        writes: usize = 0,
+        reads: usize = 0,
+        submitted: bool = false,
+        stuck: bool = false,
+        wrong_tag: bool = false,
+        result: u32 = 0,
+        missing_completion: bool = false,
+        history: [16]rpc.Record = undefined,
+        submissions: usize = 0,
+    };
     state: *State,
     fn rd(self: Fake, off: u32) u32 {
+        self.state.reads += 1;
         return self.state.regs[off / 4];
     }
     fn wr(self: Fake, off: u32, x: u32) void {
@@ -92,9 +157,11 @@ const Fake = struct {
         }
         if (x == 1) {
             self.state.submitted = true;
-            self.state.regs[6] = 4;
+            self.state.history[self.state.submissions] = self.state.regs[0x100 / 4 ..][0..32].*;
+            self.state.submissions += 1;
+            self.state.regs[6] = if (self.state.missing_completion) 2 else 4;
             self.state.regs[8] = self.state.regs[0x104 / 4] + @intFromBool(self.state.wrong_tag);
-            self.state.regs[9] = 0;
+            self.state.regs[9] = self.state.result;
             self.state.regs[10] = 97;
         } else if (!self.state.stuck) self.state.regs[6] = 1;
     }
@@ -139,4 +206,95 @@ test "driver wrong tag and undrained clear never imply successful execution" {
     state.stuck = false;
     try d.clearRun();
     try d.prepare();
+}
+
+test "dirty and full staging publish identical relocated records including zeroing and mode changes" {
+    var full_state = fakeState();
+    var dirty_state = fakeState();
+    var full = try DriverFor(Fake, 8).initWindow(.{ .state = &full_state });
+    var dirty = try DriverFor(Fake, 8).initWindow(.{ .state = &dirty_state });
+    full.resetCounters();
+    dirty.resetCounters();
+    const before_reads = dirty_state.reads;
+    var records: [4]rpc.Record = @splat(@splat(0));
+    records[0][0] = 0x1000b;
+    records[0][1] = 77;
+    records[0][18] = 0x12345600;
+    records[0][19] = 0x7f;
+    records[0][20] = 0x76543200;
+    records[0][21] = 0xff;
+    records[1] = records[0]; // Identical records need no descriptor writes.
+    records[2][0] = 0x10004;
+    records[2][1] = 78;
+    records[2][18] = 0x100000; // Clear prior high address/second address.
+    records[3] = records[2];
+    records[3][1] = 79;
+    for (records) |record| {
+        _ = try full.execute(record);
+        _ = try dirty.executeMode(record, .dirty);
+    }
+    try std.testing.expectEqualDeep(full_state.history[0..4], dirty_state.history[0..4]);
+    try std.testing.expectEqualDeep(&records, dirty_state.history[0..4]);
+    try std.testing.expectEqual(@as(u64, 128), full.counters.descriptor_writes);
+    try std.testing.expectEqual(@as(u64, 39), dirty.counters.descriptor_writes);
+    try std.testing.expectEqual(@as(u64, 47), dirty.counters.mmio_writes);
+    try std.testing.expectEqual(@as(u64, 24), dirty.counters.mmio_reads);
+    try std.testing.expectEqual(@as(u64, 8), dirty.counters.poll_reads);
+    try std.testing.expectEqual(@as(u64, 4), dirty.counters.submitted_records);
+    try std.testing.expectEqual(@as(u64, 4), dirty.counters.completed_records);
+    try std.testing.expectEqual(dirty.counters.mmio_reads, dirty_state.reads - before_reads);
+    _ = try dirty.executeMode(records[3], .full);
+    _ = try dirty.executeMode(records[3], .dirty);
+    try std.testing.expectEqual(@as(u64, 103), dirty.counters.descriptor_writes);
+    dirty.invalidateShadow(); // Ownership replacement always stages completely.
+    _ = try dirty.executeMode(records[3], .dirty);
+    try std.testing.expectEqual(@as(u64, 135), dirty.counters.descriptor_writes);
+}
+
+test "every driver failure and clear invalidates dirty staging before recovery" {
+    for (0..5) |fault| {
+        var state = fakeState();
+        var d = try DriverFor(Fake, 8).initWindow(.{ .state = &state });
+        var record: rpc.Record = @splat(0);
+        record[1] = 31;
+        _ = try d.executeMode(record, .dirty);
+        switch (fault) {
+            0 => state.wrong_tag = true,
+            1 => state.result = 7,
+            2 => state.stuck = true,
+            3 => state.missing_completion = true,
+            4 => state.regs[6] = 2,
+            else => unreachable,
+        }
+        if (fault == 1) {
+            try std.testing.expectEqual(@as(u8, 7), (try d.executeMode(record, .dirty)).status);
+        } else if (fault == 0) {
+            try std.testing.expectError(error.BadCompletion, d.executeMode(record, .dirty));
+        } else if (fault == 4) {
+            try std.testing.expectError(error.Busy, d.executeMode(record, .dirty));
+        } else {
+            try std.testing.expectError(error.Timeout, d.executeMode(record, .dirty));
+        }
+        try std.testing.expect(!d.shadow_valid);
+        state.wrong_tag = false;
+        state.result = 0;
+        state.stuck = false;
+        state.missing_completion = false;
+        try d.clearRun();
+        d.resetCounters();
+        _ = try d.executeMode(record, .dirty);
+        try std.testing.expectEqual(@as(u64, 32), d.counters.descriptor_writes);
+        try std.testing.expectEqualDeep(record, state.history[state.submissions - 1]);
+        try d.clearRun();
+        try std.testing.expect(!d.shadow_valid);
+    }
+}
+
+test "driver counters saturate rather than wrap" {
+    var state = fakeState();
+    var d = try DriverFor(Fake, 8).initWindow(.{ .state = &state });
+    inline for (std.meta.fields(Counters)) |field| @field(d.counters, field.name) = std.math.maxInt(u64) - 1;
+    _ = try d.execute(@splat(0));
+    _ = try d.execute(@splat(0));
+    inline for (std.meta.fields(Counters)) |field| try std.testing.expectEqual(std.math.maxInt(u64), @field(d.counters, field.name));
 }

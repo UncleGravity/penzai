@@ -36,13 +36,19 @@ struct Backend{
             if((w[0]&255)==8&&w[10]==1&&((w[5]>>17)&3)==1&&(w[5]&131071)==(tokens-1)*8192){
                 compare(d.output(tokens),s.reference.values.at("model.input_embed"),"embedding",position);
             }
-            if((w[0]&255)==8&&w[10]==0&&w[5]==(1u<<17)){
-                if(++s.residual_adds%2==0){unsigned layer=s.residual_adds/2-1;std::string name="l_out-"+std::to_string(layer);auto output=d.output(tokens);auto&expected=s.reference.values.at(name);
-                    if(expected.size()==2048&&output.size()>2048)output=std::vector<float>(output.end()-2048,output.end());compare(output,expected,name.c_str(),position);
+            if((w[0]&255)==8&&w[10]==0&&((w[5]>>17)&3)==1){
+                ++s.residual_adds;
+                const bool selected=s.residual_adds==48;
+                require((w[5]&131071)==(selected?(tokens-1)*8192:0)&&(w[2]>>16)==(selected?2048:tokens*2048),"layer residual extent/order");
+                if(s.residual_adds%2==0){unsigned layer=s.residual_adds/2-1;std::string name="l_out-"+std::to_string(layer);auto output=d.output(tokens);auto&expected=s.reference.values.at(name);
+                    if(selected)output=std::vector<float>(output.end()-2048,output.end());compare(output,expected,name.c_str(),position);
                 }
             }
         };
-        uint64_t start=s.device.cycle;s.device.execute(plan,s.pool);s.device.checkpoint={};require(s.residual_adds==48,"complete24layer execution");s.position+=tokens;
+        uint64_t start=s.device.cycle;s.device.execute(plan,s.pool);s.device.checkpoint={};
+        // All24 attention blocks commit state. Only the final stateless FFN
+        // is absent when the CPU graph requests no output rows.
+        require(s.residual_adds==(s.reference.values.at("l_out-23").empty()?47u:48u),"complete24layer stateful execution");s.position+=tokens;
         std::printf("{\"full_model_rtl_batch\":true,\"position\":%u,\"tokens\":%u,\"commands\":%zu,\"cycles_including_checkpoint_readback\":%llu,\"projection_weight_bytes\":%llu,\"dma_load_bytes\":%llu,\"dma_store_bytes\":%llu}\n",position,tokens,plan.commands.size(),(unsigned long long)(s.device.cycle-start),(unsigned long long)plan.weight_bytes,(unsigned long long)plan.load_bytes,(unsigned long long)plan.store_bytes);std::fflush(stdout);return true;
     }
     static bool read(void*user,recipe::Asset a,size_t offset,void*out,size_t bytes){auto&s=*static_cast<Backend*>(user);auto&b=s.pool.find(a.address+offset,bytes);require(b.name=="work.logits"&&bytes==248320*4&&offset==0,"logits readback only");std::memcpy(out,b.data.data()+offset,bytes);s.logits.resize(bytes/4);std::memcpy(s.logits.data(),out,bytes);return true;}

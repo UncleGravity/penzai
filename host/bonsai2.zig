@@ -32,9 +32,37 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     try args.appendSlice(init.gpa, &.{ "run", "--context", "512", "--batch", "8", "--ubatch", "8", "--raw-prompt" });
     var supplied = false;
     var verify_reference = false;
+    var profile = false;
+    var transport_cache = true;
+    var cache_flags: u32 = 0;
+    var staging_mode: ?shared.bonsai2.StagingMode = .dirty;
     var prefill_text: ?[]const u8 = null;
     while (iterator.next()) |arg| {
         supplied = true;
+        if (std.mem.eql(u8, arg, "--full-staging")) {
+            staging_mode = .full;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--legacy-dispatch")) {
+            staging_mode = null;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--profile")) {
+            profile = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--disable-transport-cache")) {
+            transport_cache = false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--disable-graph-cache")) {
+            cache_flags |= c.PENZAI_BONSAI2_DISABLE_GRAPH_CACHE;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--disable-plan-cache")) {
+            cache_flags |= c.PENZAI_BONSAI2_DISABLE_PLAN_CACHE;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--verify-reference")) {
             verify_reference = true;
             continue;
@@ -51,7 +79,10 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     if (parsed == .help) {
         try writer.writeAll("usage: penzai-bonsai2 -m MODEL --device tcp:HOST:PORT --prompt TEXT [--max-tokens N] [--context 512] [--batch 8] [--prefill-batches 8,1,8] [--token-ids] [--verify-reference]\n" ++
             "Experimental Bonsai2-2B Q2_0 only; requires matching opt-in bitstream/daemon and Prism llama build. Raw text, one sequence, context<=512, batch1..8, greedy winner only. No CPU model fallback.\n" ++
-            "--prefill-batches sets only prompt chunks: each must be 1..batch and their sum must equal the prompt token count (e.g. --prompt-tokens 17). Decoding uses one token per batch.\n");
+            "--prefill-batches sets only prompt chunks: each must be 1..batch and their sum must equal the prompt token count (e.g. --prompt-tokens 17). Decoding uses one token per batch.\n" ++
+            "--profile reports request phase timings and cache reuse. --disable-graph-cache and --disable-plan-cache retain full validation for performance comparisons.\n" ++
+            "--disable-transport-cache sends complete command lists instead of changed words; daemon validation is identical in both modes.\n" ++
+            "Updated daemon required for default changed-word command staging; --full-staging compares full descriptor writes, --legacy-dispatch uses the original daemon protocol.\n");
         return;
     }
     const options = parsed.run;
@@ -64,6 +95,9 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     const inspection = try link.bonsai2Inspect();
     if (inspection.state.session != 0 or inspection.state.poisoned or inspection.state.quarantined) return error.DeviceSessionAlreadyOwned;
     var bridge = Bridge.init(init.gpa, &link);
+    bridge.io = init.io;
+    bridge.staging_mode = staging_mode;
+    bridge.transport_cache = transport_cache;
     bridge.preserve_readback = verify_reference;
     defer bridge.deinit();
     c.llama_backend_init();
@@ -86,6 +120,13 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
         return error.SessionCreateFailed;
     };
     defer c.penzai_bonsai2_destroy(session);
+    const session_options: c.struct_penzai_bonsai2_options = .{
+        .struct_size = @sizeOf(c.struct_penzai_bonsai2_options),
+        .version = c.PENZAI_BONSAI2_OPTIONS_VERSION,
+        .flags = cache_flags,
+        .reserved = 0,
+    };
+    if (!c.penzai_bonsai2_set_options(session, &session_options)) return error.InvalidSessionOptions;
     var cpu_calls: u64 = 0;
     var cp = c.llama_context_default_params();
     cp.n_ctx = options.context;
@@ -148,16 +189,34 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
             batch.logits[i] = @intFromBool(emit and i + 1 == count);
         }
         const before_cycles = bridge.device_cycles;
+        const before_bridge = bridge.metrics;
+        const before_host = if (profile) try modelStats(session) else std.mem.zeroes(c.struct_penzai_bonsai2_stats);
         const start_ns = shared.timing.nowNs(init.io);
         if (c.llama_decode(ctx, batch) != 0) {
             std.debug.print("bonsai2: {s}; bridge={s}\n", .{ c.penzai_bonsai2_error(session), if (bridge.last_error) |err| @errorName(err) else "none" });
             return error.DeviceGraphFailed;
         }
         const wall_ns = shared.timing.elapsed(start_ns, shared.timing.nowNs(init.io));
+        const after_host = if (profile) try modelStats(session) else before_host;
         if (reference) |r| {
             if (c.llama_decode(r, batch) != 0) return error.ReferenceDecodeFailed;
         }
-        if (verify_reference or options.metrics != .none) try writer.print("\nbonsai2_batch position={d} tokens={d} emit={d} wall_ns={d} device_cycles={d} includes_install={d}\n", .{ position, count, @intFromBool(emit), wall_ns, bridge.device_cycles - before_cycles, @intFromBool(position == 0) });
+        if (verify_reference or profile or options.metrics != .none) try writer.print("\nbonsai2_batch position={d} tokens={d} emit={d} wall_ns={d} device_cycles={d} includes_install={d}\n", .{ position, count, @intFromBool(emit), wall_ns, bridge.device_cycles - before_cycles, @intFromBool(position == 0) });
+        if (profile) {
+            try writer.print("bonsai2_profile position={d} tokens={d}", .{ position, count });
+            try writeMetricDelta(writer, "host_", before_host, after_host);
+            try writeMetricDelta(writer, "bridge_", before_bridge, bridge.metrics);
+            try writer.writeByte('\n');
+            if (bridge.last_device_metrics) |measured| {
+                try writer.print("bonsai2_device_profile position={d} staging={s}", .{ position, @tagName(measured.staging_mode) });
+                try writeMetricDelta(writer, "", std.mem.zeroes(shared.bonsai2.Metrics), measured);
+                try writer.writeByte('\n');
+                for (measured.opcodes, 0..) |op, i| {
+                    if (op.count != 0) try writer.print("bonsai2_op_profile position={d} opcode={d} count={d} cycles={d}\n", .{ position, i, op.count, op.cycles });
+                }
+            }
+        }
+        if (verify_reference or profile or options.metrics != .none) try writer.flush();
         position += count;
         if (is_prefill and prefill_batches.len != 0) prefill_index += 1;
         if (cpu_calls != 0 or c.penzai_bonsai2_position(session) != position) return error.ExecutionContract;
@@ -188,6 +247,20 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     }
     try writer.print("\nbonsai2_run=passed generated={d} committed={d} requests={d} device_cycles={d} cpu_graph_calls={d}\n", .{ generated, position, bridge.executions, bridge.device_cycles, cpu_calls });
     if (verify_reference) try writer.print("bonsai2_reference_summary comparisons={d} matching_winners={d} max_relative_l2={e} max_absolute={e} quality_threshold=unset\n", .{ comparisons, matching_winners, maximum_relative_l2, maximum_absolute });
+}
+
+fn modelStats(session: ?*c.struct_penzai_bonsai2_session) !c.struct_penzai_bonsai2_stats {
+    var stats = std.mem.zeroes(c.struct_penzai_bonsai2_stats);
+    stats.struct_size = @sizeOf(c.struct_penzai_bonsai2_stats);
+    stats.version = c.PENZAI_BONSAI2_STATS_VERSION;
+    if (!c.penzai_bonsai2_get_stats(session, &stats)) return error.InvalidSessionStats;
+    return stats;
+}
+
+fn writeMetricDelta(writer: *std.Io.Writer, comptime prefix: []const u8, before: anytype, after: @TypeOf(before)) !void {
+    inline for (@typeInfo(@TypeOf(before)).@"struct".fields) |field| {
+        if (field.type == u64) try writer.print(" " ++ prefix ++ field.name ++ "={d}", .{@field(after, field.name) -| @field(before, field.name)});
+    }
 }
 
 // Qualification-only request shaping. This does not change graph lowering or
