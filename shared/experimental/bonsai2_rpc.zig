@@ -2,8 +2,8 @@
 const std = @import("std");
 const wire = @import("../protocol/wire.zig");
 pub const identity: u32 = 0xb05a4200;
-pub const interface_version: u32 = 0x00010000;
-pub const layout: u64 = 0x27904b09d5569bfa;
+pub const interface_version: u32 = 0x00010001;
+pub const layout: u64 = 0xcf3665728429749f;
 pub const scratch_version: u32 = 2;
 pub const protocol_version: u32 = 1;
 pub const feature: u32 = 1 << 3;
@@ -192,8 +192,8 @@ pub fn validateRecord(r: Record) Error!void {
     for (r[4..10]) |v| {
         if (v >> 19 != 0) return error.InvalidRecord;
     }
-    if (code != 9 and code != 10 and !empty(r, 11, 18)) return error.InvalidRecord;
-    if (code == 9 and !empty(r, 12, 18)) return error.InvalidRecord;
+    if (code != 3 and code != 9 and code != 10 and !empty(r, 11, 18)) return error.InvalidRecord;
+    if ((code == 3 or code == 9) and !empty(r, 12, 18)) return error.InvalidRecord;
     if ((code < 6 or code >= 8) and !empty(r, 7, 10)) return error.InvalidRecord;
     if (code < 4 and r[3] != 0) return error.InvalidRecord;
     if (code != 2 and first != 0) return error.InvalidRecord;
@@ -213,7 +213,8 @@ pub fn validateRecord(r: Record) Error!void {
             if (t < 1 or t > 8 or (c != 512 and c != 2048 and c != 6144) or first + t > 8 or r[6] != 0 or r[10] > 255 or r[10] + c / 32 > 256 or !fits(r[4], extent) or !q8(r[5])) return error.InvalidRecord;
         },
         3 => {
-            if (t < 1 or t > 8 or (c != 2048 and c != 6144) or !q8(r[4]) or region(r[5]) != 0 or r[6] != 0 or r[10] < 64 or r[10] > 131071 or r[10] % 16 != 0 or !fits(r[5], @as(u64, t - 1) * r[10] + 64)) return error.InvalidRecord;
+            const rows = r[11];
+            if (rows < 16 or rows > 16384 or rows % 16 != 0 or t < 1 or t > 8 or (c != 2048 and c != 6144) or !q8(r[4]) or region(r[5]) != 0 or r[6] != 0 or r[10] < 64 or r[10] > 131071 or r[10] % 16 != 0 or (t > 1 and r[10] < rows * 4) or !fits(r[5], @as(u64, t - 1) * r[10] + @as(u64, rows) * 4)) return error.InvalidRecord;
         },
         4, 5 => {
             if (r[2] != 0 or r[6] != 0 or r[10] != 0 or r[3] == 0 or r[3] > 131071 or r[3] % 16 != 0 or (if (code == 4) r[4] != 0 else r[5] != 0) or !fits(r[if (code == 4) 5 else 4], r[3])) return error.InvalidRecord;
@@ -291,7 +292,7 @@ pub fn addressMask(r: Record) u4 {
 pub fn addressBytes(r: Record, slot: u32) Error!u64 {
     if (slot > 3 or (addressMask(r) & (@as(u4, 1) << @intCast(slot))) == 0) return error.InvalidOperand;
     return switch (op(r)) {
-        3 => if (columns(r) == 6144) 27648 else 9216,
+        3 => @as(u64, columns(r)) / 128 * 9 * 64 * (r[11] / 16),
         10 => 143032320,
         11 => (@as(u64, r[10]) + tokens(r)) * 1024,
         else => r[3],
@@ -438,6 +439,41 @@ test "record validates raw extent and rejects physical address injection" {
     try std.testing.expectError(error.InvalidRecord, validateRecord(r));
     r[18] = 0;
     r[5] = 16;
+    try std.testing.expectError(error.InvalidRecord, validateRecord(r));
+}
+
+test "projection ranges validate complete scratch spans and immutable weight extents" {
+    var r: Record = @splat(0);
+    r[0] = 0x10003;
+    r[2] = 2048 << 16 | 1;
+    r[4] = 2 << 17;
+    r[10] = 64; // Unused token stride is legal for a single-token output.
+    r[11] = 16384;
+    r[5] = 32768;
+    try validateRecord(r);
+    try std.testing.expectEqual(@as(u64, 9437184), try addressBytes(r, 0));
+    r[5] += 16;
+    try std.testing.expectError(error.InvalidRecord, validateRecord(r));
+    r[5] = 0;
+    for ([_]u32{ 0, 1, 15, 17, 16385, 0xffffffff }) |rows| {
+        r[11] = rows;
+        try std.testing.expectError(error.InvalidRecord, validateRecord(r));
+    }
+    r[11] = 2048;
+    r[2] = 6144 << 16 | 8;
+    r[10] = 8192;
+    r[5] = 32768;
+    try validateRecord(r);
+    try std.testing.expectEqual(@as(u64, 3538944), try addressBytes(r, 0));
+    r[5] += 16;
+    try std.testing.expectError(error.InvalidRecord, validateRecord(r));
+    r[5] = 0;
+    r[10] = 8176;
+    try std.testing.expectError(error.InvalidRecord, validateRecord(r));
+    r[10] = 0xfffffff0;
+    try std.testing.expectError(error.InvalidRecord, validateRecord(r));
+    r[10] = 8192;
+    r[12] = 1;
     try std.testing.expectError(error.InvalidRecord, validateRecord(r));
 }
 

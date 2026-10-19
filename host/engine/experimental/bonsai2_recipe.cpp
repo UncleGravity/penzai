@@ -17,7 +17,11 @@ struct Builder{
     void store(c::View src,Asset dst,uint64_t offset,unsigned bytes){c::ensure(offset<=dst.bytes && bytes<=dst.bytes-offset);add(c::transfer(true,src,dst.address+offset,bytes));plan.store_bytes+=bytes;}
     void project(Asset weights,unsigned columns,unsigned first,unsigned rows,c::View src,unsigned destination,unsigned stride){
         const unsigned tile_bytes=columns/128*9*64;c::ensure(first%16==0&&rows%16==0&&uint64_t(first+rows)/16*tile_bytes<=weights.bytes);
-        for(unsigned row=0;row<rows;row+=16){add(c::project(src,c::query(destination+row*4),columns,tokens,stride,weights.address+uint64_t((first+row)/16)*tile_bytes));plan.weight_bytes+=tile_bytes;}
+        // The service walks its M16 arithmetic tiles internally. Recipe chunks
+        // retain the existing scratch lifetimes and the installed weight image.
+        for(unsigned row=0;row<rows;){const unsigned count=std::min(16384u,rows-row);
+            add(c::project(src,c::query(destination+row*4),columns,tokens,stride,weights.address+uint64_t((first+row)/16)*tile_bytes,count));
+            plan.weight_bytes+=uint64_t(count/16)*tile_bytes;row+=count;}
     }
 };
 }

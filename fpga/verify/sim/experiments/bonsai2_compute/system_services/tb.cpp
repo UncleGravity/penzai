@@ -9,7 +9,7 @@ struct Services:Sim {
         for(unsigned b=0;b<width;++b){const unsigned bit=shift+b;target[bit/32]=(target[bit/32]&~(1u<<(bit%32)))|(((value>>b)&1u)<<(bit%32));}
     }
     void view(unsigned role,unsigned region,unsigned offset){d.cfg_regions=(d.cfg_regions&~(3u<<(2*role)))|(region<<(2*role));setField(d.cfg_offsets,role*17,17,offset);}
-    void extra(unsigned columns=0,unsigned subop=0){defaults();d.cfg_columns=columns;d.cfg_epsilon=0;d.cfg_output_stride=0;d.cfg_external_address=0;d.cfg_byte_count=0;d.cfg_parameters[0]=subop;}
+    void extra(unsigned columns=0,unsigned subop=0){defaults();d.cfg_columns=columns;d.cfg_epsilon=0;d.cfg_output_stride=0;d.cfg_external_address=0;d.cfg_byte_count=0;d.cfg_parameters[0]=subop;d.cfg_parameters[1]=0;}
     void bytes(unsigned region,unsigned offset,const std::vector<uint8_t>&payload){
         require(payload.size()%16==0,"fixture beat size");
         for(unsigned i=0;i<payload.size();i+=16){Record r{};std::copy_n(payload.begin()+i,16,r.begin());host(true,region,offset+i,0,0,r);}

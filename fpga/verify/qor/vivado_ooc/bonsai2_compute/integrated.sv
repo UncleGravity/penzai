@@ -199,12 +199,14 @@ module bonsai2_compute_integrated #(
     (* keep = "true" *) wire [271:0] scratch_rsp_data;
 
     bonsai2_compute #(.FWHT_TILE(FWHT_TILE)) compute (
+        .q8_rd_req_valid(),.q8_rd_req_ready(1'b0),.q8_rd_req_wave(),.q8_rd_req_addr(),
+        .q8_rd_rsp_valid(1'b0),.q8_rd_rsp_ready(),.q8_rd_rsp_data(1088'd0),
         .clk(core_clk),.rst_n(boundary_in_rst_n),.clear(boundary_in_clear),
         .cfg_valid(boundary_in_cfg_valid),
         .cfg_op(boundary_in_cfg_op),
         .cfg_tag(boundary_in_cfg_tag),
         .cfg_tokens(boundary_in_cfg_tokens),
-        .cfg_columns(16'd2048),
+        .cfg_columns(16'd2048),.cfg_rows(15'd16),
         .cfg_first_block(8'd0),
         .cfg_l2(1'b0),
         .cfg_epsilon(boundary_in_cfg_epsilon),

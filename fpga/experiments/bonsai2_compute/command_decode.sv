@@ -4,7 +4,7 @@
 // selected leaf retains authoritative span/alias/value checks before its I/O.
 // Status A0=version, A2=opcode, A1=reserved/unused, A3=typed operand shape.
 // Layout identity is SHA256(schema ASCII) first16 hex digits, not a model hash:
-// bonsai2.command.v1;32xu32le;w0=version16:flags8:op8;w1=tag;w2=columns16:first8:tokens8;w3=bytes;w4..9=reserved13:region2:offset17;w10..17=params;w18..25=4xu64le;w26..31=zero;ops=norm,fwht,pack512+2048+6144-firstblock8,project,load,store,vector,gdn,elementwise,rope,embedding,attention,convert_f16;p0=norm.epsilon,fwht.zero,pack.firstblock8,project.stride17,vector.subop,gdn.head4,elementwise.subop;gdn.view5=gates128;rope.p0=heads2or8,p1=position;embedding.p0..7=tokenids,ddr0=table;attention.p0=history,ddr0=key,ddr1=value;convert.columns=count8..16384x8;strict-unused-zero;scratch=v2
+// bonsai2.command.v1;32xu32le;w0=version16:flags8:op8;w1=tag;w2=columns16:first8:tokens8;w3=bytes;w4..9=reserved13:region2:offset17;w10..17=params;w18..25=4xu64le;w26..31=zero;ops=norm,fwht,pack512+2048+6144-firstblock8,project,load,store,vector,gdn,elementwise,rope,embedding,attention,convert_f16;p0=norm.epsilon,fwht.zero,pack.firstblock8,project.stride17x16,vector.subop,gdn.head4,elementwise.subop;project.p1=rows16..16384x16,stride>=rows4-if-tokens>1,weights=m16-tile-major-port-major;gdn.view5=gates128;rope.p0=heads2or8,p1=position;embedding.p0..7=tokenids,ddr0=table;attention.p0=history,ddr0=key,ddr1=value;convert.columns=count8..16384x8;strict-unused-zero;scratch=v2
 module bonsai2_command_decode (
     input wire [1023:0] record,
     output reg [7:0] status,
@@ -48,7 +48,7 @@ module bonsai2_command_decode (
         reserved_ok=w[0][15:9]==0 && (cfg_op==0 || !w[0][8]);
         for(i=4;i<10;i=i+1)if(w[i][31:19]!=0)reserved_ok=0;
         if(cfg_op<6 || cfg_op>=8)for(i=7;i<10;i=i+1)if(w[i]!=0)reserved_ok=0;
-        for(i=11;i<18;i=i+1)if((cfg_op!=10 && !(cfg_op==9 && i==11)) && w[i]!=0)reserved_ok=0;
+        for(i=11;i<18;i=i+1)if((cfg_op!=10 && !((cfg_op==3 || cfg_op==9) && i==11)) && w[i]!=0)reserved_ok=0;
         for(i=20;i<32;i=i+1)if(!(cfg_op==11 && i<22) && w[i]!=0)reserved_ok=0;
         shape_ok=1;
         case(cfg_op)
@@ -68,7 +68,8 @@ module bonsai2_command_decode (
             end
             3:begin
                 reserved_ok=reserved_ok && w[3]==0 && w[2][15:8]==0 && w[6]==0;
-                shape_ok=tokens_ok && wide_columns && q8_source && w[5][18:17]==0 && w[10][31:17]==0;
+                shape_ok=tokens_ok && wide_columns && q8_source && w[5][18:17]==0 && w[10][31:17]==0 &&
+                    w[11]>=16 && w[11]<=16384 && w[11][3:0]==0;
             end
             4,5:begin
                 reserved_ok=reserved_ok && w[2]==0 && w[6]==0 && w[10]==0 && (cfg_op==4?w[4]==0:w[5]==0);

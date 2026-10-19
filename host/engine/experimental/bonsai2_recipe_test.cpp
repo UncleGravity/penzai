@@ -20,7 +20,7 @@ struct Ledger{
         if(op==0){rd(0,n*cols*4);if(!(w[0]&256))rd(2,cols*4);wr(1,n*cols*4);}
         else if(op==1){rd(0,2048);rd(2,2048);wr(1,2048);}
         else if(op==2){rd(0,n*cols*4);unsigned view=(w[5]>>17)-2,first=(w[2]>>8)&255,block=w[10];check(view<2&&first+n<=8&&block+cols/32<=256,"recipe Q8 producer bounds");for(unsigned t=first;t<first+n;++t)for(unsigned b=block;b<block+cols/32;++b)q8[view][t][b]=true;}
-        else if(op==3){unsigned view=(w[4]>>17)-2;check(view<2,"recipe Q8 source");for(unsigned t=0;t<n;++t){for(unsigned b=0;b<cols/32;++b)check(q8[view][t][b],"recipe Q8 reads without a producer");access(w[5]+t*w[10],64,true);}}
+        else if(op==3){unsigned view=(w[4]>>17)-2;check(view<2,"recipe Q8 source");check(w[11]>=16&&w[11]<=16384&&w[11]%16==0,"recipe projection row range");check(n==1||w[10]>=w[11]*4,"recipe projection token overlap");for(unsigned t=0;t<n;++t){for(unsigned b=0;b<cols/32;++b)check(q8[view][t][b],"recipe Q8 reads without a producer");access(w[5]+t*w[10],w[11]*4,true);}}
         else if(op==4)wr(1,w[3]);else if(op==5)rd(0,w[3]);
         else if(op==6){if(w[10]==0){rd(0,cols*12);rd(1,cols*4);rd(2,cols*16);wr(0,cols*12);wr(4,cols*4);}else if(w[10]==1){rd(0,8192);rd(1,32768);wr(4,16);}else{for(unsigned i=0;i<4;++i)rd(i,64);wr(4,64);wr(5,64);}}
         else if(op==7){rd(0,512);rd(1,512);rd(2,32);rd(3,2048);rd(5,128);wr(3,2048);wr(4,32);}
@@ -94,6 +94,7 @@ int main(int argc,char**argv){
     }
     auto bad=recurrent;bad.qkv.address=0;rejected([&]{r::recurrent(bad,8);});bad=recurrent;bad.output.address=(uint64_t(1)<<40)-16;rejected([&]{r::recurrent(bad,8);});bad=recurrent;bad.alpha.bytes-=16;rejected([&]{r::recurrent(bad,8);});bad=recurrent;bad.convolution_state.address=recurrent.input_norm.address;rejected([&]{r::recurrent(bad,8);});bad=recurrent;bad.recurrent_state.address=recurrent.convolution_state.address;rejected([&]{r::recurrent(bad,8);});
     auto badffn=ffn;badffn.down.bytes-=16;rejected([&]{r::feedForward(badffn,8);});
+    for(unsigned rows:{0u,1u,17u,16385u,UINT32_MAX})rejected([&]{c::project(c::q8(0),c::query(),2048,1,64,0x100000,rows);});
     for(unsigned first:{1u,7u,8u,UINT32_MAX})rejected([&]{r::feedForward(ffn,8,first);});
     rejected([&]{r::feedForward(ffn,2,7);});rejected([&]{r::feedForward(ffn,1,8);});rejected([&]{r::feedForward(ffn,UINT32_MAX,1);});
     auto badatt=attention;badatt.v_cache.address=badatt.k_cache.address;rejected([&]{r::attention(badatt,8,0);});

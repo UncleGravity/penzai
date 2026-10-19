@@ -8,7 +8,8 @@
 // Embedding/attention use the same four-port reader with exclusive ownership.
 // cfg_external_address names a port-major packed projection
 // weight tile or DMA bytes; cfg_byte_count is authoritative only for DMA and
-// ignored by compute. Projection weights always contain144/432 beats per port.
+// ignored by compute. Each projection tile contains144/432 beats per port;
+// rows p1 selects how many contiguous M16 tiles are streamed in one command.
 // The caller supplies all weight-row bindings and the ordered finite recipe.
 //
 // All descriptors are captured at admission. Child completion is consumed into
@@ -17,7 +18,7 @@
 // scratch responses, but old AXI ownership quarantines host/config until drain.
 // Status0 success;1..7 compute status;0x1x DMA status;0x2x weight-reader status;
 //0x80 invalid opcode,0x81 invalid full weight range,0x82 internal child tag.
-module bonsai2_system #(parameter integer ADDR_W=40) (
+module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1) (
     input wire clk,rst_n,clear,
     output wire [31:0] protocol_version,
     input wire cfg_valid,output wire cfg_ready,
@@ -75,16 +76,27 @@ module bonsai2_system #(parameter integer ADDR_W=40) (
     reg [101:0] offsets_q;
     reg [255:0] parameters_q,addresses_q;
     reg [63:0] external_address_q;
+    reg [ADDR_W-1:0] weight_tile_address_q;
+    reg [10:0] weight_tile_q,weight_tiles_q;
     reg compute_completed_q,dma_completed_q,weights_started_q,weights_completed_q,weights_aborted_q;
     reg inject_weight_error_q;
     wire enabled=rst_n&&!clear;
     wire projection=op_q==8'd3;
     wire dma_owner=op_q==8'd4 || op_q==8'd5;
     wire [31:0] weight_beats=columns_q==16'd6144 ? 32'd432:32'd144;
-    wire [64:0] proposed_weight_end={1'b0,cfg_external_address}+
-        (cfg_columns==16'd6144 ? 65'd27648:65'd9216);
-    wire weight_range_ok=cfg_external_address!=0 && cfg_external_address[3:0]==0 &&
+    // Canonical p1 is checked in full before its bounded rowblock field is
+    // used. Multiply only the 11-bit tile count by a fixed tile size in KiB.
+    wire projection_rows_ok=cfg_parameters[63:32]>=32'd16 &&
+        cfg_parameters[63:32]<=32'd16384 && cfg_parameters[35:32]==0;
+    wire [15:0] proposed_weight_kib=cfg_columns==16'd6144 ?
+        ({5'd0,cfg_parameters[46:36]}*16'd27) : ({5'd0,cfg_parameters[46:36]}*16'd9);
+    wire [64:0] proposed_weight_end={1'b0,cfg_external_address}+{39'd0,proposed_weight_kib,10'd0};
+    wire weight_range_ok=projection_rows_ok && cfg_external_address!=0 && cfg_external_address[3:0]==0 &&
         (cfg_external_address>>ADDR_W)==0 && proposed_weight_end<=(65'd1<<ADDR_W);
+    localparam [ADDR_W-1:0] SHORT_TILE_BYTES=9216,LONG_TILE_BYTES=27648;
+    wire [ADDR_W-1:0] weight_tile_step=columns_q==16'd6144 ? LONG_TILE_BYTES:SHORT_TILE_BYTES;
+    wire weight_final_tile=weight_tile_q+11'd1==weight_tiles_q;
+    wire [63:0] projection_weight_address={{(64-ADDR_W){1'b0}},weight_tile_address_q};
     assign protocol_version=32'd2;
 
     wire compute_ready,compute_busy,compute_done,compute_done_ready;
@@ -133,7 +145,16 @@ module bonsai2_system #(parameter integer ADDR_W=40) (
     assign compute_req_ready=!use_dma&&memory_ready;
     assign dma_rsp=use_dma&&memory_rsp;
     assign compute_rsp=!use_dma&&memory_rsp;
-    bonsai2_memory memory(.clk(clk),.rst_n(rst_n),.clear(clear),
+    wire native_q8_req_valid,native_q8_req_ready,native_q8_req_wave;
+    wire [8:0] native_q8_req_addr;
+    wire native_q8_rsp_valid,native_q8_rsp_ready;
+    wire [1087:0] native_q8_rsp_data;
+    wire native_q8_owner=enabled && state_q!=IDLE && projection;
+    bonsai2_memory #(.NATIVE_Q8(NATIVE_Q8)) memory(.clk(clk),.rst_n(rst_n),.clear(clear),
+        .native_q8_owner(native_q8_owner),
+        .q8_rd_req_valid(native_q8_req_valid),.q8_rd_req_ready(native_q8_req_ready),
+        .q8_rd_req_wave(native_q8_req_wave),.q8_rd_req_addr(native_q8_req_addr),
+        .q8_rd_rsp_valid(native_q8_rsp_valid),.q8_rd_rsp_ready(native_q8_rsp_ready),.q8_rd_rsp_data(native_q8_rsp_data),
         .req_valid(memory_req),.req_ready(memory_ready),.req_control(memory_control),.req_data(memory_request_data),
         .rsp_valid(memory_rsp),.rsp_ready(memory_rsp_ready),.rsp_tag(memory_tag),.rsp_status(memory_status),.rsp_data(memory_response_data));
 
@@ -141,25 +162,30 @@ module bonsai2_system #(parameter integer ADDR_W=40) (
     wire [511:0] weight_data;
     wire weight_valid,weight_ready,weight_last,weight_error;
     wire weight_active=enabled && state_q==RUN && projection && !compute_completed_q;
-    wire weight_cmd_valid=weight_active && !weights_started_q && !compute_done && compute_weight_ready;
+    wire weight_cmd_valid=weight_active && !weights_started_q && !weights_completed_q &&
+        !weights_aborted_q && !compute_done && !inject_weight_error_q && compute_weight_ready;
     wire weight_finish=weight_done && enabled && state_q==RUN && projection;
     wire weight_abort=enabled && state_q==RUN && projection && weights_started_q &&
-        !weights_completed_q && !weights_aborted_q && compute_finish && compute_status!=0;
+        !weights_completed_q && !weights_aborted_q && compute_finish &&
+        (compute_status!=0 || compute_tag!=tag_q);
     wire extra_reader=op_q==10 || op_q==11;
     wire service_read_cmd,service_read_abort,service_read_ready,service_read_done_ready;
     wire [63:0] service_read_address;wire [31:0] service_read_beats;wire [3:0] service_read_mask;
     assign weight_ready=extra_reader?service_read_ready:(weight_active && !inject_weight_error_q && compute_weight_ready);
-    bonsai2_services compute(
+    bonsai2_services #(.NATIVE_Q8(NATIVE_Q8)) compute(
         .clk(clk),.rst_n(rst_n),.clear(clear),.cfg_valid(compute_start),.cfg_ready(compute_ready),
         .cfg_op(op_q),.cfg_tag(tag_q),.cfg_tokens(tokens_q),.cfg_columns(columns_q),.cfg_l2(l2_q),.cfg_epsilon(epsilon_q),
         .cfg_source_region(source_region_q),.cfg_destination_region(destination_region_q),.cfg_aux_region(aux_region_q),
         .cfg_source_offset(source_offset_q),.cfg_destination_offset(destination_offset_q),.cfg_aux_offset(aux_offset_q),
         .cfg_output_stride(stride_q),.cfg_first_token(first_token_q),.cfg_first_block(first_block_q),
         .cfg_regions(regions_q),.cfg_offsets(offsets_q),.cfg_parameters(parameters_q),.cfg_addresses(addresses_q),
+        .q8_rd_req_valid(native_q8_req_valid),.q8_rd_req_ready(native_q8_req_ready),
+        .q8_rd_req_wave(native_q8_req_wave),.q8_rd_req_addr(native_q8_req_addr),
+        .q8_rd_rsp_valid(native_q8_rsp_valid),.q8_rd_rsp_ready(native_q8_rsp_ready),.q8_rd_rsp_data(native_q8_rsp_data),
         .busy(compute_busy),.done_valid(compute_done),.done_ready(compute_done_ready),.done_tag(compute_tag),.done_status(compute_status),
         .weight_valid(weight_active && (inject_weight_error_q || weight_valid)),.weight_ready(compute_weight_ready),
         .weight_data(inject_weight_error_q?512'd0:weight_data),
-        .weight_last(!inject_weight_error_q && weight_last),.weight_error(inject_weight_error_q || weight_error),
+        .weight_last(!inject_weight_error_q && weight_last && weight_final_tile),.weight_error(inject_weight_error_q || weight_error),
         .read_cmd_valid(service_read_cmd),.read_cmd_ready(weight_cmd_ready),.read_cmd_base_addr(service_read_address),
         .read_cmd_port_beats(service_read_beats),.read_cmd_port_mask(service_read_mask),.read_abort(service_read_abort),
         .read_data(weight_data),.read_valid(extra_reader && weight_valid),.read_ready(service_read_ready),
@@ -173,7 +199,7 @@ module bonsai2_system #(parameter integer ADDR_W=40) (
         .mem_rsp_valid(compute_rsp),.mem_rsp_ready(compute_rsp_ready),.mem_rsp_tag(memory_tag),.mem_rsp_status(memory_status),.mem_rsp_data(memory_response_data));
     weight_quad128 #(.ADDR_W(ADDR_W)) weights(
         .clk(clk),.rst_n(rst_n),.clear(clear),.abort_run(weight_abort || (extra_reader && service_read_abort)),
-        .cmd_valid(extra_reader?service_read_cmd:weight_cmd_valid),.cmd_ready(weight_cmd_ready),.cmd_base_addr(extra_reader?service_read_address:external_address_q),
+        .cmd_valid(extra_reader?service_read_cmd:weight_cmd_valid),.cmd_ready(weight_cmd_ready),.cmd_base_addr(extra_reader?service_read_address:projection_weight_address),
         .cmd_port_beats(extra_reader?service_read_beats:weight_beats),.cmd_port_mask(extra_reader?service_read_mask:4'b1111),
         .weight_data(weight_data),.weight_valid(weight_valid),.weight_ready(weight_ready),.weight_last(weight_last),.weight_error(weight_error),
         .busy(weight_busy),.done_valid(weight_done),.done_ready(extra_reader?service_read_done_ready:(enabled && state_q==RUN && projection)),
@@ -205,6 +231,7 @@ module bonsai2_system #(parameter integer ADDR_W=40) (
             source_offset_q<=0;destination_offset_q<=0;aux_offset_q<=0;stride_q<=0;first_token_q<=0;
             first_block_q<=0;regions_q<=0;offsets_q<=0;parameters_q<=0;addresses_q<=0;
             external_address_q<=0;byte_count_q<=0;compute_completed_q<=0;dma_completed_q<=0;
+            weight_tile_address_q<=0;weight_tile_q<=0;weight_tiles_q<=0;
             weights_started_q<=0;weights_completed_q<=0;weights_aborted_q<=0;inject_weight_error_q<=0;
         end else case(state_q)
             IDLE:if(cfg_valid && cfg_ready)begin
@@ -213,6 +240,8 @@ module bonsai2_system #(parameter integer ADDR_W=40) (
                 source_offset_q<=cfg_source_offset;destination_offset_q<=cfg_destination_offset;aux_offset_q<=cfg_aux_offset;
                 stride_q<=cfg_output_stride;first_token_q<=cfg_first_token;external_address_q<=cfg_external_address;byte_count_q<=cfg_byte_count;
                 first_block_q<=cfg_first_block;regions_q<=cfg_regions;offsets_q<=cfg_offsets;parameters_q<=cfg_parameters;addresses_q<=cfg_addresses;
+                weight_tile_address_q<=cfg_external_address[ADDR_W-1:0];
+                weight_tile_q<=0;weight_tiles_q<=cfg_parameters[46:36];
                 compute_completed_q<=0;dma_completed_q<=0;weights_started_q<=0;weights_completed_q<=0;weights_aborted_q<=0;inject_weight_error_q<=0;
                 status_q<=cfg_op>12?8'h80:(cfg_op==3 && !weight_range_ok)?8'h81:
                     (cfg_op>=6 && (cfg_byte_count!=0 || (cfg_op!=10 && cfg_op!=11 && cfg_external_address!=0)))?8'd3:0;
@@ -225,10 +254,20 @@ module bonsai2_system #(parameter integer ADDR_W=40) (
                 if(weight_abort)weights_aborted_q<=1;
                 if(inject_weight_error_q && compute_weight_ready)inject_weight_error_q<=0;
                 if(weight_finish)begin
-                    weights_completed_q<=1;
-                    if(weight_done_error)begin
-                        if(status_q==0)status_q<=8'h20|weight_done_status;
-                        inject_weight_error_q<=1;
+                    // A tile restart is allowed only after the reader's held
+                    // terminal result is consumed. cmd_ready additionally
+                    // requires that its previous AXI ownership has drained.
+                    if(weight_done_error || weights_aborted_q || compute_completed_q || compute_finish) begin
+                        weights_completed_q<=1;
+                        if(weight_done_error)begin
+                            if(status_q==0)status_q<=8'h20|weight_done_status;
+                            if(!compute_completed_q && !compute_finish)inject_weight_error_q<=1;
+                        end
+                    end else if(weight_final_tile)weights_completed_q<=1;
+                    else begin
+                        weight_tile_q<=weight_tile_q+1'b1;
+                        weight_tile_address_q<=weight_tile_address_q+weight_tile_step;
+                        weights_started_q<=0;
                     end
                 end
                 if(compute_finish)begin

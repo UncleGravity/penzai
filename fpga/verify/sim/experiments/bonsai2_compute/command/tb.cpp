@@ -22,7 +22,7 @@ struct Sim {
     }
 };
 int main(int argc,char **argv){Verilated::commandArgs(argc,argv);Sim s;Lite<Sim>b{s};unsigned cases=0;
-    require(b.read(0)==0xb05a4200&&b.read(4)==0x10000&&b.read(8)==0xd5569bfa&&b.read(12)==0x27904b09&&b.read(16)==2&&b.read(20)==8191,"experimental identity/layout");
+    require(b.read(0)==0xb05a4200&&b.read(4)==0x10001&&b.read(8)==0x8429749f&&b.read(12)==0xcf366572&&b.read(16)==2&&b.read(20)==8191,"experimental identity/layout");
     for(unsigned i=0;i<32;++i)require(b.read(0x100+4*i)==0&&b.read(0x200+4*i)==0,"reset record not zero");
     uint32_t value=0;for(unsigned strobe=0;strobe<16;++strobe){const uint32_t data=0xa5c37e19u^(strobe*0x01030507u);require(b.write(0x100,data,strobe,int(strobe%3)-1,5)==0,"strobe write");for(unsigned byte=0;byte<4;++byte)if(strobe>>byte&1)value=(value&~(255u<<(8*byte)))|(data&(255u<<(8*byte)));require(b.read(0x100,0,5)==value,"WSTRB byte merge");++cases;}
     for(unsigned address:{1u,0x102u,0x180u,0x280u,0xffcu}){require(b.write(address,1)==2,"bad write address accepted");b.read(address,2,3);++cases;}
@@ -57,9 +57,15 @@ int main(int argc,char **argv){Verilated::commandArgs(argc,argv);Sim s;Lite<Sim>
     for(unsigned op:{6u,7u,8u}){for(unsigned role=4;role<10;++role)for(unsigned bit=19;bit<32;++bit){auto x=command(op);x[role]|=1u<<bit;execute(x,0xa1);}for(unsigned bit=8;bit<16;++bit){auto x=command(op);x[0]|=1u<<bit;execute(x,0xa1);}}
     for(unsigned op:{6u,8u}){auto v=command(op);v[10]=op==6?3:5;execute(v,0xa3);v=command(op);v[2]=op==6?(1537u<<16|1):(24580u<<16|1);execute(v,0xa3);}
     Command projected=command(3);projected[2]=6144u<<16|8;projected[4]=view(3);projected[10]=131056;projected[19]=255;execute(projected);
+    // Row count is explicit in interface1.1. Legacy p1=0 is rejected rather
+    // than silently meaning M16; p1 is captured with the other parameters.
+    for(unsigned rows:{16u,32u,64u,256u,512u,4096u,16368u,16384u}){auto x=command(3);x[11]=rows;execute(x);}
+    for(unsigned rows:{0u,1u,15u,17u,18u,20u,24u,16383u,16385u,16400u,65536u,0xffffffffu}){auto x=command(3);x[11]=rows;execute(x,0xa3);}
+    for(unsigned bit=15;bit<32;++bit){auto x=command(3);x[11]|=1u<<bit;execute(x,0xa3);}
     // Mutate every bit of globally reserved words and every unused operand in
     // every opcode. This is based on the public finite schema, not child wires.
-    for(unsigned op=0;op<6;++op){Command base=command(op);std::vector<unsigned>unused{7,8,9,11,12,13,14,15,16,17,20,21,22,23,24,25,26,27,28,29,30,31};
+    for(unsigned op=0;op<6;++op){Command base=command(op);std::vector<unsigned>unused{7,8,9,12,13,14,15,16,17,20,21,22,23,24,25,26,27,28,29,30,31};
+        if(op!=3)unused.push_back(11);
         if(op<4)unused.push_back(3);if(op!=0&&op!=2&&op!=3)unused.push_back(10);if(op<3){unused.push_back(18);unused.push_back(19);}if(op>=2)unused.push_back(6);if(op==4)unused.push_back(4);if(op==5)unused.push_back(5);if(op>=4)unused.push_back(2);
         for(unsigned word:unused)for(unsigned bit=0;bit<32;++bit){auto r=base;r[word]|=1u<<bit;execute(r,0xa1);}
         for(unsigned word=4;word<7;++word)for(unsigned bit=19;bit<32;++bit){auto r=base;r[word]|=1u<<bit;execute(r,0xa1);}

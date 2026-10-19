@@ -619,6 +619,47 @@ test "bridge relocates exact spans and binds once before successful commits" {
     try std.testing.expectEqual(@as(u32, 3), link.frees);
 }
 
+test "bridge binds the complete multi-row projection weight span before device ownership" {
+    var link: MockLink = .{};
+    defer link.deinit();
+    var bridge = Bridge(MockLink).init(std.testing.allocator, &link);
+    defer bridge.deinit();
+    const asset = try bridge.install(&([_]u8{0} ** 18432), 1);
+    var r: rpc.Record = @splat(0);
+    r[0] = 0x10003;
+    r[1] = 1;
+    r[2] = (2048 << 16) | 1;
+    r[4] = 2 << 17;
+    r[10] = 64; // The token stride is unused for one token.
+    r[11] = 32;
+    r[18] = @truncate(asset.address);
+    r[19] = @truncate(asset.address >> 32);
+    var bytes: [rpc.record_len]u8 = undefined;
+    try rpc.encodeRecord(r, &bytes);
+    const prepared = try bridge.prepare(&bytes, 0, 1);
+    defer std.testing.allocator.free(prepared);
+    const header = try rpc.decodeHeader(prepared);
+    try std.testing.expectEqual(@as(u32, 1), header.relocation_count);
+    const relocated = try rpc.decodeRecord(prepared[rpc.header_len..][0..rpc.record_len]);
+    try std.testing.expectEqual(@as(u32, 32), relocated[11]);
+    try std.testing.expectEqual(@as(u32, 0), relocated[18]);
+    try std.testing.expectEqual(@as(u32, 0), relocated[19]);
+    const relocation = try rpc.decodeRelocation(prepared[rpc.header_len + rpc.record_len ..][0..rpc.relocation_len]);
+    try std.testing.expectEqual(@as(u64, 1), relocation.range.handle);
+    try std.testing.expectEqual(@as(u64, 0), relocation.range.offset);
+    try std.testing.expectEqual(@as(u64, 18432), relocation.range.nbytes);
+    r[11] = 48;
+    try rpc.encodeRecord(r, &bytes);
+    try std.testing.expectError(error.UnboundAsset, bridge.prepare(&bytes, 0, 1));
+    r[11] = 32;
+    r[18] = @truncate(asset.address + 64);
+    r[19] = @truncate((asset.address + 64) >> 32);
+    try rpc.encodeRecord(r, &bytes);
+    try std.testing.expectError(error.UnboundAsset, bridge.prepare(&bytes, 0, 1));
+    try std.testing.expectEqual(@as(u32, 0), link.rpc_calls);
+    try std.testing.expectEqual(@as(u64, 0), bridge.session);
+}
+
 test "bridge rejects complete malformed plans before device ownership" {
     var link: MockLink = .{};
     defer link.deinit();
@@ -701,6 +742,7 @@ test "bridge requires immutable weight bindings and C callback errors stay termi
     const asset = try bridge.install(&([_]u8{0} ** 9216), 3);
     var r: rpc.Record = @splat(0);
     r[0] = 0x10003;
+    r[11] = 16;
     r[1] = 1;
     r[2] = (2048 << 16) | 1;
     r[4] = 2 << 17;

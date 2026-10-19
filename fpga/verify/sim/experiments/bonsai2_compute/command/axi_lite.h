@@ -9,7 +9,7 @@ static Command command(unsigned op,uint32_t tag=0x81424901){
         case 0:r[2]=(2048u<<16)|1;r[4]=view(1);r[5]=view(0);r[6]=view(0,80000);r[10]=0x358637bd;break;
         case 1:r[2]=(512u<<16)|1;r[4]=view(1);r[5]=view(0);r[6]=view(0,80000);break;
         case 2:r[2]=(2048u<<16)|1;r[4]=view(1);r[5]=view(2);break;
-        case 3:r[2]=(2048u<<16)|1;r[4]=view(2);r[5]=view(0);r[10]=64;r[18]=0x5000;break;
+        case 3:r[2]=(2048u<<16)|1;r[4]=view(2);r[5]=view(0);r[10]=64;r[11]=16;r[18]=0x5000;break;
         case 4:r[3]=16;r[5]=view(0);r[18]=0x3000;break;
         case 5:r[3]=16;r[4]=view(1);r[18]=0x4000;break;
         case 6:r[2]=4u<<16|1;r[4]=view(0);r[5]=view(0,256);r[6]=view(0,512);r[8]=view(0,768);break;

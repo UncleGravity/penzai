@@ -7,8 +7,8 @@
 #include <stdexcept>
 
 namespace penzai::experimental::bonsai2::command {
-constexpr uint32_t identity=0xb05a4200,interface_version=0x00010000,scratch_version=2;
-constexpr uint64_t layout=0x27904b09d5569bfaull;
+constexpr uint32_t identity=0xb05a4200,interface_version=0x00010001,scratch_version=2;
+constexpr uint64_t layout=0xcf3665728429749full;
 enum class Op:uint8_t{norm,fwht,pack,project,load,store,vector,gdn,elementwise,rope,embedding,attention,convert_f16};
 enum class Elementwise:uint8_t{add,multiply,silu,swiglu,sigmoid_multiply};
 enum class Vector:uint8_t{convolution,gemv4,gates16};
@@ -34,8 +34,9 @@ inline Record fwht(View source,View destination,View signs){Record r(Op::fwht);r
 inline Record pack(View source,View destination,uint32_t columns,uint32_t tokens,uint32_t first_token=0,uint32_t first_block=0){
     ensure(first_block<256);Record r(Op::pack);r.geometry(columns,tokens,first_token);r.view(0,source);r.view(1,destination);r.parameter(0,first_block);return r;
 }
-inline Record project(View source,View destination,uint32_t columns,uint32_t tokens,uint32_t stride,uint64_t weights){
-    Record r(Op::project);r.geometry(columns,tokens);r.view(0,source);r.view(1,destination);r.parameter(0,stride);r.address(0,weights);return r;
+inline Record project(View source,View destination,uint32_t columns,uint32_t tokens,uint32_t stride,uint64_t weights,uint32_t rows=16){
+    ensure(rows>=16&&rows<=16384&&rows%16==0);
+    Record r(Op::project);r.geometry(columns,tokens);r.view(0,source);r.view(1,destination);r.parameter(0,stride);r.parameter(1,rows);r.address(0,weights);return r;
 }
 inline Record transfer(bool store,View local,uint64_t external,uint32_t bytes){
     Record r(store?Op::store:Op::load);r.view(store?0:1,local);r.address(0,external);r.words[3]=bytes;return r;

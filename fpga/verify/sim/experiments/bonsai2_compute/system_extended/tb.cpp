@@ -10,7 +10,7 @@ struct Extended:Sim {
         d.cfg_regions=(d.cfg_regions&~(3u<<(role*2)))|(region<<(role*2));
         for(unsigned i=0;i<17;++i){unsigned b=role*17+i;d.cfg_offsets[b/32]=(d.cfg_offsets[b/32]&~(1u<<(b%32)))|(((offset>>i)&1u)<<(b%32));}
     }
-    void extra(unsigned width,unsigned tokens=1){defaults();d.cfg_columns=width;d.cfg_tokens=tokens;d.cfg_epsilon=0;d.cfg_output_stride=0;d.cfg_external_address=0;d.cfg_byte_count=0;}
+    void extra(unsigned width,unsigned tokens=1){defaults();d.cfg_columns=width;d.cfg_tokens=tokens;d.cfg_epsilon=0;d.cfg_output_stride=0;d.cfg_external_address=0;d.cfg_byte_count=0;d.cfg_parameters[1]=0;}
     void address(unsigned role,uint64_t x){d.cfg_addresses[role*2]=uint32_t(x);d.cfg_addresses[role*2+1]=uint32_t(x>>32);}
     void words(unsigned region,unsigned offset,const std::vector<uint32_t>&data){
         require(data.size()%4==0,"whole fixture beat");for(unsigned i=0;i<data.size();i+=4){Record r{};std::memcpy(r.data(),data.data()+i,16);host(true,region,offset+i*4,0,0,r);std::copy_n(r.begin(),16,raw[region].begin()+offset+i*4);}

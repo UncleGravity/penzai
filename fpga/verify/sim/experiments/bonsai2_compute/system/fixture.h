@@ -5,6 +5,13 @@
 #include <cstring>
 #include <cmath>
 
+// Optional test-only observation at the settled pre-edge boundary. The normal
+// fixture has no hook; specialized suites can score handshakes without changing
+// DUT routing or the independent AXI slave model.
+#ifndef BONSAI2_SYSTEM_OBSERVE
+#define BONSAI2_SYSTEM_OBSERVE(device) ((void)0)
+#endif
+
 // Independent byte-addressed DDR models: one DMA master and four asynchronous
 // read-only weight ports. No arithmetic output is supplied by a model.
 struct DmaPins {
@@ -37,7 +44,7 @@ struct Sim : AxiFixture {
     uint64_t weight_base=0x5000,weight_ar=0,weight_reads=0,host_commands=0,checked_bytes=0;
     uint64_t active_tag=0;uint32_t tag=1;
     unsigned cases=0,cancellations=0,columns=2048;
-    bool active=false,random_weight_reads=false;unsigned hold_weight_ar=0,hold_weight_r=0;
+    bool active=false,random_weight_reads=false;unsigned projection_weight_rows=0,hold_weight_ar=0,hold_weight_r=0;
     int fault_port=-1,fault_beat=-1,early_port=-1,early_beat=-1;
     struct Reader {bool active=false,held=false,fire=false,last=false;unsigned left=0,index=0;uint64_t address=0,saved_address=0;unsigned saved_length=0;}reader[4];
     Sim(){d.rst_n=0;for(unsigned i=0;i<4;++i)tick();d.rst_n=1;tick();require(d.protocol_version==2,"system protocol version");seed();}
@@ -57,7 +64,7 @@ struct Sim : AxiFixture {
         d.eval();
     }
     void tick(){
-        prepare();sampleAxi(dma);
+        prepare();BONSAI2_SYSTEM_OBSERVE(d);sampleAxi(dma);
         if(active&&!d.clear)require(!d.cfg_ready&&!d.host_req_ready&&!d.host_rsp_valid,"owner admitted host/config during command");
         for(unsigned p=0;p<4;++p){auto &r=reader[p];const unsigned bit=1u<<p;
             const uint64_t address=field(d.m_axi_weight_araddr,p*40,40);const unsigned length=(d.m_axi_weight_arlen>>(p*8))&255;
@@ -68,7 +75,13 @@ struct Sim : AxiFixture {
                 require(!r.active&&((d.m_axi_weight_arsize>>(3*p))&7)==4&&((d.m_axi_weight_arburst>>(2*p))&3)==1,"weight AXI attributes/ownership");
                 const uint64_t first=weight_base+p*(columns/128*9)*16;
                 if(random_weight_reads){
-                    require(p==0&&address>=weight_base&&address-weight_base+16*(length+1)<=weight_memory.size(),"random reader extent/port");
+                    require(address>=weight_base&&address-weight_base+16*(length+1)<=weight_memory.size(),"random reader extent");
+                    if(projection_weight_rows){
+                        const unsigned beats=columns/128*9;
+                        const uint64_t tile=r.index/beats,within=r.index%beats;
+                        require(tile<projection_weight_rows/16 && address==weight_base+(tile*4+p)*beats*16+within*16,"range projection port/tile/order");
+                        require(within+length+1<=beats,"range projection burst crossed port slice");
+                    }else require(p==0,"embedding/attention reader port");
                 }else{
                     require(address==first+uint64_t(r.index)*16,"port-major weight address/order");
                     require(r.index+length+1<=columns/128*9,"weight exact bounded burst");
@@ -105,7 +118,7 @@ struct Sim : AxiFixture {
         for(unsigned view=0;view<2;++view)for(unsigned t=0;t<8;++t)for(unsigned b=0;b<256;++b){require(host(false,view+2,0,t,b)==q8[view][t][b],"Q8 cross-view/token/block canary");checked_bytes+=34;}
     }
     void weights(unsigned cols){
-        require(weightIdle(),"replace live weight tile");random_weight_reads=false;columns=cols;const unsigned beats=cols/128*9;weight_memory.assign(beats*64,0);
+        require(weightIdle(),"replace live weight tile");random_weight_reads=false;projection_weight_rows=0;columns=cols;const unsigned beats=cols/128*9;weight_memory.assign(beats*64,0);
         for(auto &r:reader)r.index=0;
         for(unsigned beat=0;beat<beats;++beat)for(unsigned row=0;row<16;++row){
             const uint32_t value=beat%9==0?0x3c003c00u:((row+beat/9)%3==0?0u:(row+beat/9)%3==1?0x55555555u:0xaaaaaaaau);
@@ -116,7 +129,7 @@ struct Sim : AxiFixture {
     void inputs(unsigned cols,unsigned tokens,unsigned view){
         for(unsigned t=0;t<tokens;++t)for(unsigned b=0;b<cols/32;++b){auto &data=q8[view][t][b];data.fill(uint8_t(int(t+1)*(b/4%2?-1:1)));data[0]=0;data[1]=0x3c;host(true,view+2,0,t,b,data);}
     }
-    void defaults(){std::fill_n(d.cfg_addresses.data(),8,0u);d.cfg_first_block=0;d.cfg_regions=0;std::fill_n(d.cfg_offsets.data(),4,0u);std::fill_n(d.cfg_parameters.data(),8,0u);d.cfg_tokens=1;d.cfg_columns=2048;d.cfg_l2=0;d.cfg_epsilon=bits(1e-6f);d.cfg_source_region=2;d.cfg_destination_region=0;d.cfg_aux_region=0;d.cfg_source_offset=0;d.cfg_destination_offset=32;d.cfg_aux_offset=0;d.cfg_output_stride=96;d.cfg_first_token=0;d.cfg_external_address=weight_base;d.cfg_byte_count=12345;}
+    void defaults(){std::fill_n(d.cfg_addresses.data(),8,0u);d.cfg_first_block=0;d.cfg_regions=0;std::fill_n(d.cfg_offsets.data(),4,0u);std::fill_n(d.cfg_parameters.data(),8,0u);d.cfg_parameters[1]=16;d.cfg_tokens=1;d.cfg_columns=2048;d.cfg_l2=0;d.cfg_epsilon=bits(1e-6f);d.cfg_source_region=2;d.cfg_destination_region=0;d.cfg_aux_region=0;d.cfg_source_offset=0;d.cfg_destination_offset=32;d.cfg_aux_offset=0;d.cfg_output_stride=96;d.cfg_first_token=0;d.cfg_external_address=weight_base;d.cfg_byte_count=12345;}
     void start(unsigned op){
         wait([&]{return d.cfg_ready;},"system ready");active_tag=tag++;d.cfg_tag=active_tag;d.cfg_op=op;d.cfg_valid=1;tick();d.cfg_valid=0;active=true;
         std::fill_n(d.cfg_addresses.data(),8,0xffffffffu);d.cfg_first_block=255;d.cfg_regions=4095;std::fill_n(d.cfg_offsets.data(),4,0xffffffffu);std::fill_n(d.cfg_parameters.data(),8,0xffffffffu);d.cfg_op=255;d.cfg_tag=~uint32_t(active_tag);d.cfg_tokens=15;d.cfg_columns=0;d.cfg_l2=!d.cfg_l2;d.cfg_epsilon=0;d.cfg_source_region=d.cfg_destination_region=d.cfg_aux_region=3;

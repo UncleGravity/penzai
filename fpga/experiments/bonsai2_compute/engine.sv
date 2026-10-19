@@ -3,18 +3,20 @@
 // Four explicit experimental compute commands, serial ownership, no allocator
 // or graph compiler. Host scratch accesses and arithmetic commands cannot overlap.
 // Descriptor fields are captured by each service at the command handshake.
-// Operation0=RMS2048,1=FWHT512,2=PACK2048,3=Q2 K2048/M16.
+// Operation0=RMS2048,1=FWHT512,2=PACK2048,3=Q2 bounded row range.
 module bonsai2_compute #(
     // Compile-time experiment only: the software command/layout is identical.
     parameter FWHT_TILE = 0,
     parameter EXTENDED_Q8 = 0,
-    parameter EXTENDED_NORM = 0
+    parameter EXTENDED_NORM = 0,
+    parameter NATIVE_Q8 = 0
 ) (
     input wire clk, input wire rst_n, input wire clear,
     input wire cfg_valid, output wire cfg_ready,
     input wire [1:0] cfg_op, input wire [31:0] cfg_tag,
     input wire [3:0] cfg_tokens, input wire [31:0] cfg_epsilon,
     input wire [15:0] cfg_columns,
+    input wire [14:0] cfg_rows,
     input wire [7:0] cfg_first_block,
     input wire cfg_l2,
     input wire [1:0] cfg_source_region, cfg_destination_region, cfg_aux_region,
@@ -34,7 +36,11 @@ module bonsai2_compute #(
     output wire [63:0] mem_req_control, output wire [271:0] mem_req_data,
     input wire mem_rsp_valid, output wire mem_rsp_ready,
     input wire [31:0] mem_rsp_tag, input wire [7:0] mem_rsp_status,
-    input wire [271:0] mem_rsp_data
+    input wire [271:0] mem_rsp_data,
+    output wire q8_rd_req_valid, input wire q8_rd_req_ready,
+    output wire q8_rd_req_wave, output wire [8:0] q8_rd_req_addr,
+    input wire q8_rd_rsp_valid, output wire q8_rd_rsp_ready,
+    input wire [1087:0] q8_rd_rsp_data
 );
     localparam [1:0] IDLE=0, HOST=1, COMPUTE=2, REJECT=3;
     reg [1:0] state, owner;
@@ -144,14 +150,22 @@ module bonsai2_compute #(
     );
     wire projection_weight_ready;
     assign weight_ready=enabled && state==COMPUTE && owner==3 && projection_weight_ready;
-    bonsai2_projection #(.EXTENDED_Q8(EXTENDED_Q8)) projection (
+    wire projection_q8_req,projection_q8_rsp_ready;
+    wire owns_native=enabled && state==COMPUTE && owner==3;
+    assign q8_rd_req_valid=owns_native && projection_q8_req;
+    assign q8_rd_rsp_ready=owns_native && projection_q8_rsp_ready;
+    bonsai2_projection #(.EXTENDED_Q8(EXTENDED_Q8),.NATIVE_Q8(NATIVE_Q8)) projection (
         .clk(clk),.rst_n(rst_n),.clear(clear),.cfg_valid(start[3]),.cfg_ready(ready[3]),
-        .cfg_tag(cfg_tag),.cfg_tokens(cfg_tokens),.cfg_columns(cfg_columns),.cfg_q8_region(cfg_source_region),
+        .cfg_tag(cfg_tag),.cfg_tokens(cfg_tokens),.cfg_columns(cfg_columns),.cfg_rows(cfg_rows),.cfg_q8_region(cfg_source_region),
         .cfg_output_base(cfg_destination_offset),.cfg_output_stride(cfg_output_stride),
         .busy(service_busy[3]),.done_valid(finish[3]),.done_ready(finish_ready[3]),
         .done_tag(tag[3]),.done_status(status[3]),
         .weight_valid(weight_valid && state==COMPUTE && owner==3),.weight_ready(projection_weight_ready),
         .weight_data(weight_data),.weight_last(weight_last),.weight_error(weight_error),
+        .q8_rd_req_valid(projection_q8_req),.q8_rd_req_ready(owns_native && q8_rd_req_ready),
+        .q8_rd_req_wave(q8_rd_req_wave),.q8_rd_req_addr(q8_rd_req_addr),
+        .q8_rd_rsp_valid(owns_native && q8_rd_rsp_valid),.q8_rd_rsp_ready(projection_q8_rsp_ready),
+        .q8_rd_rsp_data(q8_rd_rsp_data),
         .mem_req_valid(request[3]),.mem_req_ready(request_ready[3]),
         .mem_req_control(control[3]),.mem_req_data(data[3]),
         .mem_rsp_valid(response[3]),.mem_rsp_ready(response_ready[3]),

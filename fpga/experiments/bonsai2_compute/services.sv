@@ -7,7 +7,7 @@
 // second arena, DMA engine, weight reader, host queue or projection datapath.
 // All children capture descriptors on admission. Completion keeps ownership
 // until consumed; no child can lend its scratch response to the next command.
-module bonsai2_services (
+module bonsai2_services #(parameter NATIVE_Q8 = 0) (
     input wire clk,rst_n,clear,
     input wire cfg_valid,output wire cfg_ready,
     input wire [7:0] cfg_op,input wire [31:0] cfg_tag,
@@ -37,7 +37,11 @@ module bonsai2_services (
     output wire mem_req_valid,input wire mem_req_ready,
     output wire [63:0] mem_req_control,output wire [271:0] mem_req_data,
     input wire mem_rsp_valid,output wire mem_rsp_ready,
-    input wire [31:0] mem_rsp_tag,input wire [7:0] mem_rsp_status,input wire [271:0] mem_rsp_data
+    input wire [31:0] mem_rsp_tag,input wire [7:0] mem_rsp_status,input wire [271:0] mem_rsp_data,
+    output wire q8_rd_req_valid, input wire q8_rd_req_ready,
+    output wire q8_rd_req_wave, output wire [8:0] q8_rd_req_addr,
+    input wire q8_rd_rsp_valid, output wire q8_rd_rsp_ready,
+    input wire [1087:0] q8_rd_rsp_data
 );
     localparam [1:0] IDLE=0,ACTIVE=1,REJECT=2;
     reg [1:0] state;reg [2:0] owner;
@@ -61,7 +65,11 @@ module bonsai2_services (
     wire convert_schema=cfg_tokens==1 && cfg_parameters==0 && cfg_addresses==0 && cfg_regions[11:4]==0 && cfg_offsets[101:34]==0;
     wire selected_schema=cfg_op==6?vector_schema:cfg_op==7?gdn_schema:cfg_op==8?elementwise_schema:
         cfg_op==9?rope_schema:cfg_op==10?embedding_schema:cfg_op==11?attention_schema:convert_schema;
-    wire descriptor_ok=known_op && (core_op || (common_extra && selected_schema));
+    // Validate the complete canonical p1 before narrowing the child row count.
+    wire projection_rows_ok=cfg_parameters[63:32]>=32'd16 &&
+        cfg_parameters[63:32]<=32'd16384 && cfg_parameters[35:32]==0;
+    wire descriptor_ok=known_op && (core_op ? (cfg_op!=3 || projection_rows_ok) :
+        (common_extra && selected_schema));
     wire [7:0] start,ready,child_busy,finish,finish_ready;
     wire [31:0] tag[0:7];wire [7:0] status[0:7];
     wire [7:0] request,request_ready,response,response_ready;
@@ -108,15 +116,24 @@ module bonsai2_services (
     assign read_abort=clear || (owns_reader && reader_abort[selected_reader]);
     assign read_ready=enabled && owns_reader && reader_ready[selected_reader];
     assign read_done_ready=enabled && owns_reader && reader_done_ready[selected_reader];
-    bonsai2_compute #(.FWHT_TILE(1),.EXTENDED_Q8(1),.EXTENDED_NORM(1)) core(
+    wire core_q8_req,core_q8_rsp_ready;
+    wire owns_native=enabled && state==ACTIVE && owner==0;
+    assign q8_rd_req_valid=owns_native && core_q8_req;
+    assign q8_rd_rsp_ready=owns_native && core_q8_rsp_ready;
+    bonsai2_compute #(.FWHT_TILE(1),.EXTENDED_Q8(1),.EXTENDED_NORM(1),.NATIVE_Q8(NATIVE_Q8)) core(
         .clk(clk),.rst_n(rst_n),.clear(clear),.cfg_valid(start[0]),.cfg_ready(ready[0]),
-        .cfg_op(cfg_op[1:0]),.cfg_tag(cfg_tag),.cfg_tokens(cfg_tokens),.cfg_columns(cfg_columns),.cfg_l2(cfg_l2),.cfg_epsilon(cfg_epsilon),
+        .cfg_op(cfg_op[1:0]),.cfg_tag(cfg_tag),.cfg_tokens(cfg_tokens),.cfg_columns(cfg_columns),
+        .cfg_rows(cfg_parameters[46:32]),.cfg_l2(cfg_l2),.cfg_epsilon(cfg_epsilon),
         .cfg_source_region(cfg_source_region),.cfg_destination_region(cfg_destination_region),.cfg_aux_region(cfg_aux_region),
         .cfg_source_offset(cfg_source_offset),.cfg_destination_offset(cfg_destination_offset),.cfg_aux_offset(cfg_aux_offset),
         .cfg_output_stride(cfg_output_stride),.cfg_first_token(cfg_first_token),.cfg_first_block(cfg_first_block),
         .busy(child_busy[0]),.done_valid(finish[0]),.done_ready(finish_ready[0]),.done_tag(tag[0]),.done_status(status[0]),
         .weight_valid(enabled && state==ACTIVE && owner==0 && weight_valid),.weight_ready(weight_ready),
         .weight_data(weight_data),.weight_last(weight_last),.weight_error(weight_error),
+        .q8_rd_req_valid(core_q8_req),.q8_rd_req_ready(owns_native && q8_rd_req_ready),
+        .q8_rd_req_wave(q8_rd_req_wave),.q8_rd_req_addr(q8_rd_req_addr),
+        .q8_rd_rsp_valid(owns_native && q8_rd_rsp_valid),.q8_rd_rsp_ready(core_q8_rsp_ready),
+        .q8_rd_rsp_data(q8_rd_rsp_data),
         .host_req_valid(idle_host && host_req_valid),.host_req_ready(core_host_ready),.host_req_control(host_req_control),.host_req_data(host_req_data),
         .host_rsp_valid(core_host_response),.host_rsp_ready(idle_host && host_rsp_ready),.host_rsp_tag(host_rsp_tag),.host_rsp_status(host_rsp_status),.host_rsp_data(host_rsp_data),
         .mem_req_valid(request[0]),.mem_req_ready(request_ready[0]),.mem_req_control(control[0]),.mem_req_data(data[0]),

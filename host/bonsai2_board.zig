@@ -15,6 +15,7 @@ fn record(op: u8, columns: u32, tokens: u32) rpc.Record {
     var r: rpc.Record = @splat(0);
     r[0] = 0x10000 | @as(u32, op);
     r[2] = columns << 16 | tokens;
+    if (op == 3) r[11] = 16;
     return r;
 }
 fn sub(r: Range, offset: u64, bytes: u64) Range {
@@ -149,6 +150,99 @@ fn syntheticWeights(out: []u8, bad: bool) void {
         rpc.put32(out, port * 144 * 16 + beat * 16 + lane * 4, word);
     };
 }
+const grouped_rows: u32 = 48;
+const grouped_stride: u32 = 256;
+const grouped_output_base: u32 = 32768;
+const grouped_seed_offset: u64 = 65536;
+const grouped_result_offset: u64 = 131072;
+fn groupedWeightBytes(columns: u32) usize {
+    return @as(usize, columns / 128) * 9 * 64 * (grouped_rows / 16);
+}
+fn groupedSpan(tokens: u32) usize {
+    return @as(usize, tokens) * grouped_stride + 32;
+}
+fn groupedHalf(tile: usize, group: usize, half: usize) u16 {
+    return switch ((tile + group + half) % 3) {
+        0 => 0x3800, // .5
+        1 => 0x3c00, // 1
+        else => 0x4000, // 2
+    };
+}
+fn groupedWeights(out: []u8, columns: u32) void {
+    // Three M16 tiles, each four port-major streams. Every 64-column
+    // subgroup selects row+1 inputs, with alternating signed rows. Distinct
+    // scales in the two halves exercise scale, port and tile ordering.
+    std.debug.assert(out.len == groupedWeightBytes(columns));
+    const beats: usize = @as(usize, columns / 128) * 9;
+    for (0..grouped_rows) |row| for (0..beats) |beat| {
+        const tile = row / 16;
+        var word: u32 = 0;
+        if (beat % 9 == 0) {
+            word = @as(u32, groupedHalf(tile, beat / 9, 0)) | (@as(u32, groupedHalf(tile, beat / 9, 1)) << 16);
+        } else for (0..16) |q| {
+            const col = ((beat % 9 - 1) * 16 + q) % 64;
+            const code: u32 = if (col >= row + 1) 1 else if (row % 2 == 0) 2 else 0;
+            word |= code << @intCast(q * 2);
+        }
+        const offset = ((tile * 4 + row % 16 / 4) * beats + beat) * 16 + row % 4 * 4;
+        rpc.put32(out, offset, word);
+    };
+}
+fn groupedExpected(columns: u32, row: usize, token: usize) f32 {
+    var scale_sum: f32 = 0;
+    for (0..columns / 128) |g| for (0..2) |half| {
+        const scale: f16 = @bitCast(groupedHalf(row / 16, g, half));
+        scale_sum += @as(f32, scale);
+    };
+    const magnitude = @as(f32, @floatFromInt((row + 1) * 127 * (token + 1))) * scale_sum;
+    return if (row % 2 == 0) magnitude else -magnitude;
+}
+fn groupedPlan(columns: u32, tokens: u32, q8_region: u32, work: Range, weights: Range) Plan {
+    std.debug.assert(weights.nbytes == groupedWeightBytes(columns));
+    var p: Plan = .{};
+    p.dma(false, 1, 0, sub(work, 0, @as(u64, columns) * tokens * 4));
+    p.dma(false, 0, grouped_output_base - 16, sub(work, grouped_seed_offset, groupedSpan(tokens)));
+    var r = record(2, columns, tokens);
+    r[4] = view(1, 0);
+    r[5] = view(q8_region, 0);
+    p.add(r);
+    r = record(3, columns, tokens);
+    r[4] = view(q8_region, 0);
+    r[5] = view(0, grouped_output_base);
+    r[10] = grouped_stride;
+    r[11] = grouped_rows;
+    p.add(r);
+    p.bind(0, weights);
+    p.dma(true, 0, grouped_output_base - 16, sub(work, grouped_result_offset, groupedSpan(tokens)));
+    return p;
+}
+fn checkGroupedOutput(actual: []const u8, seed: []const u8, columns: u32, tokens: u32) !void {
+    try require(actual.len == groupedSpan(tokens) and seed.len >= actual.len);
+    for (actual, 0..) |byte, i| {
+        var expected = seed[i];
+        if (i >= 16 and i - 16 < @as(usize, tokens) * grouped_stride) {
+            const token = (i - 16) / grouped_stride;
+            const within = (i - 16) % grouped_stride;
+            if (within < grouped_rows * 4) expected = @truncate(bits(groupedExpected(columns, within / 4, token)) >> @as(u5, @intCast(within % 4 * 8)));
+        }
+        try require(byte == expected);
+    }
+}
+fn groupedProjection(d: *Diagnostic, data: []u8, work: Range, weights: Range, columns: u32, tokens: u32, q8_region: u32) !void {
+    // Every block quantizes exactly to code127 and half scale(token+1),
+    // including all eight token lanes. No floating tolerance is needed.
+    for (0..tokens) |token| floats(data, token * columns * 4, columns, @floatFromInt(127 * (token + 1)));
+    _ = try d.link.upload(work, data);
+    var p = groupedPlan(columns, tokens, q8_region, work, weights);
+    const done = try d.execute(&p);
+    const span = groupedSpan(tokens);
+    const actual = try d.read(sub(work, grouped_result_offset - 16, span + 32));
+    defer d.allocator.free(actual);
+    try require(std.mem.eql(u8, actual[0..16], data[grouped_result_offset - 16 ..][0..16]) and
+        std.mem.eql(u8, actual[16 + span ..], data[grouped_result_offset + span ..][0..16]));
+    try checkGroupedOutput(actual[16..][0..span], data[grouped_seed_offset..][0..span], columns, tokens);
+    try d.pass(if (columns == 2048) "projection-rows48-k2048-tokens8" else "projection-rows48-k6144-token1", done);
+}
 fn run(allocator: std.mem.Allocator, link: *links.TcpLink, out: *std.Io.Writer) !void {
     const inspected = try link.bonsai2Inspect();
     try require(inspected.state.session == 0 and !inspected.state.quarantined);
@@ -163,7 +257,7 @@ fn run(allocator: std.mem.Allocator, link: *links.TcpLink, out: *std.Io.Writer) 
             _ = link.free(r) catch continue;
         }
     }
-    for ([_]u64{ 262144, 4096, 9216, 9216 }) |n| {
+    for ([_]u64{ 262144, 4096, 9216, 9216, groupedWeightBytes(2048), groupedWeightBytes(6144) }) |n| {
         const r = try link.alloc(n, 64);
         try allocations.append(allocator, r.range);
     }
@@ -171,6 +265,8 @@ fn run(allocator: std.mem.Allocator, link: *links.TcpLink, out: *std.Io.Writer) 
     const state = allocations.items[1];
     const weights = allocations.items[2];
     const invalid_weights = allocations.items[3];
+    const grouped_short = allocations.items[4];
+    const grouped_wide = allocations.items[5];
     const data = try allocator.alloc(u8, @intCast(work.nbytes));
     defer allocator.free(data);
     for (data, 0..) |*v, i| v.* = @truncate(i * 37 + (i >> 8) * 11 + 0x59);
@@ -180,7 +276,13 @@ fn run(allocator: std.mem.Allocator, link: *links.TcpLink, out: *std.Io.Writer) 
     _ = try link.upload(weights, &w);
     syntheticWeights(&w, true);
     _ = try link.upload(invalid_weights, &w);
-    const bindings = [_]rpc.Binding{ .{ .range = work, .kind = .work }, .{ .range = state, .kind = .state }, .{ .range = weights, .kind = .immutable }, .{ .range = invalid_weights, .kind = .immutable } };
+    const multi_weights = try allocator.alloc(u8, groupedWeightBytes(6144));
+    defer allocator.free(multi_weights);
+    groupedWeights(multi_weights[0..groupedWeightBytes(2048)], 2048);
+    _ = try link.upload(grouped_short, multi_weights[0..groupedWeightBytes(2048)]);
+    groupedWeights(multi_weights, 6144);
+    _ = try link.upload(grouped_wide, multi_weights);
+    const bindings = [_]rpc.Binding{ .{ .range = work, .kind = .work }, .{ .range = state, .kind = .state }, .{ .range = weights, .kind = .immutable }, .{ .range = invalid_weights, .kind = .immutable }, .{ .range = grouped_short, .kind = .immutable }, .{ .range = grouped_wide, .kind = .immutable } };
     try d.install(&bindings);
     // Full capacities and both native raw banks; arbitrary nonzero bytes also
     // cover the final physical rows rather than only initialized activations.
@@ -255,6 +357,8 @@ fn run(allocator: std.mem.Allocator, link: *links.TcpLink, out: *std.Io.Writer) 
     const expected_projection = scale * 127;
     for (0..32) |i| try require(rpc.get32(actual, 8192 + i * 4) == bits(if (i % 2 == 0) expected_projection else -expected_projection));
     try d.pass("norm-fwht-pack-two-q8-projections", compute);
+    try groupedProjection(&d, data, work, grouped_short, 2048, 8, 2);
+    try groupedProjection(&d, data, work, grouped_wide, 6144, 1, 3);
     // Stateful GDN with a single nonzero key. The persistent encoded state is
     // exactly .5 then .625; the emitted F32 attention precedes F16 persistence.
     for (0..2) |iteration| {
@@ -415,4 +519,72 @@ test "synthetic projection images obey scale/code framing and plan schemas" {
     p.dma(false, 0, 0, .{ .handle = 1, .offset = 0, .nbytes = 16 });
     p.dma(true, 1, 65520, .{ .handle = 2, .offset = 0, .nbytes = 16 });
     for (p.words[0..p.n]) |r| try rpc.validateRecord(r);
+}
+test "grouped projection plans bind complete images and preserve stride canaries" {
+    const allocator = std.testing.allocator;
+    const work: Range = .{ .handle = 1, .offset = 64, .nbytes = 262144 };
+    for ([_]struct { columns: u32, tokens: u32, region: u32 }{
+        .{ .columns = 2048, .tokens = 8, .region = 2 },
+        .{ .columns = 6144, .tokens = 1, .region = 3 },
+    }) |shape| {
+        const weights: Range = .{ .handle = 2, .offset = 128, .nbytes = groupedWeightBytes(shape.columns) };
+        const plan = groupedPlan(shape.columns, shape.tokens, shape.region, work, weights);
+        try std.testing.expectEqual(@as(usize, 5), plan.n);
+        try std.testing.expectEqual(@as(usize, 4), plan.nr);
+        for (plan.words[0..plan.n]) |cmd| try rpc.validateRecord(cmd);
+        for (plan.relocations[0..plan.nr]) |reloc| {
+            try std.testing.expectEqual(try rpc.addressBytes(plan.words[reloc.record_index], reloc.address_slot), reloc.range.nbytes);
+        }
+        try std.testing.expectEqual(grouped_rows, plan.words[3][11]);
+        try std.testing.expectEqual(grouped_stride, plan.words[3][10]);
+        try std.testing.expectEqual(view(shape.region, 0), plan.words[3][4]);
+        try std.testing.expectEqual(weights, plan.relocations[2].range);
+        try std.testing.expect(rpc.immutableAddress(plan.words[3], 0));
+        const image = try allocator.alloc(u8, @intCast(weights.nbytes));
+        defer allocator.free(image);
+        groupedWeights(image, shape.columns);
+        const span = groupedSpan(shape.tokens);
+        const seed = try allocator.alloc(u8, span);
+        defer allocator.free(seed);
+        const actual = try allocator.alloc(u8, span);
+        defer allocator.free(actual);
+        for (seed, 0..) |*v, i| v.* = @truncate(i * 71 + 0x39);
+        @memcpy(actual, seed);
+        const beats: usize = shape.columns / 128 * 9;
+        var row_sums: [grouped_rows]f32 = undefined;
+        // Decode by logical matrix coordinates, independently of the image
+        // writer's beat loop. Both64-wide scales and all three tiles contribute.
+        for (0..grouped_rows) |row| {
+            var sum: f32 = 0;
+            const row_start = (row / 16 * 4 + row % 16 / 4) * beats * 16 + row % 4 * 4;
+            for (0..shape.columns) |column| {
+                const group = column / 128;
+                const half = (column % 128) / 64;
+                const h = std.mem.readInt(u16, image[row_start + group * 9 * 16 + half * 2 ..][0..2], .little);
+                const scale_value: f16 = @bitCast(h);
+                try std.testing.expect(std.math.isFinite(scale_value));
+                const encoded = rpc.get32(image, row_start + (group * 9 + 1 + column % 128 / 16) * 16);
+                const code = (encoded >> @as(u5, @intCast(column % 16 * 2))) & 3;
+                try std.testing.expect(code != 3);
+                sum += @as(f32, @floatFromInt(@as(i32, @intCast(code)) - 1)) * @as(f32, scale_value);
+            }
+            row_sums[row] = sum;
+            for (0..shape.tokens) |token| {
+                const x: f32 = @floatFromInt(127 * (token + 1));
+                const expected = sum * x;
+                try std.testing.expectEqual(bits(expected), bits(groupedExpected(shape.columns, row, token)));
+                const quant_scale: f16 = @floatCast(x / 127);
+                try std.testing.expectEqual(@as(f32, @floatFromInt(token + 1)), @as(f32, quant_scale));
+                rpc.put32(actual, 16 + token * grouped_stride + row * 4, bits(expected));
+            }
+        }
+        for (row_sums, 0..) |a, i| for (row_sums[i + 1 ..]) |b| try std.testing.expect(a != b);
+        try checkGroupedOutput(actual, seed, shape.columns, shape.tokens);
+        // Corrupt a numerical word, stride hole, prefix and trailing canary.
+        for ([_]usize{ 16, 16 + grouped_rows * 4, 0, span - 1 }) |offset| {
+            actual[offset] ^= 1;
+            try std.testing.expectError(error.QualificationFailed, checkGroupedOutput(actual, seed, shape.columns, shape.tokens));
+            actual[offset] ^= 1;
+        }
+    }
 }

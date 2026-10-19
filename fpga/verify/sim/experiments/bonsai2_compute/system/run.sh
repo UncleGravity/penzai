@@ -59,4 +59,5 @@ for name,expected in json.loads((work/'source-manifest.json').read_text()).items
 PY
 # Compilation has now consumed and validated the frozen source closure. Later
 # edits cannot change this binary, so long model replays do not freeze the tree.
+if [[ "${BONSAI2_SYSTEM_BUILD_ONLY:-0}" == 1 ]]; then exit 0; fi
 "$work/obj/Vbonsai2_system" "$@" | tee "$work/results.log"

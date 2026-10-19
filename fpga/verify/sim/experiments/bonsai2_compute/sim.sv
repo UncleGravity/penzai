@@ -59,7 +59,9 @@ module bonsai2_compute_sim #(
     assign trace_pending=mem_req_valid;
     assign trace_request_blocked=mem_req_valid && !mem_req_ready;
     assign trace_response_blocked=adapter_valid && !adapter_rsp_ready;
-    bonsai2_compute #(.FWHT_TILE(FWHT_TILE),.EXTENDED_Q8(EXTENDED_Q8),.EXTENDED_NORM(EXTENDED_NORM)) engine (.*);
+    bonsai2_compute #(.FWHT_TILE(FWHT_TILE),.EXTENDED_Q8(EXTENDED_Q8),.EXTENDED_NORM(EXTENDED_NORM)) engine (.*,.cfg_rows(15'd16),
+        .q8_rd_req_valid(),.q8_rd_req_ready(1'b0),.q8_rd_req_wave(),.q8_rd_req_addr(),
+        .q8_rd_rsp_valid(1'b0),.q8_rd_rsp_ready(),.q8_rd_rsp_data(1088'd0));
     wire  r_wr_valid;
     wire  r_wr_ready;
     wire  r_wr_wave;

@@ -4,6 +4,15 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../../../../.." && pwd)"
 work="${WORK_DIR:-$repo/.zig-cache/bonsai2-command}"
 mkdir -p "$work"
+python3 - "$repo" <<'PY'
+import hashlib,re,sys
+from pathlib import Path
+root=Path(sys.argv[1]);base=root/'fpga/experiments/bonsai2_compute'
+schema=next(x[3:] for x in (base/'command_decode.sv').read_text().splitlines() if x.startswith('// bonsai2.command.'))
+expected=hashlib.sha256(schema.encode('ascii')).hexdigest()[:16]
+declared=re.search(r"BONSAI2_COMMAND_LAYOUT 64'h([0-9a-f]+)",(base/'command_layout.vh').read_text()).group(1)
+assert declared==expected,'Command layout does not hash the declared finite schema'
+PY
 python3 "$here/snapshot.py" begin "$repo" "$work" \
  "$repo/fpga/experiments/bonsai2_compute/command_decode.sv" \
  "$repo/fpga/experiments/bonsai2_compute/command_mailbox.sv" "$here/tb.cpp" "$here/run.sh"

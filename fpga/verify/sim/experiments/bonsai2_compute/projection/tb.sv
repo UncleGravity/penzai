@@ -22,7 +22,9 @@ module bonsai2_projection_tb;
     reg [31:0] mem_rsp_tag=0;
     reg [7:0] mem_rsp_status=0;
     reg [271:0] mem_rsp_data=0;
-    bonsai2_projection dut(.*);
+    bonsai2_projection dut(.*,.cfg_rows(15'd16),
+        .q8_rd_req_valid(),.q8_rd_req_ready(1'b0),.q8_rd_req_wave(),.q8_rd_req_addr(),
+        .q8_rd_rsp_valid(1'b0),.q8_rd_rsp_ready(),.q8_rd_rsp_data(1088'd0));
 
     reg [511:0] weights[0:143];
     reg [271:0] q8[0:511];

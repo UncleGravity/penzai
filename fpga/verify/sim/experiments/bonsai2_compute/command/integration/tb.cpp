@@ -80,10 +80,12 @@ struct Sim:AxiFixture{
     }
 };
 int main(int argc,char **argv){Verilated::commandArgs(argc,argv);Sim s;
+    require(s.bus.read(0)==0xb05a4200&&s.bus.read(4)==0x10001&&s.bus.read(8)==0x8429749f&&s.bus.read(12)==0xcf366572&&s.bus.read(16)==2,"canonical device row ABI identity");
     for(bool stalled:{false,true}){s.stalls=stalled;for(unsigned region=0;region<2;++region){s.dma(false,region,0,unsigned(s.raw[region].size()),0xff0);s.dma(true,region,0,unsigned(s.raw[region].size()),0x1fff0);}}
     // Production leaf span checks still run after schema decoding, with no I/O.
     for(unsigned op:{0u,1u,2u,3u,4u,5u}){auto r=command(op);if(op==3)r[18]=0;else r[op==4?5:4]|=1;auto before=s.d.debug_scratch;auto ar=s.ar_count,aw=s.aw_count;s.execute(r,op==3?0x81:op>=4?0x11:1);require(before==s.d.debug_scratch&&ar==s.ar_count&&aw==s.aw_count,"bad child descriptor caused traffic");}
     for(unsigned op:{0u,2u,6u,7u,8u}){auto r=command(op);r[31]=1;auto before=s.d.debug_scratch;s.execute(r,0xa1);require(before==s.d.debug_scratch,"reserved record caused scratch access");}
+    for(unsigned rows:{0u,17u,16385u,0xffffffffu}){auto r=command(3);r[11]=rows;auto before=s.d.debug_scratch;auto ar=s.weight_ar;s.execute(r,0xa3);require(before==s.d.debug_scratch&&ar==s.weight_ar,"invalid row count reached native services");}
     s.f32(1,0,512,1);s.f32(0,80000,512,2);auto r=command(0);r[2]=128u<<16|1;s.execute(r);s.expect(0,0,128,2/std::sqrt(1.f+1e-6f),1e-4f);s.verify();
     r=command(0);r[0]|=256;r[2]=128u<<16|1;r[6]=0;r[10]=fbits(1e-12f);s.execute(r);s.expect(0,0,128,1/std::sqrt(128.f),1e-5f);s.verify();
     s.f32(0,80000,512,1);r=command(1);s.execute(r);auto b=s.host(false,0,0);uint32_t v;std::memcpy(&v,b.data(),4);require(std::abs(floating(v)-std::sqrt(512.f))<1e-4f,"FWHT DC");for(unsigned i=4;i<2048;i+=4){auto x=i%16?b:s.host(false,0,i);if(i%16==0)b=x;std::memcpy(&v,b.data()+i%16,4);require((v&0x7fffffff)==0,"FWHT other coefficients");}s.adopt(0,0,2048);s.verify();

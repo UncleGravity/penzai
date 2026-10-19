@@ -169,6 +169,42 @@ test "batch preflight is complete before hardware and resolves owned ranges" {
     try std.testing.expectEqual(@as(u32, 0x100000), f.session.driver.last[18]);
     try std.testing.expectError(error.InvalidRequest, f.session.execute(std.testing.allocator, &f.heap, h, &bytes));
 }
+test "projection preflight requires the complete multi-row immutable extent" {
+    var heap = try Heap.init(std.testing.allocator, 32768);
+    defer heap.deinit();
+    const asset = try heap.allocate(18432, 64);
+    var session = Session.init(.{});
+    defer std.debug.assert(session.tryDeinit());
+    var binding: [rpc.binding_len]u8 = undefined;
+    try rpc.encodeBinding(&binding, .{ .range = asset, .kind = .immutable });
+    const installed = try session.install(&heap, .{ .epoch = 1, .binding_count = 1 }, &binding);
+    const header: rpc.Header = .{ .session = installed.session, .epoch = 1, .token_count = 1, .record_count = 1, .relocation_count = 1 };
+    var record: rpc.Record = @splat(0);
+    record[0] = 0x10003;
+    record[1] = 1;
+    record[2] = (2048 << 16) | 1;
+    record[4] = 2 << 17;
+    record[10] = 64;
+    record[11] = 32;
+    var bytes: [rpc.record_len + rpc.relocation_len]u8 = undefined;
+    try rpc.encodeRecord(record, bytes[0..rpc.record_len]);
+    var extent = asset;
+    extent.nbytes = 9216;
+    try rpc.encodeRelocation(bytes[rpc.record_len..], .{ .record_index = 0, .address_slot = 0, .range = extent });
+    try std.testing.expectError(error.InvalidRequest, session.execute(std.testing.allocator, &heap, header, &bytes));
+    extent = asset;
+    extent.offset = 64;
+    try rpc.encodeRelocation(bytes[rpc.record_len..], .{ .record_index = 0, .address_slot = 0, .range = extent });
+    try std.testing.expectError(error.InvalidRequest, session.execute(std.testing.allocator, &heap, header, &bytes));
+    try std.testing.expectEqual(@as(usize, 0), session.driver.calls);
+    try rpc.encodeRelocation(bytes[rpc.record_len..], .{ .record_index = 0, .address_slot = 0, .range = asset });
+    const result = try session.execute(std.testing.allocator, &heap, header, &bytes);
+    try std.testing.expectEqual(@as(u32, 1), result.completed_records);
+    try std.testing.expectEqual(@as(u32, 1), result.committed_tokens);
+    try std.testing.expectEqual(@as(u32, 32), session.driver.last[11]);
+    try std.testing.expectEqual(@as(u32, 0x100000), session.driver.last[18]);
+}
+
 test "owned assets cannot upload free or rebind; poisoned state only resets after drain" {
     var f = try Fixture.init();
     defer f.deinit();
