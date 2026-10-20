@@ -162,7 +162,7 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
     wire [15:0] stream_done_status;
     wire [33:0] stream_done_bytes;
     wire [1:0] stream_busy;
-    wire compute_ready,compute_busy,compute_done,compute_done_ready;
+    wire compute_ready,compute_available,compute_busy,compute_done,compute_done_ready;
     wire [31:0] compute_tag;
     wire [7:0] compute_status;
     wire dma_ready,dma_busy,dma_done,dma_done_ready;
@@ -172,15 +172,37 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
     wire [7:0] weight_done_status;
     reg weight_abort_q;
     wire host_enabled=enabled && state_q==IDLE && !group_hold && parallel_state==IDLE && dma_ready && weight_cmd_ready && !weight_abort_q;
+    // Only a new request consumes idle credit. A captured host response keeps
+    // its existing ownership through response backpressure and CLEAR drain.
+    wire host_admit=host_enabled && admission_available_q;
     wire compute_host_ready,compute_host_rsp;
-    assign host_req_ready=host_enabled && compute_host_ready;
+    assign host_req_ready=host_admit && compute_host_ready;
     assign host_rsp_valid=host_enabled && compute_host_rsp;
-    wire all_idle=compute_ready && !compute_busy && dma_ready && !dma_busy &&
+    wire all_idle=compute_available && !compute_busy && dma_ready && !dma_busy &&
         weight_cmd_ready && !weight_busy && !weight_abort_q && stream_busy==0;
+    // The private children cannot acquire a new owner while this primary
+    // controller is idle, except through the host port or a command accepted
+    // here. Cache their idle availability at this boundary instead of routing
+    // every child ready signal into the front-end command-register enables.
+    // A newly offered host request wins immediately; acceptance consumes the
+    // shared credit. Host and command readiness return together after drain.
+    // Group/parallel ownership is still checked directly below.
+    reg admission_available_q;
+    always @(posedge clk)begin
+        if(!rst_n||clear)admission_available_q<=0;
+        else if(state_q!=IDLE||(host_req_valid&&host_req_ready)||(cfg_valid&&cfg_ready))admission_available_q<=0;
+        // Once available, reserve that capacity until an actual acceptance.
+        // A held host request must not withdraw its own forwarded valid.
+        else if(all_idle)admission_available_q<=1;
+    end
     assign cfg_ready=enabled && !host_req_valid && (cfg_parallel?
         (LOCAL_STREAM && group_hold && gdn_lease && parallel_state==IDLE && dma_ready && !dma_busy):
-        (state_q==IDLE && all_idle && !group_hold && parallel_state==IDLE));
-    assign busy=state_q!=IDLE || parallel_owner || group_hold || compute_busy || dma_busy || weight_busy || weight_abort_q || !dma_ready || !weight_cmd_ready;
+        (state_q==IDLE && admission_available_q && !group_hold && parallel_state==IDLE));
+`ifdef VERILATOR
+    // A cached credit must never admit over an owner that appeared meanwhile.
+    always @(posedge clk)if(enabled&&cfg_ready&&!cfg_parallel)assert(all_idle);
+`endif
+    assign busy=!enabled || state_q!=IDLE || parallel_owner || group_hold || !admission_available_q;
     assign done_valid=enabled && (state_q==DONE || parallel_state==DONE);
     assign done_tag=completion_dma?parallel_tag:tag_q;
     assign done_status=completion_dma?parallel_status:status_q;
@@ -272,7 +294,7 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
     wire [63:0] service_read_address;wire [31:0] service_read_beats;wire [3:0] service_read_mask;
     assign weight_ready=extra_reader?service_read_ready:(weight_active && !inject_weight_error_q && compute_weight_ready);
     bonsai2_services #(.NATIVE_Q8(NATIVE_Q8),.LOCAL_STREAM(LOCAL_STREAM)) compute(
-        .clk(clk),.rst_n(rst_n),.clear(clear),.cfg_valid(compute_start),.cfg_ready(compute_ready),
+        .clk(clk),.rst_n(rst_n),.clear(clear),.cfg_valid(compute_start),.cfg_ready(compute_ready),.cfg_available(compute_available),
         .stream_cfg_valid(stream_cfg_valid[0]),
         .stream_cfg_ready(stream_cfg_ready[0]),
         .stream_cfg_write(stream_cfg_write[0]),
@@ -312,7 +334,7 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
         .read_data(weight_data),.read_valid(extra_reader && weight_valid),.read_ready(service_read_ready),
         .read_last(weight_last),.read_error(weight_error),.read_busy(weight_busy),.read_done_valid(extra_reader && weight_done),
         .read_done_ready(service_read_done_ready),.read_done_error(weight_done_error),.read_done_status(weight_done_status),
-        .host_req_valid(host_enabled && host_req_valid),.host_req_ready(compute_host_ready),
+        .host_req_valid(host_admit && host_req_valid),.host_req_ready(compute_host_ready),
         .host_req_control(host_req_control),.host_req_data(host_req_data),
         .host_rsp_valid(compute_host_rsp),.host_rsp_ready(host_enabled && host_rsp_ready),
         .host_rsp_tag(host_rsp_tag),.host_rsp_status(host_rsp_status),.host_rsp_data(host_rsp_data),
@@ -468,7 +490,7 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
                     if(dma_tag!=tag_q)status_q<=8'h82;
                     else if(dma_status!=0)status_q<=8'h10|dma_status;
                 end
-                if((group_hold&&op_q==7?(compute_ready&&!compute_busy&&!stream_busy[0]):all_idle) && (dma_owner?dma_completed_q:
+                if((group_hold&&op_q==7?(compute_available&&!compute_busy&&!stream_busy[0]):all_idle) && (dma_owner?dma_completed_q:
                     (compute_completed_q && (!projection || !weights_started_q || weights_completed_q || weights_aborted_q))))state_q<=DONE;
             end
             DONE:if(done_ready&&!completion_dma)state_q<=IDLE;

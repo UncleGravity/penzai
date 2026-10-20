@@ -78,7 +78,11 @@ module bonsai2_memory #(parameter NATIVE_Q8 = 0, parameter LOCAL_STREAM = 0) (
     // every span's configuration/credit enables. Sustained stream descriptors
     // may delay raw work; system commands bound and drain those descriptors.
     wire local_pending=LOCAL_STREAM && (|stream_cfg_valid);
-    wire raw_allowed=(!native_owner || !req_control[59]) && !local_owner && !local_pending;
+    // Raw admission reserves the existing adapter slot, independently of the
+    // request payload. A captured Q8 access waits at its native handshake while
+    // projection owns Q8; Query/R accesses remain available without a bubble.
+    // The adapter retains this slot until its response is consumed or CLEAR.
+    wire raw_allowed=!local_owner && !local_pending;
     assign req_ready=raw_allowed && adapter_req_ready;
     wire arena_q8_req_ready,arena_q8_rsp_valid,arena_q8_wr_ready;
     wire [1087:0] arena_q8_rsp_data;

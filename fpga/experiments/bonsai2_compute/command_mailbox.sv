@@ -78,10 +78,13 @@ module bonsai2_command_mailbox #(parameter integer ADDR_W=40) (
     wire control_ok=enabled && wstrb_q==15 &&
         (((control_submit||control_plan)&&can_submit)||(control_ack&&(state_q==DONE||state_q==PLAN_DONE))||control_clear);
     wire write_ok=aligned_write && (wstrb_q==0 || staging_write || (plan_write&&can_submit) || (control_write&&control_ok));
-    wire submit=write_commit&&write_ok&&wstrb_q!=0&&control_write&&control_submit;
-    wire ack=write_commit&&write_ok&&wstrb_q!=0&&control_write&&control_ack;
-    wire clear_command=write_commit&&write_ok&&wstrb_q!=0&&control_write&&control_clear;
-    wire start_plan=write_commit&&write_ok&&wstrb_q!=0&&control_write&&control_plan;
+    // Side effects use their exact address/control class. The shared response
+    // legality expression must not pull live child readiness into CLEAR/ACK.
+    wire control_commit=write_commit&&aligned_write&&enabled&&wstrb_q==15&&control_write;
+    wire submit=control_commit&&control_submit&&can_submit;
+    wire ack=control_commit&&control_ack&&(state_q==DONE||state_q==PLAN_DONE);
+    wire clear_command=control_commit&&control_clear;
+    wire start_plan=control_commit&&control_plan&&can_submit;
     wire [7:0] decode_status;
     bonsai2_plan_executor #(.ADDR_W(ADDR_W)) executor(
         .clk(clk),.rst_n(rst_n),.clear(system_clear),
@@ -152,9 +155,9 @@ module bonsai2_command_mailbox #(parameter integer ADDR_W=40) (
             if(s_axi_bvalid&&s_axi_bready)s_axi_bvalid<=0;
             if(write_commit)begin
                 aw_full_q<=0;w_full_q<=0;s_axi_bvalid<=1;s_axi_bresp<=write_ok?2'd0:2'd2;
-                if(write_ok&&plan_write&&wstrb_q!=0)
+                if(aligned_write&&plan_write&&can_submit&&wstrb_q!=0)
                     for(b=0;b<4;b=b+1)if(wstrb_q[b])plan_registers[awaddr_q[5:2]][b*8+:8]<=wdata_q[b*8+:8];
-                if(write_ok&&staging_write&&wstrb_q!=0)
+                if(aligned_write&&staging_write&&wstrb_q!=0)
                     for(b=0;b<4;b=b+1)if(wstrb_q[b])staging[awaddr_q[6:2]][b*8+:8]<=wdata_q[b*8+:8];
             end
             if(s_axi_rvalid&&s_axi_rready)s_axi_rvalid<=0;

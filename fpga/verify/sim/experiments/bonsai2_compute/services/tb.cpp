@@ -43,8 +43,16 @@ struct Sim {
         for(unsigned i=0;i<4;++i)tick();
         require(!d.busy&&!d.done_valid,"CLEAR did not flush service");quiet();
     }
+    void awaitReady(){
+        for(unsigned i=0;i<32;++i){
+            eval();if(d.cfg_ready)return;
+            require(d.cfg_valid,"producer dropped valid before acceptance");
+            require(startMask()==0&&!d.done_valid,"child started before acceptance");quiet();tick();
+        }
+        require(false,"service did not accept held descriptor");
+    }
     void finishReject(){
-        const auto tag=d.cfg_tag;d.cfg_valid=1;eval();require(d.cfg_ready,"invalid descriptor not admitted while child ready");require(startMask()==0,"invalid descriptor started a child");quiet();tick();d.cfg_valid=0;
+        const auto tag=d.cfg_tag;d.cfg_valid=1;awaitReady();require(d.cfg_ready,"invalid descriptor not admitted while child ready");require(startMask()==0,"invalid descriptor started a child");quiet();tick();d.cfg_valid=0;
         for(unsigned i=0;i<4;++i){eval();require(d.done_valid&&d.done_tag==tag&&d.done_status==3,"held router rejection changed");require(!d.cfg_ready&&startMask()==0,"rejection released ownership early");quiet();tick();}
         d.done_ready=1;tick();d.done_ready=0;eval();require(!d.done_valid&&!d.busy,"rejection did not retire");++rejected;
     }
@@ -81,24 +89,26 @@ struct Sim {
         for(unsigned op:{10u,11u})for(bool invalid:{false,true}){
             config(op);if(invalid)d.cfg_addresses[7]=1;d.read_cmd_ready=0;d.cfg_valid=1;
             for(unsigned i=0;i<5;++i){eval();require(!d.cfg_ready&&startMask()==0&&!d.done_valid,"known command bypassed unavailable child");quiet();tick();}
-            ++stalled;d.read_cmd_ready=1;eval();require(d.cfg_ready,"selected child never became available");
+            ++stalled;d.read_cmd_ready=1;awaitReady();require(d.cfg_ready,"selected child never became available");
             if(invalid)finishReject();
             else {require(startMask()==(1u<<(op-5)),"valid descriptor did not select reader child");tick();++starts;clear();}
         }
         // Other owners must not wait on unrelated reader readiness.
         d.read_cmd_ready=0;
-        for(unsigned op:{0u,1u,2u,3u,6u,7u,8u,9u,12u}){config(op);d.cfg_valid=1;eval();require(d.cfg_ready,"unrelated reader blocked selected child");require(startMask()==(1u<<(op<=3?0:op-5)),"valid owner decode");tick();++starts;clear();}
+        for(unsigned op:{0u,1u,2u,3u,6u,7u,8u,9u,12u}){config(op);d.cfg_valid=1;awaitReady();require(d.cfg_ready,"unrelated reader blocked selected child");require(startMask()==(1u<<(op<=3?0:op-5)),"valid owner decode");tick();++starts;clear();}
         d.read_cmd_ready=1;
     }
     void hostAndCancel(){
         config(6);d.cfg_parameters[7]=1;d.cfg_valid=1;d.host_req_valid=1;
         for(unsigned i=0;i<3;++i){eval();require(!d.cfg_ready&&startMask()==0,"host arbitration bypass");tick();}
-        d.host_req_valid=0;eval();require(d.cfg_ready,"host stall did not release");d.clear=1;tick();d.clear=0;d.cfg_valid=0;
+        d.host_req_valid=0;awaitReady();require(d.cfg_ready,"host stall did not release");d.clear=1;tick();d.clear=0;d.cfg_valid=0;
         for(unsigned i=0;i<4;++i){tick();require(!d.done_valid,"CLEAR published pending rejection");quiet();}++cancelled;
-        config(6);d.cfg_parameters[7]=1;d.cfg_valid=1;tick();d.cfg_valid=0;require(d.done_valid,"missing rejection before CLEAR");clear();++cancelled;
+        config(6);d.cfg_parameters[7]=1;d.cfg_valid=1;awaitReady();tick();d.cfg_valid=0;require(d.done_valid,"missing rejection before CLEAR");clear();++cancelled;
     }
     uint64_t convert(bool backpressure){
-        config(12);d.cfg_columns=8;d.cfg_regions=4;d.cfg_valid=1;const auto tag=d.cfg_tag;eval();require(d.cfg_ready&&startMask()==128,"convert admission");const auto begin=cycles;tick();d.cfg_valid=0;
+        config(12);d.cfg_columns=8;d.cfg_regions=4;d.cfg_valid=1;const auto tag=d.cfg_tag;const auto begin=cycles;awaitReady();require(d.cfg_ready&&startMask()==128,"convert admission");tick();d.cfg_valid=0;
+        // After acceptance the producer may replace every descriptor field.
+        config(6);d.cfg_parameters[7]=0xffffffff;d.cfg_regions=0xfff;d.cfg_tag=0xdeadcafe;
         const std::array<uint32_t,8> input={0x00000000,0x3f800000,0xbf800000,0x40000000,0x38000000,0x80000000,0x3f000000,0x40800000};
         const std::array<uint32_t,4> expected={0x3c000000,0x4000bc00,0x80000200,0x44003800};
         unsigned reads=0,writes=0;bool pending=false;unsigned response_age=0;

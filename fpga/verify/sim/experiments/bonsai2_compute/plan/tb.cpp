@@ -3,10 +3,15 @@
 #include "Vbonsai2_command_mailbox___024root.h"
 #include "../command/axi_lite.h"
 #include <cstring>
+#ifndef TEST_ADDR_W
+#define TEST_ADDR_W 40
+#endif
+static_assert(TEST_ADDR_W==32||TEST_ADDR_W==40||TEST_ADDR_W==64,"unsupported plan test address width");
 struct Sim {
     Vbonsai2_command_mailbox d;
     uint64_t cycle=0,base=0x1f80,address=0;unsigned remaining=0,received=0,bursts=0;
     unsigned starts=0,finished=0,delay=0,latency=40,tag=0,quarantine=0;
+    uint32_t wanted_counts[13]={};uint64_t wanted_cycles[13]={};
     unsigned side_delay=0,side_tag=0,primary_index=0,side_index=0;
     unsigned fail_command=~0u,fail_beat=~0u,bad_last=~0u;
     unsigned overlapping=0,dual_ready=0,lease_after_primary=0;
@@ -52,7 +57,20 @@ struct Sim {
             if(parallel)require(d.group_hold&&(d.cfg_op==4||d.cfg_op==5)&&!side_live,"invalid parallel admission");
             else require(!live&&!side_live&&!d.group_hold,"sequential admission with owners");
         }
+        auto *root=d.rootp;
+        const bool metric_reset=!d.rst_n||d.system_clear||(root->bonsai2_command_mailbox__DOT__executor__DOT__start_valid&&root->bonsai2_command_mailbox__DOT__executor__DOT__start_ready);
+        if(metric_reset){std::memset(wanted_counts,0,sizeof(wanted_counts));std::memset(wanted_cycles,0,sizeof(wanted_cycles));}
+        else if(root->bonsai2_command_mailbox__DOT__executor__DOT__metric_retire){
+            const auto op=root->bonsai2_command_mailbox__DOT__executor__DOT__metric_op;
+            require(op<13,"metric op bound");++wanted_counts[op];wanted_cycles[op]+=root->bonsai2_command_mailbox__DOT__executor__DOT__metric_cycles+1;
+        }
         d.clk=1;d.eval();
+        if(root->bonsai2_command_mailbox__DOT__plan_done){
+            for(unsigned op=0;op<13;++op){
+                require(root->bonsai2_command_mailbox__DOT__executor__DOT__counts[op]==wanted_counts[op],"DONE preceded final metric count");
+                require(root->bonsai2_command_mailbox__DOT__executor__DOT__active_cycles[op]==wanted_cycles[op],"DONE preceded final metric cycles");
+            }
+        }
         if(ar){address=araddr;remaining=beats;++bursts;}
         if(r){response_valid=false;address+=16;--remaining;++received;}
         if(quarantine)--quarantine;
@@ -132,7 +150,7 @@ int main(int argc,char**argv){Verilated::commandArgs(argc,argv);unsigned cases=0
         s.stall_ar=s.stall_r=false;b.wait([&]{return b.read(0x18)==1;},"canceled read drain");require(!s.remaining&&!s.response_valid,"AXI not drained");++cases;
     }
     for(unsigned mode=0;mode<8;++mode){Sim s;Lite<Sim>b{s};s.plan={command(0)};s.expected=s.plan;configure(s,b);
-        if(mode==0)b.write(0x48,0);if(mode==1)b.write(0x48,262145);if(mode==2)b.write(0x40,1);if(mode==3)b.write(0x44,256);
+        if(mode==0)b.write(0x48,0);if(mode==1)b.write(0x48,262145);if(mode==2)b.write(0x40,1);if(mode==3){if(TEST_ADDR_W<64)b.write(0x44,uint32_t(uint64_t(1)<<(TEST_ADDR_W-32)));else{b.write(0x40,0xffffff80);b.write(0x44,0xffffffff);b.write(0x48,2);}}
         if(mode==4)b.write(0x50,512);if(mode==5)b.write(0x54,0);if(mode==6)b.write(0x54,17);if(mode==7){b.write(0x50,511);b.write(0x54,8);}
         require(b.write(0x1c,8)==0,"invalid plan descriptor accepted for check");completed(s,b,0xb1,0,0);require(!s.starts&&!s.bursts,"bad descriptor caused work");++cases;
     }
@@ -304,5 +322,72 @@ int main(int argc,char**argv){Verilated::commandArgs(argc,argv);unsigned cases=0
         for(unsigned i=0;i<3;++i)s.tick();require(s.d.rootp->bonsai2_command_mailbox__DOT__plan_status==0xb0&&s.d.rootp->bonsai2_command_mailbox__DOT__plan_failed==0,"protocol fault not published");
         s.statuses[0]=0x26;s.delay=1;s.side_delay=0;completed(s,b,0xb0,0,0);require(s.finished==2&&b.read(0x370)==1&&b.read(0x340)==1,"same-PC drain metrics");++cases;
     }
+
+    // Two attributed completions on adjacent clocks must consume/refill the
+    // single metric slot. Exercise both orders and every success/fault pairing.
+    for(unsigned order=0;order<2;++order)for(unsigned failures=0;failures<4;++failures){
+        Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2)};s.plan[0][27]=1;s.expected=s.plan;s.latency=10000;
+        s.statuses={failures&1?0x24u:0u,failures&2?0x25u:0u};configure(s,b);require(b.write(0x1c,8)==0,"adjacent metric start");
+        b.wait([&]{return s.starts==2;},"adjacent metric owners");s.delay=order?1:0;s.side_delay=order?0:1;
+        s.tick();require(s.finished==1,"first adjacent completion missing");s.tick();require(s.finished==2,"second adjacent completion missing");
+        const unsigned status=failures&1?0x24:failures&2?0x25:0;
+        completed(s,b,status,failures&1?0:failures&2?1:2,failures&1?0:failures&2?1:~0u);
+        require(b.read(0x370)==1&&b.read(0x340)==1,"adjacent metric tuple dropped");++cases;
+    }
+    // CLEAR between acceptance and deferred publication discards the slot;
+    // unreset private tuple payload must not leak into a later idle cycle.
+    for(unsigned order=0;order<2;++order){
+        Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2)};s.plan[0][27]=1;s.expected=s.plan;s.latency=10000;
+        configure(s,b);require(b.write(0x1c,8)==0,"pending metric clear start");b.wait([&]{return s.starts==2;},"pending metric owners");
+        s.delay=order?10000:0;s.side_delay=order?0:10000;s.tick();require(s.finished==1,"pending metric not accepted");
+        s.d.clear=1;s.tick();s.d.clear=0;for(unsigned j=0;j<30;++j)s.tick();
+        for(unsigned op=0;op<13;++op)require(s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__counts[op]==0&&s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__active_cycles[op]==0,"cleared metric tuple leaked");++cases;
+    }
+
+    // Preserve the public descriptor and address boundaries at every supported
+    // test width. These cases exercise the bus interface, not private registers.
+    unsigned boundary_cases=0;
+    for(unsigned position:{0u,1u,255u,256u,503u,504u,510u,511u})for(unsigned tokens:{1u,8u}){
+        if(position+tokens>512)continue;
+        Sim s;Lite<Sim>b{s};
+        for(unsigned patch=1;patch<=5;++patch){unsigned op=patch==1?10:patch==2?9:patch==3?11:patch;
+            auto r=command(op,patch);r[26]=patch;if(patch<=3)r[2]=(r[2]&~255u)|tokens;s.plan.push_back(r);
+            auto e=r;e[26]=0;
+            if(patch==1)for(unsigned i=0;i<8;++i)e[10+i]=i<tokens?77+i:0;
+            if(patch==2)e[11]=position;if(patch==3)e[10]=position;
+            if(patch>=4){uint64_t a=(uint64_t(e[19])<<32|e[18])+(uint64_t(position)<<(patch==4?8:10));e[18]=uint32_t(a);e[19]=uint32_t(a>>32);}s.expected.push_back(e);
+        }
+        configure(s,b,position,tokens);require(b.write(0x1c,8)==0,"boundary position start");completed(s,b,0,5,~0u);++boundary_cases;
+    }
+    for(unsigned position:{512u,513u,0xffffffffu}){Sim s;Lite<Sim>b{s};s.plan={command(0)};s.expected=s.plan;configure(s,b,position,1);require(b.write(0x1c,8)==0,"bad full-width position start");completed(s,b,0xb1,0,0);require(!s.starts&&!s.bursts,"truncated bad position admitted");++boundary_cases;}
+    {Sim s;Lite<Sim>b{s};s.plan={command(0)};s.expected=s.plan;configure(s,b,511,2);require(b.write(0x1c,8)==0,"bad context end start");completed(s,b,0xb1,0,0);require(!s.starts&&!s.bursts,"context end truncation admitted");++boundary_cases;}
+    for(unsigned count:{262145u,524288u,0x80040000u,0xffffffffu}){Sim s;Lite<Sim>b{s};s.plan={command(0)};s.expected=s.plan;configure(s,b);b.write(0x48,count);require(b.write(0x1c,8)==0,"bad full-width count start");completed(s,b,0xb1,0,0);require(!s.starts&&!s.bursts,"truncated bad count admitted");++boundary_cases;}
+    for(unsigned patch:{4u,5u})for(unsigned position:{0u,1u,511u}){
+        const uint64_t offset=uint64_t(position)<<(patch==4?8:10);
+        // ADDR_W=64 retains the existing modulo-64 patch arithmetic. Narrower
+        // interfaces reject original high bits as well as the offset carry.
+        const uint64_t limit=TEST_ADDR_W==64?0:uint64_t(1)<<TEST_ADDR_W;
+        std::vector<uint64_t> addresses={0,0x1000,0xffffffffULL-offset,0xfffffff0ULL-offset,UINT64_MAX-offset,UINT64_MAX};
+        if(TEST_ADDR_W<64){addresses.push_back(limit-1-offset);addresses.push_back(limit-offset);addresses.push_back(limit);addresses.push_back(limit|0x1000);}
+        for(uint64_t address:addresses){Sim s;Lite<Sim>b{s};auto r=command(patch,1);r[26]=patch;r[18]=uint32_t(address);r[19]=uint32_t(address>>32);s.plan={r};
+            const uint64_t sum=address+offset;const bool bad=TEST_ADDR_W<64&&(address>=limit||sum>=limit);
+            auto e=r;e[26]=0;e[18]=uint32_t(sum);e[19]=uint32_t(sum>>32);s.expected={e};
+            configure(s,b,position,1);require(b.write(0x1c,8)==0,"boundary address patch start");completed(s,b,bad?0xb3:0,bad?0:1,bad?0:~0u);require(s.starts==unsigned(!bad),"address boundary issued invalid command");++boundary_cases;
+        }
+    }
+    // A group at the upper record boundary checks all 19-bit PCs and the
+    // success sentinel through public commands, without injecting internal state.
+    if(TEST_ADDR_W==40){for(unsigned group_fault:{0u,0x24u}){
+        Sim s;Lite<Sim>b{s};s.base=0x2000;s.latency=0;const unsigned count=262144;
+        s.plan.reserve(count);for(unsigned i=0;i<count-3;++i)s.plan.push_back(command(0,i+1));
+        auto g=command(7,count-2);g[27]=2;s.plan.push_back(g);s.plan.push_back(command(4,count-1));s.plan.push_back(command(5,count));s.expected=s.plan;
+        if(group_fault)s.fail_command=count-1;
+        configure(s,b,511,1);require(b.write(0x1c,8)==0,"maximum plan count start");
+        b.wait([&]{return b.read(0x18)&4;},"maximum plan completion",20000000);
+        completed(s,b,group_fault,group_fault?count-1:count,group_fault?count-1:~0u);
+        require(s.starts==count&&s.finished==count,"maximum plan command count");
+        require(b.read(0x300)==count-3&&b.read(0x370)==1&&b.read(0x340)==1&&b.read(0x350)==1,"maximum plan metrics");++boundary_cases;
+    }}
+    std::printf("PASS bounded widths ADDR_W=%u boundary_cases=%u original_cases=%u\n",TEST_ADDR_W,boundary_cases,cases);
     std::printf("PASS resident plan: %u success/fault/cancel cases; finite substitutions,4K bursts,held results,owner drain,bounded GDN/DMA overlap\n",cases);
 }

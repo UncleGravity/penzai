@@ -31,7 +31,12 @@ module bonsai2_gdn_stream_service (
     reg [8:0] beat;
     reg half;
     reg [9:0] input_count,output_count,encoded_count;
-    (* ram_style="distributed" *) reg [127:0] encoded[0:255];
+    // Phase-separated encoded-state storage: each codec result writes one
+    // 64-bit bank; both banks synchronously read the next 128-bit write slot.
+    // Ownership/valid bits fence the unreset RAM outputs after cancellation.
+    (* ram_style="block" *) reg [63:0] encoded_lo[0:255];
+    (* ram_style="block" *) reg [63:0] encoded_hi[0:255];
+    reg [63:0] encoded_lo_q,encoded_hi_q;
     reg [127:0] write_data;
     reg write_valid,write_last;
     wire enabled=rst_n&&!clear;
@@ -83,7 +88,7 @@ module bonsai2_gdn_stream_service (
     wire [8:0] span_beats=stream_cfg_bytes[12:4];
     assign stream_wvalid=enabled&&state==WRITE&&write_valid;
     assign stream_wlast=write_last;
-    assign stream_wdata=write_data;
+    assign stream_wdata=phase==STATE_OUT?{encoded_hi_q,encoded_lo_q}:write_data;
     assign stream_done_ready=enabled&&(state==WAIT_READ||state==WAIT_WRITE||state==DRAIN);
     wire span_done=stream_done_valid&&stream_done_ready;
     wire span_error=stream_done_valid&&(stream_done_status!=0||stream_done_tag!=done_tag||stream_done_bytes!=stream_cfg_bytes);
@@ -124,6 +129,21 @@ module bonsai2_gdn_stream_service (
     wire read_bad=read_fire&&stream_rlast!=(beat+1'b1==span_beats);
     wire tile_bad=tile_done&&(tile_status!=0||tile_tag!=done_tag);
     wire [63:0] packed_codec={codec_data[111:96],codec_data[79:64],codec_data[47:32],codec_data[15:0]};
+    wire encoded_write=enabled&&state==OUTPUT&&codec_output_fire;
+    wire encoded_read=enabled&&state==WRITE&&phase==STATE_OUT&&
+        (!write_valid||stream_wready)&&beat<span_beats;
+    // This is the same slot-fill edge used by write_valid/write_last below;
+    // the existing empty-slot cycle supplies the first word without a bubble.
+    // Encoding finishes before STATE_OUT, so active reads never collide with
+    // writes. Separate bank enables avoid read/modify/write memory inference.
+    always @(posedge clk)begin
+        if(encoded_write&&!encoded_count[0])encoded_lo[encoded_count[8:1]]<=packed_codec;
+        if(encoded_read)encoded_lo_q<=encoded_lo[beat[7:0]];
+    end
+    always @(posedge clk)begin
+        if(encoded_write&&encoded_count[0])encoded_hi[encoded_count[8:1]]<=packed_codec;
+        if(encoded_read)encoded_hi_q<=encoded_hi[beat[7:0]];
+    end
     // Payload captures are private until the control machine authorizes the
     // write spans. Do not route tag/numeric/framing checks through every wide
     // payload enable: an error still enters DRAIN on this same edge, so these
@@ -138,12 +158,10 @@ module bonsai2_gdn_stream_service (
                 if(phase==BETA)beta<=stream_rdata[head[1:0]*32+:32];
                 if(phase==VALUES)values[beat[1:0]*128+:128]<=stream_rdata;
             end
-            if(state==OUTPUT&&codec_output_fire)
-                encoded[encoded_count[8:1]][encoded_count[0]*64+:64]<=packed_codec;
             if(state==WAIT_TILE&&tile_done)attention<=tile_attention;
             if(state==CONFIG&&stream_cfg_ready)write_last<=0;
             if(state==WRITE&&(!write_valid||stream_wready)&&beat<span_beats)begin
-                write_data<=phase==STATE_OUT?encoded[beat[7:0]]:attention[beat[1:0]*128+:128];
+                if(phase==ATTENTION)write_data<=attention[beat[1:0]*128+:128];
                 write_last<=beat+1'b1==span_beats;
             end
         end

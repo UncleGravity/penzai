@@ -48,17 +48,15 @@ module fmul #(
     reg signed [9:0] exp_pre_i;
     reg [SIG_W-1:0]  mant_a_i, mant_b_i;
     always @(posedge clk) begin
-        if (!rst_n) begin
-            valid_i <= 1'b0; zero_i <= 1'b0; sign_i <= 1'b0; exp_pre_i <= 10'sd0;
-            mant_a_i <= 0; mant_b_i <= 0;
-        end else begin
-            valid_i   <= valid_in;
-            zero_i    <= is_zero;
-            sign_i    <= sr;
-            exp_pre_i <= er_pre;
-            mant_a_i  <= {1'b1, ma};
-            mant_b_i  <= {1'b1, mb};
-        end
+        if (!rst_n) valid_i <= 1'b0;
+        else valid_i <= valid_in;
+    end
+    always @(posedge clk) begin
+        zero_i    <= is_zero;
+        sign_i    <= sr;
+        exp_pre_i <= er_pre;
+        mant_a_i  <= {1'b1, ma};
+        mant_b_i  <= {1'b1, mb};
     end
 
     // ---- product stage (DSP) + optional MUL_PIPE cascade-split registers ----
@@ -73,23 +71,23 @@ module fmul #(
     integer p;
     always @(posedge clk) begin
         if (!rst_n) begin
-            for (p = 0; p <= MUL_PIPE; p = p + 1) begin
-                prod_sr[p] <= 0; valid_sr[p] <= 1'b0; zero_sr[p] <= 1'b0;
-                sign_sr[p] <= 1'b0; exp_sr[p] <= 10'sd0;
-            end
+            for (p = 0; p <= MUL_PIPE; p = p + 1) valid_sr[p] <= 1'b0;
         end else begin
-            prod_sr[0]  <= mant_a_i * mant_b_i;
             valid_sr[0] <= valid_i;
-            zero_sr[0]  <= zero_i;
-            sign_sr[0]  <= sign_i;
-            exp_sr[0]   <= exp_pre_i;
-            for (p = 1; p <= MUL_PIPE; p = p + 1) begin
-                prod_sr[p]  <= prod_sr[p-1];
-                valid_sr[p] <= valid_sr[p-1];
-                zero_sr[p]  <= zero_sr[p-1];
-                sign_sr[p]  <= sign_sr[p-1];
-                exp_sr[p]   <= exp_sr[p-1];
-            end
+            for (p = 1; p <= MUL_PIPE; p = p + 1) valid_sr[p] <= valid_sr[p-1];
+        end
+    end
+    integer d;
+    always @(posedge clk) begin
+        prod_sr[0] <= mant_a_i * mant_b_i;
+        zero_sr[0] <= zero_i;
+        sign_sr[0] <= sign_i;
+        exp_sr[0] <= exp_pre_i;
+        for (d = 1; d <= MUL_PIPE; d = d + 1) begin
+            prod_sr[d] <= prod_sr[d-1];
+            zero_sr[d] <= zero_sr[d-1];
+            sign_sr[d] <= sign_sr[d-1];
+            exp_sr[d] <= exp_sr[d-1];
         end
     end
     // tail of the multiply pipeline feeds the (unchanged) normalize.
@@ -111,13 +109,21 @@ module fmul #(
         overflow_s0  ? {sign_s0, 8'hFE, {MANT_W{1'b1}}} :
                        {sign_s0, exp_s0[7:0], mant_s0};
 
+    // Keep the public reset behavior without resetting the private DSP/data
+    // pipeline. The marker follows the same number of private register stages.
+    reg [MUL_PIPE+1:0] payload_ready;
+    always @(posedge clk) begin
+        if (!rst_n) payload_ready <= 0;
+        else payload_ready <= {payload_ready[MUL_PIPE:0], 1'b1};
+    end
+
     always @(posedge clk) begin
         if (!rst_n) begin
             valid_out <= 1'b0;
             out       <= 0;
         end else begin
             valid_out <= valid_s0;
-            out       <= out_comb_s0;
+            out       <= payload_ready[MUL_PIPE+1] ? out_comb_s0 : 0;
         end
     end
 endmodule

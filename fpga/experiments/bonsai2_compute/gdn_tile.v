@@ -56,7 +56,7 @@ module bonsai2_gdn_tile #(
     reg [2:0] row_delay;
     reg rows_started;
     reg row_prefetched;
-    reg [LANES*32-1:0] row_prefetch;
+    wire [LANES*32-1:0] row_prefetch;
     reg [31:0] key_prefetch,query_prefetch;
     reg [3:0] emit_row;
     reg [4:0] emit_beat;
@@ -81,13 +81,14 @@ module bonsai2_gdn_tile #(
     reg mul_context_pipe [0:3];
     reg add_context_pipe [0:4];
     reg [3:0] inflight;
-    reg [127:0] emit_q;
-    // Full-width writes into four scalar banks make the physical memory
-    // organization explicit. A variable 32-bit part-select write into a 128-bit
-    // word prevents Vivado from inferring RAM and expands the tile into flops
-    // and feedback muxes. Bank k%4/address k/4 preserves the stream layout and
-    // the existing asynchronous-read/registered-capture timing exactly.
-    wire [127:0] row_read [0:ROWS-1];
+    // Context is an address bit rather than a separate physical memory.
+    // Each lane has four scalar banks: full stream loads write all banks;
+    // arithmetic writes one bank. Registered RAM reads occupy the existing
+    // prefetch/EMIT_READ edge, so ordered issue and output cadence are unchanged.
+    localparam integer LANE_W=$clog2(LANES);
+    localparam integer STATE_ADDR_W=CONTEXTS==2?6:5;
+    wire [127:0] lane_read [0:LANES-1];
+    wire [127:0] emit_q=lane_read[emit_row[LANE_W-1:0]];
     (* ram_style="distributed" *) reg [127:0] queries [0:31];
     (* ram_style="distributed" *) reg [127:0] keys [0:31];
     wire enabled=rst_n && !clear;
@@ -179,25 +180,35 @@ module bonsai2_gdn_tile #(
     wire store_update=enabled && !arithmetic_fault_q && add_return && add_kind_pipe[4]==UPDATE_ADD;
     wire [6:0] write_key=store_decay?mul_key_pipe[3]:add_key_pipe[4];
     wire write_context=store_decay?mul_context_pipe[3]:add_context_pipe[4];
-    wire [4:0] row_read_address=state==EMIT_READ?emit_beat:key[6:2];
-    wire [4:0] row_write_address=load_state?load_index[4:0]:write_key[6:2];
-    genvar row,bank;
-    generate for(row=0;row<ROWS;row=row+1)begin:state_rows
+    wire state_read=enabled && !arithmetic_fault_q && (prefetch_row || state==EMIT_READ);
+    wire read_context=state==EMIT_READ?(CONTEXTS==2 && emit_row[LANE_W]):row_context;
+    wire load_context=CONTEXTS==2 && load_row[LANE_W];
+    wire [5:0] state_read_address_full={read_context,state==EMIT_READ?emit_beat:key[6:2]};
+    wire [5:0] state_write_address_full={load_state?load_context:write_context,
+        load_state?load_index[4:0]:write_key[6:2]};
+    wire [STATE_ADDR_W-1:0] state_read_address=state_read_address_full[STATE_ADDR_W-1:0];
+    wire [STATE_ADDR_W-1:0] state_write_address=state_write_address_full[STATE_ADDR_W-1:0];
+    genvar state_lane,bank;
+    generate for(state_lane=0;state_lane<LANES;state_lane=state_lane+1)begin:state_lanes
+        localparam [LANE_W-1:0] LANE_INDEX=state_lane[LANE_W-1:0];
         for(bank=0;bank<4;bank=bank+1)begin:scalar_banks
-            localparam [3:0] ROW_INDEX=row[3:0];
-            localparam ROW_CONTEXT=row>=LANES;
             localparam [1:0] BANK_INDEX=bank[1:0];
-            (* ram_style="distributed" *) reg [31:0] words[0:31];
-            wire load_bank=load_state && load_row==ROW_INDEX;
-            wire update_bank=(store_decay || store_update) && write_context==ROW_CONTEXT && write_key[1:0]==BANK_INDEX;
+            (* ram_style="block" *) reg [31:0] words[0:32*CONTEXTS-1];
+            reg [31:0] read_q;
+            wire load_bank=load_state && load_row[LANE_W-1:0]==LANE_INDEX;
+            wire update_bank=(store_decay || store_update) && write_key[1:0]==BANK_INDEX;
             wire [31:0] write_data=load_bank?input_data[bank*32+:32]:
-                store_decay?product[(row%LANES)*32+:32]:sum[(row%LANES)*32+:32];
-            // No reset on payload RAM. A valid command must overwrite every
-            // word before computation; clear cancels ownership and publication.
-            always @(posedge clk)
-                if(load_bank || update_bank)words[row_write_address]<=write_data;
-            assign row_read[row][bank*32+:32]=words[row_read_address];
+                store_decay?product[state_lane*32+:32]:sum[state_lane*32+:32];
+            // Explicit common-clock READ_FIRST behavior. Neither payload nor
+            // RAM output is reset; LOAD overwrites every word before use and
+            // ownership fences suppress publication after CLEAR or a fault.
+            always @(posedge clk)begin
+                if(load_bank || update_bank)words[state_write_address]<=write_data;
+                if(state_read)read_q<=words[state_read_address];
+            end
+            assign lane_read[state_lane][bank*32+:32]=read_q;
         end
+        assign row_prefetch[state_lane*32+:32]=lane_read[state_lane][key[1:0]*32+:32];
     end endgenerate
     assign cfg_ready=enabled && state==IDLE;
     assign busy=state!=IDLE;
@@ -214,7 +225,7 @@ module bonsai2_gdn_tile #(
             state<=IDLE;load_index<=0;key<=0;row_context<=0;row_delay<=0;rows_started<=0;row_prefetched<=0;emit_row<=0;emit_beat<=0;
             decay_q<=0;beta_q<=0;scale_q<=0;values_q<=0;
             for(c=0;c<CONTEXTS;c=c+1)begin k_q[c]<=0;query_context[c][0]<=0;query_context[c][1]<=0;row_q[c]<=0;prediction[c]<=0;delta[c]<=0;answer[c]<=0;end
-            mul_a<=0;mul_b<=0;add_a<=0;add_b<=0;emit_q<=0;
+            mul_a<=0;mul_b<=0;add_a<=0;add_b<=0;
             mul_issue<=0;add_issue<=0;arithmetic_fault_q<=0;mul_kind<=DECAY;add_kind<=PREDICT_ADD;mul_key<=0;add_key<=0;mul_context<=0;add_context<=0;inflight<=0;
             for(p=0;p<4;p=p+1)begin mul_kind_pipe[p]<=DECAY;mul_key_pipe[p]<=0;mul_context_pipe[p]<=0;end
             for(p=0;p<5;p=p+1)begin add_kind_pipe[p]<=PREDICT_ADD;add_key_pipe[p]<=0;add_context_pipe[p]<=0;end
@@ -224,8 +235,6 @@ module bonsai2_gdn_tile #(
             if(prefetch_row)begin
                 key_prefetch<=keys[key[6:2]][key[1:0]*32+:32];
                 query_prefetch<=queries[key[6:2]][key[1:0]*32+:32];
-                for(i=0;i<LANES;i=i+1)
-                    row_prefetch[i*32+:32]<=row_read[row_context*LANES+i][key[1:0]*32+:32];
                 row_prefetched<=1;
             end
             if(read_row)row_prefetched<=0;
@@ -343,7 +352,7 @@ module bonsai2_gdn_tile #(
                             endcase
                         end
                 end
-                EMIT_READ:begin emit_q<=row_read[emit_row[$clog2(ROWS)-1:0]];state<=EMIT;end
+                EMIT_READ:begin state<=EMIT;end
                 EMIT:if(output_ready)begin
                     if(output_last)state<=DONE;
                     else begin

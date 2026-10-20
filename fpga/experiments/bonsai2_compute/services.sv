@@ -9,7 +9,7 @@
 // until consumed; no child can lend its scratch response to the next command.
 module bonsai2_services #(parameter NATIVE_Q8 = 0, parameter LOCAL_STREAM=0) (
     input wire clk,rst_n,clear,
-    input wire cfg_valid,output wire cfg_ready,
+    input wire cfg_valid,output wire cfg_ready,output wire cfg_available,
     input wire [7:0] cfg_op,input wire [31:0] cfg_tag,
     input wire [3:0] cfg_tokens,input wire [15:0] cfg_columns,input wire cfg_l2,
     input wire [31:0] cfg_epsilon,
@@ -52,8 +52,9 @@ module bonsai2_services #(parameter NATIVE_Q8 = 0, parameter LOCAL_STREAM=0) (
     input wire q8_rd_rsp_valid, output wire q8_rd_rsp_ready,
     input wire [1087:0] q8_rd_rsp_data
 );
-    localparam [1:0] IDLE=0,ACTIVE=1,REJECT=2;
+    localparam [1:0] IDLE=0,ACTIVE=1,REJECT=2,CHECKED=3;
     reg [1:0] state;reg [2:0] owner;
+    reg checked_ok,checked_known;
     reg [31:0] rejected_tag;
     wire enabled=rst_n && !clear;
     wire core_op=cfg_op<=3;
@@ -86,10 +87,14 @@ module bonsai2_services #(parameter NATIVE_Q8 = 0, parameter LOCAL_STREAM=0) (
     wire core_host_ready,core_host_response;
     wire idle_host=enabled && state==IDLE && !(|child_busy[7:1]);
     wire [2:0] memory_owner=state==ACTIVE?owner:3'd0;
-    // Availability must not depend on the wide descriptor checks: those only
-    // select child admission versus rejection after this handshake. Unknown
-    // opcodes reject directly, without waiting on their truncated owner alias.
-    assign cfg_ready=idle_host && !host_req_valid && !child_busy[0] && (!known_op || ready[proposed_owner]);
+    // Availability and acceptance are separate. The upstream producer holds
+    // valid and its descriptor until ready. During that wait we register only
+    // the validation verdict; the selected child captures the held descriptor
+    // on the eventual handshake. No duplicate descriptor storage is needed.
+    // Host ownership wins before checking starts. CHECKED then reserves the
+    // router until acceptance or CLEAR. Unknown opcodes do not await a child.
+    assign cfg_available=idle_host && !host_req_valid && !child_busy[0];
+    assign cfg_ready=enabled && state==CHECKED && (!checked_known || ready[owner]);
     assign busy=state!=IDLE || (|child_busy);
     assign done_valid=enabled && (state==REJECT || (state==ACTIVE && finish[owner]));
     assign done_tag=state==REJECT?rejected_tag:tag[owner];
@@ -101,17 +106,19 @@ module bonsai2_services #(parameter NATIVE_Q8 = 0, parameter LOCAL_STREAM=0) (
     assign mem_rsp_ready=enabled && state!=REJECT && response_ready[memory_owner];
     genvar i;
     generate for(i=0;i<8;i=i+1)begin:ownership
-        assign start[i]=cfg_valid && cfg_ready && descriptor_ok && proposed_owner==i;
+        assign start[i]=cfg_valid && cfg_ready && checked_ok && owner==i;
         assign finish_ready[i]=enabled && state==ACTIVE && owner==i && done_ready;
         assign request_ready[i]=enabled && state!=REJECT && memory_owner==i && mem_req_ready;
         assign response[i]=enabled && state!=REJECT && memory_owner==i && mem_rsp_valid;
     end endgenerate
     always @(posedge clk)begin
-        if(!rst_n || clear)begin state<=IDLE;owner<=0;rejected_tag<=0;end
+        if(!rst_n || clear)begin state<=IDLE;owner<=0;rejected_tag<=0;checked_ok<=0;checked_known<=0;end
         else case(state)
-            IDLE:if(cfg_valid && cfg_ready)begin
-                owner<=proposed_owner;rejected_tag<=cfg_tag;state<=descriptor_ok?ACTIVE:REJECT;
+            IDLE:if(cfg_valid && cfg_available)begin
+                owner<=proposed_owner;rejected_tag<=cfg_tag;
+                checked_ok<=descriptor_ok;checked_known<=known_op;state<=CHECKED;
             end
+            CHECKED:if(cfg_valid && cfg_ready)state<=checked_ok?ACTIVE:REJECT;
             ACTIVE:if(done_valid && done_ready)state<=IDLE;
             REJECT:if(done_ready)state<=IDLE;
             default:state<=IDLE;

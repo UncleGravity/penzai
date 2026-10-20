@@ -44,23 +44,20 @@ module fadd #(
     reg [SIG_W-1:0]  mant_big_s0, mant_small_s0;
     reg              sign_big_s0, sign_small_s0;
     always @(posedge clk) begin
-        if (!rst_n) begin
-            valid_s0 <= 1'b0; a_s0 <= 0; b_s0 <= 0; a_zero_s0 <= 1'b0; b_zero_s0 <= 1'b0;
-            exp_big_s0 <= 0; exp_diff_s0 <= 0; mant_big_s0 <= 0; mant_small_s0 <= 0;
-            sign_big_s0 <= 1'b0; sign_small_s0 <= 1'b0;
-        end else begin
-            valid_s0      <= valid_in;
-            a_s0          <= a;
-            b_s0          <= b;
-            a_zero_s0     <= (ea == 8'd0);
-            b_zero_s0     <= (eb == 8'd0);
-            exp_big_s0    <= a_ge_b ? ea : eb;
-            exp_diff_s0   <= a_ge_b ? (ea - eb) : (eb - ea);
-            mant_big_s0   <= a_ge_b ? {1'b1, ma} : {1'b1, mb};
-            mant_small_s0 <= a_ge_b ? {1'b1, mb} : {1'b1, ma};
-            sign_big_s0   <= a_ge_b ? sa : sb;
-            sign_small_s0 <= a_ge_b ? sb : sa;
-        end
+        if (!rst_n) valid_s0 <= 1'b0;
+        else valid_s0 <= valid_in;
+    end
+    always @(posedge clk) begin
+        a_s0          <= a;
+        b_s0          <= b;
+        a_zero_s0     <= (ea == 8'd0);
+        b_zero_s0     <= (eb == 8'd0);
+        exp_big_s0    <= a_ge_b ? ea : eb;
+        exp_diff_s0   <= a_ge_b ? (ea - eb) : (eb - ea);
+        mant_big_s0   <= a_ge_b ? {1'b1, ma} : {1'b1, mb};
+        mant_small_s0 <= a_ge_b ? {1'b1, mb} : {1'b1, ma};
+        sign_big_s0   <= a_ge_b ? sa : sb;
+        sign_small_s0 <= a_ge_b ? sb : sa;
     end
 
     // ---- stage 1: align the smaller mantissa ----
@@ -74,22 +71,19 @@ module fadd #(
     reg [SIG_W-1:0]  mant_big_s1, mant_small_aligned_s1;
     reg              sign_big_s1, sign_small_s1;
     always @(posedge clk) begin
-        if (!rst_n) begin
-            valid_s1 <= 1'b0; a_s1 <= 0; b_s1 <= 0; a_zero_s1 <= 1'b0; b_zero_s1 <= 1'b0;
-            exp_big_s1 <= 0; mant_big_s1 <= 0; mant_small_aligned_s1 <= 0;
-            sign_big_s1 <= 1'b0; sign_small_s1 <= 1'b0;
-        end else begin
-            valid_s1              <= valid_s0;
-            a_s1                  <= a_s0;
-            b_s1                  <= b_s0;
-            a_zero_s1             <= a_zero_s0;
-            b_zero_s1             <= b_zero_s0;
-            exp_big_s1            <= exp_big_s0;
-            mant_big_s1           <= mant_big_s0;
-            mant_small_aligned_s1 <= mant_small_aligned_s0;
-            sign_big_s1           <= sign_big_s0;
-            sign_small_s1         <= sign_small_s0;
-        end
+        if (!rst_n) valid_s1 <= 1'b0;
+        else valid_s1 <= valid_s0;
+    end
+    always @(posedge clk) begin
+        a_s1                  <= a_s0;
+        b_s1                  <= b_s0;
+        a_zero_s1             <= a_zero_s0;
+        b_zero_s1             <= b_zero_s0;
+        exp_big_s1            <= exp_big_s0;
+        mant_big_s1           <= mant_big_s0;
+        mant_small_aligned_s1 <= mant_small_aligned_s0;
+        sign_big_s1           <= sign_big_s0;
+        sign_small_s1         <= sign_small_s0;
     end
 
     // ---- stage 2: resolve magnitude tie, add/subtract ----
@@ -108,19 +102,17 @@ module fadd #(
     reg [7:0]        exp_big_s2;
     reg [SUM_W-1:0]  mant_sum_s2;
     always @(posedge clk) begin
-        if (!rst_n) begin
-            valid_s2 <= 1'b0; a_s2 <= 0; b_s2 <= 0; a_zero_s2 <= 1'b0; b_zero_s2 <= 1'b0;
-            result_sign_s2 <= 1'b0; exp_big_s2 <= 0; mant_sum_s2 <= 0;
-        end else begin
-            valid_s2       <= valid_s1;
-            a_s2           <= a_s1;
-            b_s2           <= b_s1;
-            a_zero_s2      <= a_zero_s1;
-            b_zero_s2      <= b_zero_s1;
-            result_sign_s2 <= result_sign_s1;
-            exp_big_s2     <= exp_big_s1;
-            mant_sum_s2    <= mant_sum_s1;
-        end
+        if (!rst_n) valid_s2 <= 1'b0;
+        else valid_s2 <= valid_s1;
+    end
+    always @(posedge clk) begin
+        a_s2           <= a_s1;
+        b_s2           <= b_s1;
+        a_zero_s2      <= a_zero_s1;
+        b_zero_s2      <= b_zero_s1;
+        result_sign_s2 <= result_sign_s1;
+        exp_big_s2     <= exp_big_s1;
+        mant_sum_s2    <= mant_sum_s1;
     end
 
     // ---- stage 3: leading-one detect (index of the highest set bit of mant_sum) ----
@@ -171,26 +163,22 @@ module fadd #(
     reg [7:0]        exp_out_s3;
     reg              underflow_s3, overflow_s3;
     always @(posedge clk) begin
-        if (!rst_n) begin
-            valid_s3 <= 1'b0; a_s3 <= 0; b_s3 <= 0; a_zero_s3 <= 1'b0; b_zero_s3 <= 1'b0;
-            result_sign_s3 <= 1'b0; mant_sum_s3 <= 0; shift_right_s3 <= 1'b0;
-            right_amount_s3 <= 0; left_amount_s3 <= 0; exp_out_s3 <= 0;
-            underflow_s3 <= 1'b0; overflow_s3 <= 1'b0;
-        end else begin
-            valid_s3        <= valid_s2;
-            a_s3            <= a_s2;
-            b_s3            <= b_s2;
-            a_zero_s3       <= a_zero_s2;
-            b_zero_s3       <= b_zero_s2;
-            result_sign_s3  <= result_sign_s2;
-            mant_sum_s3     <= mant_sum_s2;
-            shift_right_s3  <= shift_right_s2;
-            right_amount_s3 <= right_amount_s2;
-            left_amount_s3  <= left_amount_s2;
-            exp_out_s3      <= exp_signed_s2[7:0];
-            underflow_s3    <= underflow_s2;
-            overflow_s3     <= overflow_s2;
-        end
+        if (!rst_n) valid_s3 <= 1'b0;
+        else valid_s3 <= valid_s2;
+    end
+    always @(posedge clk) begin
+        a_s3            <= a_s2;
+        b_s3            <= b_s2;
+        a_zero_s3       <= a_zero_s2;
+        b_zero_s3       <= b_zero_s2;
+        result_sign_s3  <= result_sign_s2;
+        mant_sum_s3     <= mant_sum_s2;
+        shift_right_s3  <= shift_right_s2;
+        right_amount_s3 <= right_amount_s2;
+        left_amount_s3  <= left_amount_s2;
+        exp_out_s3      <= exp_signed_s2[7:0];
+        underflow_s3    <= underflow_s2;
+        overflow_s3     <= overflow_s2;
     end
 
     // ---- stage 4: barrel-shift the sum into place + assemble (controls precomputed) ----
@@ -203,13 +191,22 @@ module fadd #(
         : overflow_s3  ? {result_sign_s3, 8'hFE, {MANT_W{1'b1}}}
                        : {result_sign_s3, exp_out_s3, mant_norm_s3[MANT_W-1:0]};
 
+    // Private arithmetic data runs continuously without a reset network.
+    // The reset-fill marker preserves the old zero output until every private
+    // stage contains post-reset data, including cycles with valid_out low.
+    reg [3:0] payload_ready;
+    always @(posedge clk) begin
+        if (!rst_n) payload_ready <= 0;
+        else payload_ready <= {payload_ready[2:0], 1'b1};
+    end
+
     always @(posedge clk) begin
         if (!rst_n) begin
             valid_out <= 1'b0;
             out       <= 0;
         end else begin
             valid_out <= valid_s3;
-            out       <= out_comb_s3;
+            out       <= payload_ready[3] ? out_comb_s3 : 0;
         end
     end
 endmodule

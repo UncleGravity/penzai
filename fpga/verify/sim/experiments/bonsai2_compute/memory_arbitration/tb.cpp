@@ -97,10 +97,67 @@ struct Bench {
         // stream work plus a pending raw request, without a stale response.
         queue_raw();tick();d.req_valid=0;cfg(0);cancel();raw();
         cfg(0);tick();d.stream_cfg_valid=0;before=raw_count;queue_raw();check(!d.req_ready,"raw passed active stream");cancel();check(raw_count==before,"pending raw accepted during clear");raw();
-        // Native Q8 ownership still rejects raw Q8 access, while Query access
-        // remains immediately available when no local descriptor is pending.
-        d.native_q8_owner=1;queue_raw();d.req_control|=uint64_t(1)<<59;d.eval();check(!d.req_ready,"raw Q8 bypassed native owner");
-        d.req_valid=0;raw();d.native_q8_owner=0;++checks;
+        // Admission captures a raw Q8 descriptor even while the native reader
+        // owns the bank. Capture is not execution: the request keeps its slot,
+        // cannot respond or admit a stream, and waits for native ownership to end.
+        // Query traffic remains immediately available before that slot is taken.
+        raw(true,2);d.native_q8_owner=1;raw();
+        before=raw_count;tag=queue_raw(false,2);check(d.req_ready,"raw Q8 descriptor not captured");
+        tick();d.req_valid=0;d.req_control=UINT64_MAX;
+        check(raw_count==before+1,"raw Q8 capture count");cfg(0);
+        for(unsigned n=0;n<6;++n){
+            check(!d.req_ready&&!d.rsp_valid&&!d.stream_cfg_ready&&!d.stream_busy,"queued Q8 lost ownership or executed early");tick();
+        }
+        // The expanded native suite also checks bank canaries via live native
+        // reads for both queued reads/writes, malformed payloads, and CLEAR.
+        d.native_q8_owner=0;response(tag);d.eval();
+        check(d.stream_cfg_ready&1,"stream did not resume after queued Q8 response");
+        tick();d.stream_cfg_valid=0;finish(0);++checks;
     }
 };
-int main(int argc,char**argv){Verilated::commandArgs(argc,argv);try{Bench b;b.run();std::printf("{\"status\":\"PASS\",\"local_stream\":%d,\"arbitration_cases\":%u,\"raw_accepts\":%u,\"stream_accepts\":%u,\"cycles\":%u}\n",LOCAL_STREAM,b.checks,b.raw_count,b.cfg_count[0]+b.cfg_count[1],b.cycles);return 0;}catch(const std::exception&e){std::fprintf(stderr,"MEMORY ARBITRATION FAIL: %s\n",e.what());return 1;}}
+struct NativeBench:Bench {
+ using Lane=std::array<uint32_t,9>;using Quad=std::array<Lane,4>;unsigned native_cases=0;
+ Lane payload(unsigned seed){Lane x{};for(unsigned i=0;i<9;++i)x[i]=0x65a10000u^(seed*0x10231u)^(i*0x101u);x[8]&=0xffff;return x;}
+ uint32_t queue_q8(bool write,unsigned wave,unsigned block,unsigned lane,const Lane&data){
+  uint32_t tag=++next_tag;d.req_control=(uint64_t(write)<<60)|(uint64_t(2+(block>>8))<<58)|(uint64_t((block>>6)&3)<<61)|(uint64_t(wave)<<57)|(uint64_t(lane)<<55)|(uint64_t(block&63)<<49)|tag;
+  for(unsigned i=0;i<9;++i)d.req_data[i]=data[i];d.req_valid=1;d.eval();return tag;
+ }
+ void poison(){d.req_valid=0;d.req_control=UINT64_MAX;for(unsigned i=0;i<9;++i)d.req_data[i]=i==8?0xffff:0xdeadbeef;d.eval();}
+ void take(uint32_t tag,const Lane&expected,unsigned status=0){
+  for(unsigned n=0;!d.rsp_valid;++n){check(n<100,"deferred Q8 timeout");tick();}
+  for(unsigned hold=0;hold<4;++hold){check(d.rsp_valid&&d.rsp_tag==tag&&d.rsp_status==status,"held Q8 identity/status");for(unsigned i=0;i<9;++i)check(d.rsp_data[i]==expected[i],"held Q8 payload");tick();}
+  d.rsp_ready=1;tick();d.rsp_ready=0;
+ }
+ void q8(bool write,unsigned wave,unsigned block,unsigned lane,const Lane&data,const Lane&expected){uint32_t tag=queue_q8(write,wave,block,lane,data);check(d.req_ready,"idle Q8 extra latency");tick();poison();take(tag,expected);tick();}
+ void native_read(unsigned wave,unsigned block,const Quad&expected){
+  check(d.native_q8_owner,"missing native owner");d.q8_rd_req_wave=wave;d.q8_rd_req_addr=block;d.q8_rd_req_valid=1;d.q8_rd_rsp_ready=0;
+  for(unsigned n=0;;++n){check(n<100,"native read blocked by reserved raw");d.eval();bool fire=d.q8_rd_req_ready;tick();if(fire)break;}d.q8_rd_req_valid=0;
+  for(unsigned n=0;!d.q8_rd_rsp_valid;++n){check(n<100,"native response timeout");tick();}
+  for(unsigned hold=0;hold<4;++hold){check(d.q8_rd_rsp_valid,"held native response lost");for(unsigned l=0;l<4;++l)for(unsigned bit=0;bit<272;++bit){unsigned a=l*272+bit;check(((d.q8_rd_rsp_data[a/32]>>(a%32))&1)==((expected[l][bit/32]>>(bit%32))&1),"queued raw corrupted native data");}tick();}
+  d.q8_rd_rsp_ready=1;tick();d.q8_rd_rsp_ready=0;d.eval();
+ }
+ void deferred(unsigned wave,unsigned block,unsigned lane,bool write,Quad&expected){
+  Lane zero{},next=payload(100+wave*100+block+lane);d.native_q8_owner=1;unsigned before=raw_count;uint32_t tag=queue_q8(write,wave,block,lane,write?next:zero);
+  check(d.req_ready,"conflict descriptor not accepted");tick();poison();check(raw_count==before+1,"capture count");
+  native_read(wave,block,expected);for(unsigned n=0;n<5;++n){check(!d.rsp_valid,"Q8 work before native release");tick();}
+  if(LOCAL_STREAM){cfg(0);for(unsigned n=0;n<4;++n){check(!d.stream_cfg_ready&&!d.stream_busy,"span stole raw reservation");tick();}}
+  d.native_q8_owner=0;d.eval();
+  take(tag,write?zero:expected[lane]);if(LOCAL_STREAM){check(d.stream_cfg_ready&1,"span did not resume after response");tick();d.stream_cfg_valid=0;finish(0);}
+  if(write)expected[lane]=next;d.native_q8_owner=1;native_read(wave,block,expected);d.native_q8_owner=0;++native_cases;
+ }
+ void test(){
+  Lane zero{};run();
+  for(unsigned owner:{0u,1u})for(unsigned region:{0u,1u})for(bool write:{false,true}){d.native_q8_owner=owner;unsigned start=cycles;raw(write,region);std::printf("{\"normal_raw_latency\":true,\"native_owner\":%u,\"region\":%u,\"write\":%u,\"cycles\":%u}\n",owner,region,unsigned(write),cycles-start);}d.native_q8_owner=0;
+  for(unsigned wave:{0u,1u})for(unsigned block:{0u,511u}){
+   Quad expected{};for(unsigned lane=0;lane<4;++lane){expected[lane]=payload(1+wave*100+block+lane);q8(true,wave,block,lane,expected[lane],zero);}
+   for(unsigned lane:{0u,3u})for(bool write:{false,true})deferred(wave,block,lane,write,expected);
+   for(unsigned bad:{0u,1u,2u}){d.native_q8_owner=1;Lane invalid{};if(bad==0)invalid[0]=1;uint32_t tag=queue_q8(false,wave,block,0,invalid);if(bad==1)d.req_control|=uint64_t(1)<<63;if(bad==2)d.req_control|=uint64_t(1)<<32;d.eval();
+    check(d.req_ready,"malformed descriptor not accepted");tick();poison();take(tag,zero,3);native_read(wave,block,expected);d.native_q8_owner=0;d.eval();++native_cases;
+   }
+   for(bool write:{false,true})for(unsigned delay:{0u,1u,5u}){d.native_q8_owner=1;queue_q8(write,wave,block,0,write?payload(999):zero);tick();poison();for(unsigned n=0;n<delay;++n){check(!d.rsp_valid,"Q8 completed before clear");tick();}if(LOCAL_STREAM)cfg(0);
+    d.clear=1;tick();d.req_valid=0;d.stream_cfg_valid=0;d.clear=0;d.native_q8_owner=0;for(unsigned n=0;n<8;++n){tick();check(!d.rsp_valid&&!d.stream_busy&&!d.stream_done_valid&&!d.q8_rd_rsp_valid,"stale ownership after clear");}q8(false,wave,block,0,zero,expected[0]);++native_cases;
+   }
+  }
+ }
+};
+int main(int argc,char**argv){Verilated::commandArgs(argc,argv);try{NativeBench b;b.test();std::printf("{\"status\":\"PASS\",\"native_admission_cases\":%u,\"contract\":\"capture_then_wait\",\"local_stream\":%d,\"original_arbitration_cases\":%u,\"cycles\":%u}\n",b.native_cases,LOCAL_STREAM,b.checks,b.cycles);return 0;}catch(const std::exception&e){std::fprintf(stderr,"NATIVE ADMISSION FAIL: %s\n",e.what());return 1;}}
