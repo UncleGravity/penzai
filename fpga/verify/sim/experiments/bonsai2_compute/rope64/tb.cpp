@@ -115,7 +115,14 @@ int main(int argc,char**argv){
     }
     for(unsigned index:{0u,32u,64u,511u})for(uint32_t invalid:{1u,0x7f800000u,0x7fc00001u,0x71800001u}){auto c=base;c.input[index]=invalid;sim.run(c,{},true,4);}
     for(unsigned index:{0u,3u,63u})for(uint32_t invalid:{1u,0x7f800000u,0x3f800001u}){auto c=base;c.coeff[index]=invalid;sim.run(c,{},true,4);}
-    for(unsigned at:{1u,2u,4u,5u,6u,100u,288u})for(unsigned kind=1;kind<=3;++kind){sim.error_at=at;sim.error_kind=kind;sim.run(base,{},true,5);check(sim.command==at,"memory failure did not stop after owned response");}
+    // All five private response captures (A/B, both coefficient halves, copy)
+    // must remain unpublished on an error. Recover after each fault without
+    // CLEAR so a speculative invalid payload cannot leak into the next command.
+    for(unsigned at:{1u,2u,3u,4u,5u,6u,49u,100u,288u})for(unsigned kind=1;kind<=3;++kind){
+        sim.error_at=at;sim.error_kind=kind;sim.run(base,{},true,5);
+        check(sim.command==at,"memory failure did not stop after owned response");
+        sim.error_at=0;sim.run(base,{},true);
+    }
     sim.error_at=0;sim.run(base,{},true);
     for(bool reset:{false,true})for(unsigned age:{0u,1u,2u,8u,15u,30u,42u,80u,200u,1000u}){sim.load(base);sim.configure(base,{});sim.start();for(unsigned i=0;i<age;++i)sim.step();sim.cancel(reset);sim.run(base,{},true);}
     sim.load(base);sim.configure(base,{});sim.start();while(!sim.d.done_valid)sim.step();sim.cancel(false);sim.run(base);

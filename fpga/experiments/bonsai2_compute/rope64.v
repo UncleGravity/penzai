@@ -111,6 +111,19 @@ module bonsai2_rope64 (
         end else begin
             if(mem_req_valid&&mem_req_ready)mem_wait_q<=1;
             if(response)mem_wait_q<=0;
+            // Response payload is private until the checked state transition
+            // permits arithmetic or a write. Capture independently of status,
+            // tag and numeric validation so those checks do not fan out into
+            // the wide operand enables. A failed response still enters DONE
+            // on this edge; the next command overwrites operands before use.
+            if(response)case(state)
+                READ_A:a_q<=mem_rsp_data[127:0];
+                READ_B:b_q<=mem_rsp_data[127:0];
+                COEFF_A:ca_q<=mem_rsp_data[127:0];
+                COEFF_B:cb_q<=mem_rsp_data[127:0];
+                COPY_READ:ya_q<=mem_rsp_data[127:0];
+                default:begin end
+            endcase
             case(state)
                 IDLE:if(cfg_valid)begin
                     done_tag<=cfg_tag;done_status<=cfg_status;tokens_q<=cfg_tokens;heads_q<=cfg_heads;
@@ -123,11 +136,11 @@ module bonsai2_rope64 (
                     if(bad_response)fail(MEMORY_ERROR);
                     else if(bad_values(mem_rsp_data[127:0],coefficients))fail(BAD_VALUE);
                     else case(state)
-                        READ_A:begin a_q<=mem_rsp_data[127:0];state<=READ_B;end
-                        READ_B:begin b_q<=mem_rsp_data[127:0];state<=COEFF_A;end
-                        COEFF_A:begin ca_q<=mem_rsp_data[127:0];state<=COEFF_B;end
-                        COEFF_B:begin cb_q<=mem_rsp_data[127:0];state<=LAUNCH;end
-                        default:begin ya_q<=mem_rsp_data[127:0];state<=COPY_WRITE;end
+                        READ_A:state<=READ_B;
+                        READ_B:state<=COEFF_A;
+                        COEFF_A:state<=COEFF_B;
+                        COEFF_B:state<=LAUNCH;
+                        default:state<=COPY_WRITE;
                     endcase
                 end
                 LAUNCH:state<=WAIT;
