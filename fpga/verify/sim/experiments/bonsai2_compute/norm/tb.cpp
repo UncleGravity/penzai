@@ -3,7 +3,19 @@
 int main(int argc,char **argv) {
     Verilated::commandArgs(argc,argv);
     Bench b; b.reset();
-    b.good(1,false); b.good(3,false); b.good(8,false); b.good(8,true);
+    b.good(1,false);
+    // The legacy specialization still ignores extended width/L2 inputs.
+    const auto legacy_expected=b.memory;b.configure();b.populate(1);
+    b.dut.cfg_columns=65535;b.dut.cfg_l2=1;b.start();
+    require(!b.dut.mem_req_valid&&!b.dut.done_valid,"legacy CHECK fence");
+    b.dut.cfg_columns=0;b.dut.cfg_l2=0;
+    require(b.finish()==0&&b.memory==legacy_expected,"legacy width/L2 semantics changed");
+    for(bool invalid:{false,true}){
+        b.configure();if(invalid)b.dut.cfg_tokens=0;const auto requests=b.requests;b.start();
+        b.dut.clear=1;b.tick();b.dut.clear=0;
+        for(unsigned i=0;i<4;++i){b.tick();require(b.dut.cfg_ready&&!b.dut.done_valid&&b.requests==requests,"legacy CHECK cancellation");}
+    }
+    b.good(3,false); b.good(8,false); b.good(8,true);
     b.configure(); b.dut.cfg_tokens=0; b.rejected(3);
     b.configure(); b.dut.cfg_tokens=9; b.rejected(3);
     b.configure(); b.dut.cfg_epsilon=bits(-1.0f); b.rejected(3);

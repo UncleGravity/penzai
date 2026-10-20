@@ -49,7 +49,7 @@ module bonsai2_norm #(
 );
     localparam [3:0] IDLE=0, REDUCE_START=1, REDUCE_WAIT=2,
         REDUCE_READ=3, REDUCE_SEND=4, APPLY_READ=5, GAMMA_READ=6,
-        MUL_LAUNCH=7, MUL_WAIT=8, APPLY_WRITE=9, DONE=10;
+        MUL_LAUNCH=7, MUL_WAIT=8, APPLY_WRITE=9, DONE=10, CHECK=11;
     localparam [7:0] OK=0, BAD_ALIGNMENT=1, OUT_OF_BOUNDS=2,
         BAD_OPERANDS=3, BAD_VALUE=4, MEMORY_ERROR=5, REDUCE_ERROR=6;
     reg [3:0] state;
@@ -57,6 +57,8 @@ module bonsai2_norm #(
     reg [12:0] columns_q;
     reg [9:0] beats_q;
     reg [16:0] token_offset_q,row_bytes_q;
+    reg [21:0] descriptor_bytes_q;
+    reg columns_bad_q;
     reg l2_q;
     reg [2:0] token_q;
     reg [31:0] epsilon_q, inverse_q;
@@ -87,22 +89,23 @@ module bonsai2_norm #(
     endfunction
     wire [15:0] columns=EXTENDED_NORM?cfg_columns:16'd2048;
     wire l2=EXTENDED_NORM && cfg_l2;
-    wire [21:0] gamma_bytes={4'd0,columns,2'b0};
-    wire [21:0] descriptor_bytes={18'd0,cfg_tokens}*gamma_bytes;
-    wire descriptor_bad_operands=cfg_tokens==0 || cfg_tokens>8 ||
-        (columns!=128 && columns!=256 && columns!=2048) ||
-        cfg_source_region[1] || cfg_destination_region[1] || (!l2 && cfg_gamma_region[1]) ||
-        cfg_epsilon[31] || cfg_epsilon[30:23]==0 || cfg_epsilon[30:23]==8'hff ||
-        (overlap(cfg_source_region,cfg_source_offset,descriptor_bytes,
-            cfg_destination_region,cfg_destination_offset,descriptor_bytes) &&
-            cfg_source_offset!=cfg_destination_offset) ||
-        (!l2 && overlap(cfg_gamma_region,cfg_gamma_offset,gamma_bytes,
-            cfg_destination_region,cfg_destination_offset,descriptor_bytes));
-    wire descriptor_bad_alignment=(|{cfg_source_offset[3:0],cfg_destination_offset[3:0]}) ||
-        (!l2 && |cfg_gamma_offset[3:0]);
-    wire descriptor_bad_bounds=!span_valid(cfg_source_region,cfg_source_offset,descriptor_bytes) ||
-        !span_valid(cfg_destination_region,cfg_destination_offset,descriptor_bytes) ||
-        (!l2 && !span_valid(cfg_gamma_region,cfg_gamma_offset,gamma_bytes));
+    // The supported widths select fixed byte shifts during capture. Validate
+    // only the captured descriptor in CHECK, before either child or memory I/O.
+    // Keep a full-width invalid-columns flag alongside the narrowed row count.
+    wire [21:0] gamma_bytes={5'd0,row_bytes_q};
+    wire descriptor_bad_operands=tokens_q==0 || tokens_q>8 || columns_bad_q ||
+        source_region_q[1] || destination_region_q[1] || (!l2_q && gamma_region_q[1]) ||
+        epsilon_q[31] || epsilon_q[30:23]==0 || epsilon_q[30:23]==8'hff ||
+        (overlap(source_region_q,source_offset_q,descriptor_bytes_q,
+            destination_region_q,destination_offset_q,descriptor_bytes_q) &&
+            source_offset_q!=destination_offset_q) ||
+        (!l2_q && overlap(gamma_region_q,gamma_offset_q,gamma_bytes,
+            destination_region_q,destination_offset_q,descriptor_bytes_q));
+    wire descriptor_bad_alignment=(|{source_offset_q[3:0],destination_offset_q[3:0]}) ||
+        (!l2_q && |gamma_offset_q[3:0]);
+    wire descriptor_bad_bounds=!span_valid(source_region_q,source_offset_q,descriptor_bytes_q) ||
+        !span_valid(destination_region_q,destination_offset_q,descriptor_bytes_q) ||
+        (!l2_q && !span_valid(gamma_region_q,gamma_offset_q,gamma_bytes));
     wire [7:0] descriptor_status=descriptor_bad_operands?BAD_OPERANDS:
         descriptor_bad_alignment?BAD_ALIGNMENT:descriptor_bad_bounds?OUT_OF_BOUNDS:OK;
 
@@ -171,6 +174,7 @@ module bonsai2_norm #(
         if(!rst_n || clear) begin
             state<=IDLE; tokens_q<=0; token_q<=0; epsilon_q<=0; inverse_q<=0;
             columns_q<=0;beats_q<=0;token_offset_q<=0;row_bytes_q<=0;l2_q<=0;
+            descriptor_bytes_q<=0;columns_bad_q<=0;
             source_region_q<=0; destination_region_q<=0; gamma_region_q<=0;
             source_offset_q<=0; destination_offset_q<=0; gamma_offset_q<=0;
             apply_beat_q<=0; cache_beat_q<=0; cache_valid_q<=0; mem_wait_q<=0;
@@ -208,16 +212,20 @@ module bonsai2_norm #(
                 endcase
             end else case(state)
                 IDLE: if(cfg_valid) begin
-                    done_tag<=cfg_tag; done_status<=descriptor_status;
+                    done_tag<=cfg_tag; done_status<=OK;
                     tokens_q<=cfg_tokens; token_q<=0; epsilon_q<=cfg_epsilon;
                     columns_q<=columns[12:0];beats_q<=columns[11:2];token_offset_q<=0;
-                    row_bytes_q<={columns[14:0],2'b0};l2_q<=l2;
+                    row_bytes_q<=columns==128?17'd512:columns==256?17'd1024:columns==2048?17'd8192:17'd0;
+                    descriptor_bytes_q<=columns==128?{9'd0,cfg_tokens,9'd0}:
+                        columns==256?{8'd0,cfg_tokens,10'd0}:columns==2048?{5'd0,cfg_tokens,13'd0}:22'd0;
+                    columns_bad_q<=columns!=128 && columns!=256 && columns!=2048;l2_q<=l2;
                     source_region_q<=cfg_source_region; destination_region_q<=cfg_destination_region;
                     gamma_region_q<=cfg_gamma_region; source_offset_q<=cfg_source_offset;
                     destination_offset_q<=cfg_destination_offset; gamma_offset_q<=cfg_gamma_offset;
                     cache_valid_q<=0; mem_wait_q<=0;
-                    state<=descriptor_status==OK?REDUCE_START:DONE;
+                    state<=CHECK;
                 end
+                CHECK:begin done_status<=descriptor_status;state<=descriptor_status==OK?REDUCE_START:DONE;end
                 REDUCE_START: if(reduce_cfg_ready) state<=REDUCE_WAIT;
                 REDUCE_WAIT: begin
                     if(reduce_result_valid) begin
