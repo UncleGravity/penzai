@@ -86,7 +86,10 @@ module bonsai2_services #(parameter NATIVE_Q8 = 0, parameter LOCAL_STREAM=0) (
     wire core_host_ready,core_host_response;
     wire idle_host=enabled && state==IDLE && !(|child_busy[7:1]);
     wire [2:0] memory_owner=state==ACTIVE?owner:3'd0;
-    assign cfg_ready=idle_host && !host_req_valid && !child_busy[0] && (!descriptor_ok || ready[proposed_owner]);
+    // Availability must not depend on the wide descriptor checks: those only
+    // select child admission versus rejection after this handshake. Unknown
+    // opcodes reject directly, without waiting on their truncated owner alias.
+    assign cfg_ready=idle_host && !host_req_valid && !child_busy[0] && (!known_op || ready[proposed_owner]);
     assign busy=state!=IDLE || (|child_busy);
     assign done_valid=enabled && (state==REJECT || (state==ACTIVE && finish[owner]));
     assign done_tag=state==REJECT?rejected_tag:tag[owner];
