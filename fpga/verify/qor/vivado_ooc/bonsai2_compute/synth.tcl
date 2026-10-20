@@ -12,7 +12,8 @@ set tops [dict create norm bonsai2_norm fwht bonsai2_fwht512 pack bonsai2_pack \
     arenas resident_arenas scratch_memory bonsai2_scratch_memory \
     fwht_tile bonsai2_fwht512_tile adapter_fast bonsai2_scratch_adapter_fast \
     compute_tile bonsai2_compute scratch_memory_fast bonsai2_scratch_memory \
-    gdn_stream bonsai2_gdn_stream_service memory_stream bonsai2_memory vector bonsai2_vector_service]
+    gdn_stream bonsai2_gdn_stream_service memory_stream bonsai2_memory vector bonsai2_vector_service \
+    plan bonsai2_plan_executor mailbox bonsai2_command_mailbox]
 
 proc report_value {report label} {
     set pattern [format {\|[[:space:]]*%s[[:space:]]*\|[[:space:]]*([0-9.]+)[[:space:]]*\|} $label]

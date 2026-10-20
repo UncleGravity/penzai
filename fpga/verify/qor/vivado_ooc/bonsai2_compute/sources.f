@@ -59,3 +59,7 @@ fpga/experiments/bonsai2_compute/dma_stream.v
 fpga/experiments/bonsai2_compute/gdn_stream_service.sv
 fpga/experiments/bonsai2_compute/nonlinear_coeffs.vh
 fpga/rtl/attention/flash_luts.vh
+fpga/experiments/bonsai2_compute/command_layout.vh
+fpga/experiments/bonsai2_compute/command_decode.sv
+fpga/experiments/bonsai2_compute/plan_executor.sv
+fpga/experiments/bonsai2_compute/command_mailbox.sv

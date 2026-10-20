@@ -34,7 +34,7 @@ module bonsai2_plan_executor #(parameter integer ADDR_W=40) (
     reg [31:0] count_q,position_q;
     reg [3:0] tokens_q;
     reg [255:0] ids_q;
-    reg [1023:0] fifo[0:1];
+    wire [1023:0] fifo[0:1];
     reg write_slot,read_slot;
     reg [2:0] beat;
     reg [1:0] occupancy;
@@ -60,7 +60,7 @@ module bonsai2_plan_executor #(parameter integer ADDR_W=40) (
     wire accept_beat=read_valid&&read_ready;
     wire read_ready=state!=IDLE&&state!=DRAIN&&state!=DONE&&occupancy<2;
     wire push=accept_beat&&!read_error&&beat==7;
-    wire pop=state==WAIT_RECORD&&occupancy!=0&&!fetch_failed&&!halted&&!fault_valid;
+    wire pop=state==WAIT_RECORD&&occupancy!=0&&!fetch_failed&&!halted&&!fault_stop;
     wire [64:0] end_address={1'b0,start_address}+({33'd0,start_count}<<7);
     wire start_ok=start_count!=0&&start_count<=262144&&start_address[6:0]==0&&
         (start_address>>ADDR_W)==0&&
@@ -68,13 +68,30 @@ module bonsai2_plan_executor #(parameter integer ADDR_W=40) (
         start_position<512&&({1'b0,start_position}+{1'b0,start_tokens})<=512;
     assign start_ready=rst_n&&!clear&&state==IDLE&&reader_ready;
     assign busy=state!=IDLE||reader_busy||reader_done;
-    assign record_valid=rst_n&&!clear&&state==ISSUE&&!fetch_failed&&!halted&&!fault_valid;
+    assign record_valid=rst_n&&!clear&&state==ISSUE&&!fetch_failed&&!halted&&!fault_stop;
     assign record_parallel=group_hold;
     assign command_done_ready=rst_n&&!clear&&state!=IDLE&&state!=DONE&&(primary_live||side_live);
     assign done_valid=rst_n&&!clear&&state==DONE;
     genvar g;generate for(g=0;g<13;g=g+1)begin:metrics
         assign op_counts[g*32+:32]=counts[g];
         assign op_cycles[g*64+:64]=active_cycles[g];
+    end endgenerate
+    // Sixteen fixed 128-bit registers preserve the two-record FIFO without
+    // synthesizing a 1024-bit read/modify/write memory for each incoming beat.
+    // Data is deliberately not reset: occupancy and complete-record publication
+    // prevent any bank from being observed before all eight beats are written.
+    genvar slot_index,beat_index;
+    generate for(slot_index=0;slot_index<2;slot_index=slot_index+1)begin:fifo_slots
+        for(beat_index=0;beat_index<8;beat_index=beat_index+1)begin:beats
+            localparam SLOT=slot_index!=0;
+            localparam [2:0] BEAT=beat_index;
+            reg [127:0] data_q;
+            always @(posedge clk)begin
+                if(rst_n&&!clear&&accept_beat&&!read_error&&write_slot==SLOT&&beat==BEAT)
+                    data_q<=read_data;
+            end
+            assign fifo[slot_index][beat_index*128+:128]=data_q;
+        end
     end endgenerate
     axi_read128 #(.ADDR_W(ADDR_W)) reader(
         .clk(clk),.rst_n(rst_n),.clear(clear),.abort_run(abort_reader),
@@ -100,21 +117,45 @@ module bonsai2_plan_executor #(parameter integer ADDR_W=40) (
     // tagged completions arrive (or CLEAR drains the system).
     wire retire_primary=completion&&(match_primary||(unknown_completion&&primary_live&&!side_live));
     wire retire_side=completion&&(match_side||(unknown_completion&&side_live&&!primary_live));
+    // One physical completion channel and distinct live tags permit one
+    // metric update. Unknown dual-owner completions intentionally retire none.
+    wire metric_retire=retire_primary||retire_side;
+    wire [3:0] metric_op=retire_side?side_op:primary_op;
+    wire [63:0] metric_cycles=retire_side?side_cycles:primary_cycles;
     wire [31:0] completion_pc=match_side?side_pc:primary_live?primary_pc:side_pc;
     wire [7:0] completion_status=unknown_completion?8'hb0:command_done_status;
-    reg fault_valid;reg [31:0] fault_pc;reg [7:0] fault_status;
-    always @* begin
-        fault_valid=0;fault_pc=32'hffffffff;fault_status=0;
-        if(state==CHECK&&(record_status!=0||patch_error!=0))begin
-            fault_valid=1;fault_pc=record_pc;fault_status=patch_error!=0?patch_error:record_status;
-        end
-        if(!halted&&(fetch_failed||fetch_fault_now)&&(!fault_valid||(fetch_failed?fetch_failed_pc:fetched)<fault_pc))begin
-            fault_valid=1;fault_pc=fetch_failed?fetch_failed_pc:fetched;fault_status=8'hb2;
-        end
-        if(completion&&completion_status!=0&&(!fault_valid||completion_pc<=fault_pc))begin
-            fault_valid=1;fault_pc=completion_pc;fault_status=completion_status;
-        end
-    end
+    // Stop admission on the arrival edge, independently of PC arbitration.
+    // Capture each same-edge candidate before choosing the earliest PC. CHECK
+    // can then advance to ISSUE: its registered validation fault suppresses
+    // ISSUE, including when another event already sent the machine to DRAIN.
+    wire active=state!=IDLE&&state!=DONE;
+    wire decode_event=state==CHECK&&(record_status!=0||patch_error!=0);
+    wire fetch_event=active&&!halted&&(fetch_failed||fetch_fault_now);
+    wire completion_event=active&&completion&&completion_status!=0;
+    reg decode_fault_q,fetch_fault_q,completion_fault_q;
+    reg [31:0] decode_pc_q,fetch_pc_q,completion_pc_q;
+    reg [7:0] decode_status_q,completion_status_q;
+    wire fault_valid=decode_fault_q||fetch_fault_q||completion_fault_q;
+    wire fault_stop=fault_valid||fetch_event||completion_event;
+    // All PC comparisons use independently registered candidates; none takes
+    // another comparator's selected PC as its input. Same-edge ties retain
+    // the original order: completion, then decode, then fetch. A later event
+    // at the same PC cannot replace a previously published failure.
+    wire decode_wins=decode_fault_q&&(!fetch_fault_q||decode_pc_q<=fetch_pc_q)&&
+        (!completion_fault_q||decode_pc_q<completion_pc_q);
+    wire fetch_wins=fetch_fault_q&&(!decode_fault_q||fetch_pc_q<decode_pc_q)&&
+        (!completion_fault_q||fetch_pc_q<completion_pc_q);
+    wire completion_wins=completion_fault_q&&(!decode_fault_q||completion_pc_q<=decode_pc_q)&&
+        (!fetch_fault_q||completion_pc_q<=fetch_pc_q);
+    wire no_prior_fault=failed_record==32'hffffffff;
+    wire report_decode=decode_wins&&(no_prior_fault||decode_pc_q<failed_record);
+    wire report_fetch=fetch_wins&&(no_prior_fault||fetch_pc_q<failed_record);
+    wire report_completion=completion_wins&&(no_prior_fault||completion_pc_q<failed_record);
+    wire report_fault=report_decode||report_fetch||report_completion;
+    wire [31:0] fault_pc=({32{report_decode}}&decode_pc_q)|
+        ({32{report_fetch}}&fetch_pc_q)|({32{report_completion}}&completion_pc_q);
+    wire [7:0] fault_status=({8{report_decode}}&decode_status_q)|
+        ({8{report_fetch}}&8'hb2)|({8{report_completion}}&completion_status_q);
     wire [31:0] group_prefix=!group_good[0]?group_base:
         !group_good[1]?group_base+1:
         (group_end==group_base+1||!group_good[2])?group_base+2:group_base+3;
@@ -126,18 +167,25 @@ module bonsai2_plan_executor #(parameter integer ADDR_W=40) (
             fetch_failed<=0;fetch_failed_pc<=0;patch_error<=0;done_status<=0;
             completed_records<=0;failed_record<=32'hffffffff;cycles<=0;command_cycles<=0;
             next_pc<=0;record_pc<=0;halted<=0;record_followers<=0;
+            decode_fault_q<=0;fetch_fault_q<=0;completion_fault_q<=0;
+            decode_pc_q<=0;fetch_pc_q<=0;completion_pc_q<=0;
+            decode_status_q<=0;completion_status_q<=0;
             group_hold<=0;group_base<=0;group_end<=0;group_good<=0;
             primary_live<=0;side_live<=0;primary_tag<=0;side_tag<=0;primary_pc<=0;side_pc<=0;
             primary_op<=0;side_op<=0;primary_cycles<=0;side_cycles<=0;
             for(i=0;i<13;i=i+1)begin counts[i]<=0;active_cycles[i]<=0;end
         end else begin
+            decode_fault_q<=decode_event;fetch_fault_q<=fetch_event;completion_fault_q<=completion_event;
+            if(decode_event)begin decode_pc_q<=record_pc;decode_status_q<=patch_error!=0?patch_error:record_status;end
+            if(fetch_event)fetch_pc_q<=fetch_failed?fetch_failed_pc:fetched;
+            if(completion_event)begin completion_pc_q<=completion_pc;completion_status_q<=completion_status;end
+            if(report_fault&&active)begin failed_record<=fault_pc;done_status<=fault_status;end
             if(state!=IDLE&&state!=DONE)cycles<=cycles+1'b1;
             if(state==PATCH||state==CHECK||state==ISSUE)command_cycles<=command_cycles+1'b1;
             if(primary_live)primary_cycles<=primary_cycles+1'b1;
             if(side_live)side_cycles<=side_cycles+1'b1;
             if(fetch_fault_now&&!fetch_failed)begin fetch_failed<=1;fetch_failed_pc<=fetched;end
             if(accept_beat&&!read_error)begin
-                fifo[write_slot][beat*128+:128]<=read_data;
                 beat<=beat+1'b1;
                 if(beat==7)begin write_slot<=!write_slot;fetched<=fetched+1'b1;end
             end
@@ -149,10 +197,12 @@ module bonsai2_plan_executor #(parameter integer ADDR_W=40) (
             if(group_hold)begin
                 completed_records<=group_prefix<failed_record?group_prefix:failed_record;
             end
+            if(metric_retire)begin
+                counts[metric_op]<=counts[metric_op]+1'b1;
+                active_cycles[metric_op]<=active_cycles[metric_op]+metric_cycles+1'b1;
+            end
             if(retire_primary)begin
                 primary_live<=0;
-                counts[primary_op]<=counts[primary_op]+1'b1;
-                active_cycles[primary_op]<=active_cycles[primary_op]+primary_cycles+1'b1;
                 if(completion_status==0)begin
                     if(group_hold)group_good[0]<=1;
                     else completed_records<=primary_pc+1'b1;
@@ -160,17 +210,12 @@ module bonsai2_plan_executor #(parameter integer ADDR_W=40) (
             end
             if(retire_side)begin
                 side_live<=0;
-                counts[side_op]<=counts[side_op]+1'b1;
-                active_cycles[side_op]<=active_cycles[side_op]+side_cycles+1'b1;
                 if(completion_status==0)group_good[side_pc-group_base]<=1;
             end
             // Failure reporting follows program order, not completion order.
             // Accepted children keep their ownership throughout this drain.
-            if(fault_valid&&state!=IDLE&&state!=DONE)begin
+            if(fault_stop&&active)begin
                 halted<=1;state<=DRAIN;
-                if(failed_record==32'hffffffff||fault_pc<failed_record)begin
-                    failed_record<=fault_pc;done_status<=fault_status;
-                end
             end else case(state)
                 IDLE:if(start_valid&&start_ready)begin
                     address_q<=start_address;count_q<=start_count;position_q<=start_position;tokens_q<=start_tokens[3:0];ids_q<=start_ids;

@@ -1,5 +1,6 @@
 #include "Vbonsai2_command_mailbox.h"
 #include "verilated.h"
+#include "Vbonsai2_command_mailbox___024root.h"
 #include "../command/axi_lite.h"
 #include <cstring>
 struct Sim {
@@ -243,6 +244,65 @@ int main(int argc,char**argv){Verilated::commandArgs(argc,argv);unsigned cases=0
         for(unsigned i=0;i<100;++i)s.tick();require(s.starts==2&&s.live&&s.side_live&&s.d.group_hold&&!(b.read(0x18)&4),"unknown tag released owners");
         require(b.read(0x34)==0&&b.read(0x30)==0,"unknown dual tag failure boundary");
         require(b.write(0x1c,4)==0,"clear unknown tag quarantine");b.wait([&]{return b.read(0x18)==1;},"unknown tag clear drain");++cases;
+    }
+    // Unknown completion with only DMA remaining must retire/count that DMA,
+    // while preserving the successfully completed older GDN prefix.
+    {Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2)};s.plan[0][27]=1;s.expected=s.plan;s.latencies={0,10000};
+        configure(s,b);require(b.write(0x1c,8)==0,"sole side mismatch start");b.wait([&]{return !s.live&&s.side_live;},"sole DMA owner");
+        s.wrong_tag=true;s.side_delay=0;completed(s,b,0xb0,1,1);
+        require(b.read(0x370)==1&&b.read(0x340)==1&&s.finished==2,"sole mismatched DMA metric missing");++cases;
+    }
+    // An unknown dual-owner event does not count either owner. Both later
+    // tagged completions retire normally while the original fault is retained.
+    {Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2)};s.plan[0][27]=1;s.expected=s.plan;s.latency=10000;s.inject_unknown=true;
+        configure(s,b);require(b.write(0x1c,8)==0,"unknown then drain start");b.wait([&]{return s.unknown_sent;},"unknown dual event");
+        require(b.read(0x370)==0&&b.read(0x340)==0&&s.live&&s.side_live,"unknown dual event counted guessed owner");
+        s.delay=s.side_delay=0;completed(s,b,0xb0,0,0);
+        require(b.read(0x370)==1&&b.read(0x340)==1&&s.finished==2,"tagged drain lost owner metrics");++cases;
+    }
+
+    // Registered validation and immediate owner events share one sampling edge.
+    for(unsigned status:{0u,0x26u}){Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2)};s.plan[0][27]=1;s.plan[1][31]=1;s.expected=s.plan;s.latency=10000;s.statuses={status,0};
+        configure(s,b);require(b.write(0x1c,8)==0,"validation completion start");
+        b.wait([&]{return s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__state==4&&s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__record_pc==1;},"follower CHECK");
+        s.delay=0;s.prepare();require(s.d.done_valid&&s.d.done_ready,"completion not aligned to CHECK");s.tick();
+        require(s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__decode_fault_q,"validation event not retained");
+        require(s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__completion_fault_q==bool(status),"completion event not retained");
+        require(!s.d.cfg_valid&&s.starts==1,"bad validation issued");
+        completed(s,b,status?status:0xa1,status?0:1,status?0:1);require(s.finished==1,"validation completion owner lost");++cases;
+    }
+    // CLEAR on the pending validation edge discards all event registers, then
+    // drains the already accepted read before a fresh plan may start.
+    {Sim s;Lite<Sim>b{s};s.plan={command(0,1),command(0,2)};s.plan[0][31]=1;s.expected=s.plan;
+        configure(s,b);require(b.write(0x1c,8)==0,"pending validation clear start");
+        b.wait([&]{return s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__decode_fault_q;},"pending validation fault");
+        s.d.clear=1;s.tick();s.d.clear=0;s.tick();
+        require(!s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__decode_fault_q&&!s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__fetch_fault_q&&!s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__completion_fault_q,"CLEAR retained fault candidates");
+        b.wait([&]{return b.read(0x18)==1;},"pending validation clear drain");require(!s.starts&&!s.remaining,"pending validation clear caused work or lost reader");
+        s.plan[0][31]=0;s.expected=s.plan;s.received=0;s.finished=s.starts=0;
+        configure(s,b);require(b.write(0x1c,8)==0,"restart after pending validation clear");completed(s,b,0,2,~0u);++cases;
+    }
+    // Align an accepted error beat with CHECK. The current record is fully
+    // prefetched; the error belongs to the following record. Decode must win
+    // unless an older GDN completion fails on that same edge.
+    for(unsigned status:{0u,0x26u}){Sim s;Lite<Sim>b{s};s.base=0x2000;s.plan={command(7,1),command(4,2),command(0,3),command(0,4)};s.plan[0][27]=1;s.plan[1][31]=1;s.expected=s.plan;s.latency=10000;s.statuses={status,0,0,0};
+        configure(s,b);require(b.write(0x1c,8)==0,"triple event start");
+        b.wait([&]{return s.received==16;},"prefetch two records");s.stall_r=true;
+        b.wait([&]{return s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__state==3&&s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__record_pc==1;},"follower PATCH before error");
+        s.fail_beat=16;s.stall_r=false;s.tick();
+        require(s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__state==4,"expected CHECK after PATCH");
+        s.delay=0;s.prepare();require(s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__fetch_event,"fetch error did not align with CHECK");
+        s.tick();require(s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__decode_fault_q&&s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__fetch_fault_q,"simultaneous validation/fetch event lost");
+        require(s.d.rootp->bonsai2_command_mailbox__DOT__executor__DOT__completion_fault_q==bool(status),"triple completion not sampled");
+        completed(s,b,status?status:0xa1,status?0:1,status?0:1);require(s.starts==1&&s.finished==1,"triple event admitted invalid follower");++cases;
+    }
+
+    // A later fault at the same PC cannot overwrite the earlier protocol
+    // failure, even while both tagged owners are retained for drain.
+    {Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2)};s.plan[0][27]=1;s.expected=s.plan;s.latency=10000;s.inject_unknown=true;s.statuses={0,0};
+        configure(s,b);require(b.write(0x1c,8)==0,"same-PC chronology start");b.wait([&]{return s.unknown_sent;},"same-PC first protocol fault");
+        for(unsigned i=0;i<3;++i)s.tick();require(s.d.rootp->bonsai2_command_mailbox__DOT__plan_status==0xb0&&s.d.rootp->bonsai2_command_mailbox__DOT__plan_failed==0,"protocol fault not published");
+        s.statuses[0]=0x26;s.delay=1;s.side_delay=0;completed(s,b,0xb0,0,0);require(s.finished==2&&b.read(0x370)==1&&b.read(0x340)==1,"same-PC drain metrics");++cases;
     }
     std::printf("PASS resident plan: %u success/fault/cancel cases; finite substitutions,4K bursts,held results,owner drain,bounded GDN/DMA overlap\n",cases);
 }
