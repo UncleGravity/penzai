@@ -9,6 +9,8 @@ sources=()
 while IFS= read -r source; do sources+=("$repo/$source"); done < "$here/sources.f"
 link_flags=()
 if [[ -n "${BONSAI2_SYSTEM_LDFLAGS:-}" ]]; then link_flags=(-LDFLAGS "$BONSAI2_SYSTEM_LDFLAGS"); fi
+observe_flags=()
+if [[ "${BONSAI2_SYSTEM_OBSERVE_INTERNALS:-0}" == 1 ]]; then observe_flags=(--public-flat-rw); fi
 # Preserve the exact tested closure before other independently owned services
 # evolve. This evidence belongs to the experiment, not the production build.
 python3 - "$repo" "$work" "$here" "$test_source" <<'PY'
@@ -29,6 +31,7 @@ PY
  -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-PROCASSINIT \
  -I"$repo/fpga/rtl/lib" -I"$repo/fpga/rtl/vector" -I"$repo/fpga/rtl/attention" -I"$repo/fpga/experiments/bonsai2_compute" \
  --top-module bonsai2_system -GLOCAL_STREAM="${BONSAI2_LOCAL_STREAM:-0}" --Mdir "$work/obj" -CFLAGS "-std=c++17 -O2 ${BONSAI2_SYSTEM_CFLAGS:-}" \
+ "${observe_flags[@]}" \
  "${link_flags[@]}" \
  "${sources[@]}" "$test_source" > "$work/verilate.log" 2>&1 || { cat "$work/verilate.log" >&2; exit 1; }
 # Verilator can auto-load modules from include directories. Require every

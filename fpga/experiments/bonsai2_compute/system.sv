@@ -155,16 +155,17 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
     wire [7:0] dma_status;
     wire weight_cmd_ready,weight_busy,weight_done,weight_done_error;
     wire [7:0] weight_done_status;
-    wire host_enabled=enabled && state_q==IDLE && !group_hold && parallel_state==IDLE && dma_ready && weight_cmd_ready;
+    reg weight_abort_q;
+    wire host_enabled=enabled && state_q==IDLE && !group_hold && parallel_state==IDLE && dma_ready && weight_cmd_ready && !weight_abort_q;
     wire compute_host_ready,compute_host_rsp;
     assign host_req_ready=host_enabled && compute_host_ready;
     assign host_rsp_valid=host_enabled && compute_host_rsp;
     wire all_idle=compute_ready && !compute_busy && dma_ready && !dma_busy &&
-        weight_cmd_ready && !weight_busy && stream_busy==0;
+        weight_cmd_ready && !weight_busy && !weight_abort_q && stream_busy==0;
     assign cfg_ready=enabled && !host_req_valid && (cfg_parallel?
         (LOCAL_STREAM && group_hold && gdn_lease && parallel_state==IDLE && dma_ready && !dma_busy):
         (state_q==IDLE && all_idle && !group_hold && parallel_state==IDLE));
-    assign busy=state_q!=IDLE || parallel_owner || group_hold || compute_busy || dma_busy || weight_busy || !dma_ready || !weight_cmd_ready;
+    assign busy=state_q!=IDLE || parallel_owner || group_hold || compute_busy || dma_busy || weight_busy || weight_abort_q || !dma_ready || !weight_cmd_ready;
     assign done_valid=enabled && (state_q==DONE || parallel_state==DONE);
     assign done_tag=completion_dma?parallel_tag:tag_q;
     assign done_status=completion_dma?parallel_status:status_q;
@@ -240,6 +241,14 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
     wire weight_abort=enabled && state_q==RUN && projection && weights_started_q &&
         !weights_completed_q && !weights_aborted_q && compute_finish &&
         (compute_status!=0 || compute_tag!=tag_q);
+    // Capture failure bookkeeping immediately, but keep the shared completion
+    // tag/status comparison off the physical readers' abort/ready controls.
+    // Any AR accepted before this pulse arrives remains owned by the readers
+    // and must drain before all_idle can release the failed command.
+    always @(posedge clk)begin
+        if(!rst_n || clear)weight_abort_q<=0;
+        else weight_abort_q<=weight_abort;
+    end
     wire extra_reader=op_q==10 || op_q==11;
     wire service_read_cmd,service_read_abort,service_read_ready,service_read_done_ready;
     wire [63:0] service_read_address;wire [31:0] service_read_beats;wire [3:0] service_read_mask;
@@ -292,7 +301,7 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
         .mem_req_valid(compute_req),.mem_req_ready(compute_req_ready),.mem_req_control(compute_control),.mem_req_data(compute_data),
         .mem_rsp_valid(compute_rsp),.mem_rsp_ready(compute_rsp_ready),.mem_rsp_tag(memory_tag),.mem_rsp_status(memory_status),.mem_rsp_data(memory_response_data));
     weight_quad128 #(.ADDR_W(ADDR_W)) weights(
-        .clk(clk),.rst_n(rst_n),.clear(clear),.abort_run(weight_abort || (extra_reader && service_read_abort)),
+        .clk(clk),.rst_n(rst_n),.clear(clear),.abort_run(weight_abort_q || (extra_reader && service_read_abort)),
         .cmd_valid(extra_reader?service_read_cmd:weight_cmd_valid),.cmd_ready(weight_cmd_ready),.cmd_base_addr(extra_reader?service_read_address:projection_weight_address),
         .cmd_port_beats(extra_reader?service_read_beats:weight_beats),.cmd_port_mask(extra_reader?service_read_mask:4'b1111),
         .weight_data(weight_data),.weight_valid(weight_valid),.weight_ready(weight_ready),.weight_last(weight_last),.weight_error(weight_error),
