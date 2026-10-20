@@ -71,7 +71,14 @@ module bonsai2_memory #(parameter NATIVE_Q8 = 0, parameter LOCAL_STREAM = 0) (
     // Native projection may write Query while reading Q8. It never shares Q8
     // with a raw read/write; a host cannot enter while system ownership is held.
     wire local_owner=LOCAL_STREAM && (|stream_busy);
-    wire raw_allowed=(!native_owner || !req_control[59]) && !local_owner;
+    // A pending bounded stream descriptor wins an idle-adapter arbitration.
+    // An already accepted raw request retains ownership through its response;
+    // adapter_req_ready stays low until that response is consumed. Keeping raw
+    // req_valid out of stream admission also cuts the service request mux from
+    // every span's configuration/credit enables. Sustained stream descriptors
+    // may delay raw work; system commands bound and drain those descriptors.
+    wire local_pending=LOCAL_STREAM && (|stream_cfg_valid);
+    wire raw_allowed=(!native_owner || !req_control[59]) && !local_owner && !local_pending;
     assign req_ready=raw_allowed && adapter_req_ready;
     wire arena_q8_req_ready,arena_q8_rsp_valid,arena_q8_wr_ready;
     wire [1087:0] arena_q8_rsp_data;
@@ -195,7 +202,7 @@ module bonsai2_memory #(parameter NATIVE_Q8 = 0, parameter LOCAL_STREAM = 0) (
     assign stream_native_rsp_data[128+:128]=arena_r_rd_rsp_data;
     generate if(LOCAL_STREAM)begin:streaming
         bonsai2_local_stream streams(
-            .clk(clk),.rst_n(rst_n),.clear(clear),.admit_enable(adapter_req_ready&&(local_owner||!req_valid)),
+            .clk(clk),.rst_n(rst_n),.clear(clear),.admit_enable(adapter_req_ready),
             .stream_cfg_valid(stream_cfg_valid),.stream_cfg_ready(stream_cfg_ready),.stream_cfg_write(stream_cfg_write),
             .stream_cfg_region(stream_cfg_region),.stream_cfg_offset(stream_cfg_offset),.stream_cfg_bytes(stream_cfg_bytes),.stream_cfg_tag(stream_cfg_tag),
             .stream_abort(stream_abort),.stream_wvalid(stream_wvalid),.stream_wready(stream_wready),.stream_wlast(stream_wlast),.stream_wdata(stream_wdata),
