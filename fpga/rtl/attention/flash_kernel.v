@@ -646,8 +646,12 @@ module flash_kernel #(
                 // wait for or use recip(0). Other rows retain normal finalization.
                 S_FRECF: begin
                     bi <= 0;
+                    // Initialize private finalization data before classifying
+                    // the denominator. Nonzero rows replace it in S_FRECW
+                    // before emission; the RAM zero check need not drive its CE.
+                    inv_l_q <= 32'd0;
                     if (lpool[emit_slot] == 32'd0) begin
-                        inv_l_q <= 32'd0; state <= S_FEMITF;
+                        state <= S_FEMITF;
                     end else state <= S_FRECW;
                 end
                 S_FRECW: if (rec_v) begin inv_l_q <= rec_out; state <= S_FEMITF; end
