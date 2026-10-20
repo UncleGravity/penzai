@@ -39,11 +39,11 @@ struct Overlap : AxiFixture {
   expected=rounded(c);cfg=config;packed=encode(expected.expected);load(cfg.spans[0].region,cfg.spans[0].offset,expected.q.data(),512);load(cfg.spans[1].region,cfg.spans[1].offset,expected.k.data(),512);load(cfg.spans[2].region,cfg.spans[2].offset,expected.values.data(),64);
   auto state=encode(expected.state);load(cfg.spans[3].region,cfg.spans[3].offset,state.data(),4096);std::array<uint32_t,32>gates{};gates.fill(bits(.25f));gates[cfg.head]=expected.decay;gates[16+cfg.head]=expected.beta;load(cfg.spans[5].region,cfg.spans[5].offset,gates.data(),128);
  }
- void start(){
+ void start(unsigned invalid_byte_count=0){
   ranges.clear();ranges.push_back({cfg.spans[3].region,cfg.spans[3].offset,std::vector<uint8_t>(packed.begin(),packed.end())});auto bytes=reinterpret_cast<const uint8_t*>(expected.answers.data());ranges.push_back({cfg.spans[4].region,cfg.spans[4].offset,std::vector<uint8_t>(bytes,bytes+64)});
-  d.cfg_parallel=0;d.cfg_external_address=0;d.cfg_byte_count=0;d.cfg_op=7;d.cfg_tag=gdn_tag=next_tag++;d.cfg_tokens=1;d.cfg_columns=0;d.cfg_regions=0;std::fill_n(d.cfg_offsets.data(),4,0u);std::fill_n(d.cfg_parameters.data(),8,0u);d.cfg_parameters[0]=cfg.head;
+  d.cfg_parallel=0;d.cfg_external_address=0;d.cfg_byte_count=invalid_byte_count;d.cfg_op=7;d.cfg_tag=gdn_tag=next_tag++;d.cfg_tokens=1;d.cfg_columns=0;d.cfg_regions=0;std::fill_n(d.cfg_offsets.data(),4,0u);std::fill_n(d.cfg_parameters.data(),8,0u);d.cfg_parameters[0]=cfg.head;
   for(unsigned i=0;i<6;++i){d.cfg_regions|=cfg.spans[i].region<<(i*2);unsigned pos=i*17;uint64_t value=uint64_t(cfg.spans[i].offset)<<(pos%32);d.cfg_offsets[pos/32]|=uint32_t(value);if(pos/32<3)d.cfg_offsets[pos/32+1]|=value>>32;}
-  d.eval();wait([&]{return d.cfg_ready;},"main GDN admission");pending[gdn_tag]=0;d.cfg_valid=1;group_start=cycle;tick();d.cfg_valid=0;d.group_hold=1;grouping=true;d.cfg_regions=0xfff;std::fill_n(d.cfg_offsets.data(),4,~0u);std::fill_n(d.cfg_parameters.data(),8,~0u);d.cfg_parallel=1;
+  d.eval();wait([&]{return d.cfg_ready;},"main GDN admission");pending[gdn_tag]=invalid_byte_count?3:0;d.cfg_valid=1;group_start=cycle;tick();d.cfg_valid=0;d.group_hold=1;grouping=true;d.cfg_regions=0xfff;std::fill_n(d.cfg_offsets.data(),4,~0u);std::fill_n(d.cfg_parameters.data(),8,~0u);d.cfg_parallel=1;
  }
  uint32_t side(bool store,unsigned region,unsigned off,unsigned bytes,uint64_t address,unsigned status=0,unsigned opcode=255){
   d.cfg_parallel=1;d.cfg_op=opcode==255?(store?5:4):opcode;d.cfg_tag=next_tag++;d.cfg_external_address=address;d.cfg_byte_count=bytes;d.cfg_source_region=d.cfg_destination_region=region;d.cfg_source_offset=d.cfg_destination_offset=off;
@@ -82,6 +82,19 @@ int main(int argc,char**argv){try{Verilated::commandArgs(argc,argv);require(argc
   s.side(store,0,86016,4096,0x9000,0x12);s.end(false);require(s.ranges[0].committed==256&&s.ranges[1].committed==4,"DMA error interrupted independent GDN result");s.write_fault=false;s.read_fault=-1;s.prepare(tile,Config{});s.start();s.end();}
  // GDN failure still retains the group lease while an accepted DMA drains.
  s.prepare(tile,Config{});auto corrupt=s.host(false,0,81920);corrupt[0]=0;corrupt[1]=0x7e;s.host(true,0,81920,corrupt.data());s.start();s.pending[s.gdn_tag]=9;s.hold_ar=true;auto fault_side=s.side(false,0,86016,4096,0x9000);s.consume(s.gdn_tag);require(s.pending.count(fault_side)&&!s.d.host_req_ready,"GDN fault released pending DMA lease");s.hold_ar=false;s.end(false);require(s.ranges[0].committed==0&&s.ranges[1].committed==0&&s.ranges[2].committed==256,"faulted GDN publication/DMA drain");s.prepare(tile,Config{});s.start();s.end();
+ // The lease is captured with the primary descriptor. A follower accepted in
+ // SIZE precedes the primary's observed validation error and must still drain;
+ // a held fault result or CLEAR must not release its advertised AXI request.
+ for(bool clear:{false,true}){
+  s.prepare(tile,Config{});s.start(1);require(!s.d.done_valid&&s.cycle-s.group_start==1,"primary fault published before setup");
+  s.hold_ar=true;auto follower=s.side(false,0,86016,16,0x3000);require(!s.d.done_valid&&s.cycle-s.group_start==2,"follower was not accepted during SIZE");
+  s.wait([&]{return s.d.m_axi_dma_arvalid&&s.d.done_valid&&s.d.done_tag==s.gdn_tag;},"invalid primary plus held follower AR");
+  for(unsigned n=0;n<9;++n){s.tick();require(s.d.done_status==3&&s.pending.count(follower)&&!s.d.host_req_ready,"invalid primary lost held completion or lease");}
+  require(s.ranges[0].committed==0&&s.ranges[1].committed==0,"invalid primary published GDN data");
+  if(clear)s.cancel();
+  else{s.consume(s.gdn_tag);require(s.pending.count(follower)&&!s.d.host_req_ready,"primary validation error released follower");s.hold_ar=false;s.end(false);require(s.ranges[2].committed==1,"accepted pre-fault follower failed to drain");}
+  s.prepare(tile,Config{});s.start();s.end();
+ }
  for(unsigned point=0;point<4;++point){s.prepare(tile,Config{});s.start();bool store=point!=0;s.hold_ar=point==0;s.hold_aw=point==1;s.hold_w=point==2;s.hold_b=point==3;s.side(store,0,86016,16,0x3000);s.wait([&]{return point==0?s.d.m_axi_dma_arvalid:point==1?s.d.m_axi_dma_awvalid:point==2?s.d.m_axi_dma_wvalid:s.b_pending;},"held cancellation point");s.cancel();s.prepare(tile,Config{});s.start();s.end();}
  s.verify();require(s.overlap_cycles>0,"no actual native stream overlap");std::printf("{\"status\":\"PASS\",\"groups\":%u,\"completions\":%u,\"lease_rejections\":%u,\"cancellations\":%u,\"physical_writes\":%llu,\"both_local_clients_busy_cycles\":%llu,\"dma_AR\":%llu,\"dma_AW\":%llu,\"cycles\":%llu}\n",s.groups,s.completed,s.rejected,s.cancellations,(unsigned long long)s.physical,(unsigned long long)s.overlap_cycles,(unsigned long long)s.ar_count,(unsigned long long)s.aw_count,(unsigned long long)s.cycle);
 }catch(const std::exception&e){std::fprintf(stderr,"SYSTEM OVERLAP FAIL: %s\n",e.what());return 1;}}

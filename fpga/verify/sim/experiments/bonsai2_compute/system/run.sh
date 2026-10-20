@@ -30,7 +30,7 @@ PY
 "${VERILATOR:-verilator}" --cc --exe --assert -Wall -Wno-fatal \
  -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-PROCASSINIT \
  -I"$repo/fpga/rtl/lib" -I"$repo/fpga/rtl/vector" -I"$repo/fpga/rtl/attention" -I"$repo/fpga/experiments/bonsai2_compute" \
- --top-module bonsai2_system -GLOCAL_STREAM="${BONSAI2_LOCAL_STREAM:-0}" --Mdir "$work/obj" -CFLAGS "-std=c++17 -O2 ${BONSAI2_SYSTEM_CFLAGS:-}" \
+ --top-module bonsai2_system -GLOCAL_STREAM="${BONSAI2_LOCAL_STREAM:-0}" -GADDR_W="${BONSAI2_SYSTEM_ADDR_W:-40}" --Mdir "$work/obj" -CFLAGS "-std=c++17 -O2 ${BONSAI2_SYSTEM_CFLAGS:-}" \
  "${observe_flags[@]}" \
  "${link_flags[@]}" \
  "${sources[@]}" "$test_source" > "$work/verilate.log" 2>&1 || { cat "$work/verilate.log" >&2; exit 1; }

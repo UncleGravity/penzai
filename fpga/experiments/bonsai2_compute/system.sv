@@ -63,7 +63,9 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
     output wire m_axi_dma_bready
 );
     localparam [1:0] IDLE=0,START=1,RUN=2,DONE=3;
-    reg [1:0] state_q,parallel_state;
+    localparam [2:0] SIZE=4,VALIDATE=5;
+    reg [2:0] state_q;
+    reg [1:0] parallel_state;
     reg completion_locked,completion_owner;
     wire completion_dma=completion_locked?completion_owner:parallel_state==DONE;
     reg [31:0] parallel_tag;reg [7:0] parallel_status;
@@ -102,6 +104,7 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
     reg [101:0] offsets_q;
     reg [255:0] parameters_q,addresses_q;
     reg [63:0] external_address_q;
+    reg [15:0] weight_kib_q;
     reg [ADDR_W-1:0] weight_tile_address_q;
     reg [10:0] weight_tile_q,weight_tiles_q;
     reg compute_completed_q,dma_completed_q,weights_started_q,weights_completed_q,weights_aborted_q;
@@ -110,15 +113,27 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
     wire projection=op_q==8'd3;
     wire dma_owner=op_q==8'd4 || op_q==8'd5;
     wire [31:0] weight_beats=columns_q==16'd6144 ? 32'd432:32'd144;
-    // Canonical p1 is checked in full before its bounded rowblock field is
-    // used. Multiply only the 11-bit tile count by a fixed tile size in KiB.
-    wire projection_rows_ok=cfg_parameters[63:32]>=32'd16 &&
-        cfg_parameters[63:32]<=32'd16384 && cfg_parameters[35:32]==0;
-    wire [15:0] proposed_weight_kib=cfg_columns==16'd6144 ?
-        ({5'd0,cfg_parameters[46:36]}*16'd27) : ({5'd0,cfg_parameters[46:36]}*16'd9);
-    wire [64:0] proposed_weight_end={1'b0,cfg_external_address}+{39'd0,proposed_weight_kib,10'd0};
-    wire weight_range_ok=projection_rows_ok && cfg_external_address!=0 && cfg_external_address[3:0]==0 &&
-        (cfg_external_address>>ADDR_W)==0 && proposed_weight_end<=(65'd1<<ADDR_W);
+    // Admission captures the descriptor, then SIZE registers its bounded
+    // projection extent before VALIDATE adds the address. Neither stage starts
+    // a primary child. Keep p1's full-width check: its bounded tile field alone
+    // must never make a noncanonical row count valid.
+    wire projection_rows_ok=parameters_q[63:32]>=32'd16 &&
+        parameters_q[63:32]<=32'd16384 && parameters_q[35:32]==0;
+    wire [15:0] captured_tiles={5'd0,parameters_q[46:36]};
+    wire [15:0] short_weight_kib=(captured_tiles<<3)+captured_tiles;
+    wire [15:0] long_weight_kib=(short_weight_kib<<1)+short_weight_kib;
+    // One carry bit is sufficient for both operands. Small ADDR_W test
+    // variants retain all 26 extent bits instead of truncating an invalid span.
+    localparam integer WEIGHT_END_W=(ADDR_W>26?ADDR_W:26)+1;
+    localparam [WEIGHT_END_W-1:0] WEIGHT_ADDRESS_LIMIT=
+        {{(WEIGHT_END_W-1){1'b0}},1'b1}<<ADDR_W;
+    wire [WEIGHT_END_W-1:0] proposed_weight_end=
+        {{(WEIGHT_END_W-ADDR_W){1'b0}},external_address_q[ADDR_W-1:0]}+
+        {{(WEIGHT_END_W-26){1'b0}},weight_kib_q,10'd0};
+    wire weight_range_ok=projection_rows_ok && external_address_q!=0 && external_address_q[3:0]==0 &&
+        (external_address_q>>ADDR_W)==0 && proposed_weight_end<=WEIGHT_ADDRESS_LIMIT;
+    wire [7:0] descriptor_status=op_q>12?8'h80:(projection && !weight_range_ok)?8'h81:
+        (op_q>=6 && (byte_count_q!=0 || (op_q!=10 && op_q!=11 && external_address_q!=0)))?8'd3:0;
     localparam [ADDR_W-1:0] SHORT_TILE_BYTES=9216,LONG_TILE_BYTES=27648;
     wire [ADDR_W-1:0] weight_tile_step=columns_q==16'd6144 ? LONG_TILE_BYTES:SHORT_TILE_BYTES;
     wire weight_final_tile=weight_tile_q+11'd1==weight_tiles_q;
@@ -187,7 +202,10 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
     wire [271:0] memory_request_data,memory_response_data;
     wire [31:0] memory_tag;
     wire [7:0] memory_status;
-    wire use_dma=(state_q!=IDLE && dma_owner)||parallel_owner;
+    // Streaming DMA owns only the native span port; it never requests this
+    // legacy raw port. Keep its state off the compute response/ready path.
+    // Legacy DMA still retains raw ownership through held completion/drain.
+    wire use_dma=!LOCAL_STREAM && ((state_q!=IDLE && dma_owner)||parallel_owner);
     assign memory_req=use_dma?dma_req:compute_req;
     assign memory_control=use_dma?dma_control:compute_control;
     assign memory_request_data=use_dma?dma_data:compute_data;
@@ -392,7 +410,7 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
             source_region_q<=0;destination_region_q<=0;aux_region_q<=0;
             source_offset_q<=0;destination_offset_q<=0;aux_offset_q<=0;stride_q<=0;first_token_q<=0;
             first_block_q<=0;regions_q<=0;offsets_q<=0;parameters_q<=0;addresses_q<=0;
-            external_address_q<=0;byte_count_q<=0;compute_completed_q<=0;dma_completed_q<=0;
+            external_address_q<=0;byte_count_q<=0;weight_kib_q<=0;compute_completed_q<=0;dma_completed_q<=0;
             weight_tile_address_q<=0;weight_tile_q<=0;weight_tiles_q<=0;
             weights_started_q<=0;weights_completed_q<=0;weights_aborted_q<=0;inject_weight_error_q<=0;
         end else case(state_q)
@@ -405,10 +423,16 @@ module bonsai2_system #(parameter integer ADDR_W=40, parameter NATIVE_Q8=1, para
                 weight_tile_address_q<=cfg_external_address[ADDR_W-1:0];
                 weight_tile_q<=0;weight_tiles_q<=cfg_parameters[46:36];
                 compute_completed_q<=0;dma_completed_q<=0;weights_started_q<=0;weights_completed_q<=0;weights_aborted_q<=0;inject_weight_error_q<=0;
-                status_q<=cfg_op>12?8'h80:(cfg_op==3 && !weight_range_ok)?8'h81:
-                    (cfg_op>=6 && (cfg_byte_count!=0 || (cfg_op!=10 && cfg_op!=11 && cfg_external_address!=0)))?8'd3:0;
-                state_q<=(cfg_op>12 || (cfg_op==3 && !weight_range_ok) ||
-                    (cfg_op>=6 && (cfg_byte_count!=0 || (cfg_op!=10 && cfg_op!=11 && cfg_external_address!=0))))?DONE:START;
+                status_q<=0;
+                state_q<=SIZE;
+            end
+            SIZE:begin
+                weight_kib_q<=columns_q==16'd6144 ? long_weight_kib:short_weight_kib;
+                state_q<=VALIDATE;
+            end
+            VALIDATE:begin
+                status_q<=descriptor_status;
+                state_q<=descriptor_status!=0?DONE:START;
             end
             START:if(dma_owner?dma_ready:compute_ready)state_q<=RUN;
             RUN:begin
