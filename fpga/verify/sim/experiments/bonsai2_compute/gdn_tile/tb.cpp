@@ -10,11 +10,30 @@
 #ifndef TEST_LANES
 #define TEST_LANES 8
 #endif
+#ifndef TEST_CONTEXTS
+#define TEST_CONTEXTS 1
+#endif
 using namespace gdn_tile_test;
-constexpr unsigned lanes=TEST_LANES,input_beats=64+lanes*32;
+constexpr unsigned physical_lanes=TEST_LANES,contexts=TEST_CONTEXTS,lanes=physical_lanes*contexts,input_beats=64+lanes*32;
+static_assert(vector_rows>=lanes && vector_rows%lanes==0,"vector/tile geometry mismatch");
 struct Bench {
     Vbonsai2_gdn_tile d;
     uint64_t cycles=0,completions=0,cancellations=0;
+#ifdef TEST_PIPELINE_PROBE
+    bool profile=false;
+    unsigned tracked_inflight=0,max_inflight=0;
+    uint64_t arithmetic_cycles=0,mul_issues=0,add_issues=0,dual_issues=0,dual_returns=0,coincident_faults=0;
+    void pipeline(){
+        if(d.rst_n && !d.clear && d.probe_arithmetic && d.probe_fault && d.probe_mul_return && d.probe_add_return)++coincident_faults;
+        if(!profile)return;
+        check(d.probe_inflight==tracked_inflight,"arithmetic ownership ledger mismatch");
+        arithmetic_cycles+=d.probe_arithmetic;mul_issues+=d.probe_mul_issue;add_issues+=d.probe_add_issue;
+        dual_issues+=d.probe_mul_issue && d.probe_add_issue;dual_returns+=d.probe_mul_return && d.probe_add_return;
+        tracked_inflight+=d.probe_mul_issue+d.probe_add_issue;
+        check(tracked_inflight>=unsigned(d.probe_mul_return+d.probe_add_return),"unowned arithmetic result");
+        tracked_inflight-=d.probe_mul_return+d.probe_add_return;max_inflight=std::max(max_inflight,tracked_inflight);
+    }
+#endif
     uint32_t random=0x792568aa;
     bool output_held=false,done_held=false;
     std::array<uint32_t,4> held_data{};
@@ -24,6 +43,9 @@ struct Bench {
     void check(bool c,const char*m){if(!c)throw std::runtime_error(std::string(m)+" at cycle "+std::to_string(cycles));}
     void tick(){
         d.clk=0;d.eval();
+#ifdef TEST_PIPELINE_PROBE
+        pipeline();
+#endif
         if(d.rst_n && !d.clear){
             if(output_held){check(d.output_valid && d.output_row==held_row && d.output_beat==held_beat && d.output_last==held_last,"held output metadata changed");for(unsigned i=0;i<4;++i)check(d.output_data[i]==held_data[i],"held output data changed");}
             if(done_held){check(d.done_valid && d.done_tag==held_tag && d.done_status==held_status,"held completion changed");for(unsigned i=0;i<lanes;++i)check(d.done_attention[i]==held_attention[i],"held attention changed");}
@@ -50,6 +72,9 @@ struct Bench {
         d.input_valid=0;d.cfg_valid=1;d.output_ready=0;d.done_ready=0;for(unsigned i=0;i<7;++i)tick();d.cfg_valid=0;d.done_ready=1;tick();d.done_ready=0;check(d.cfg_ready,"failed to release service");++completions;
     }
     uint64_t positive(const Tile&c,unsigned base,bool stalled){
+#ifdef TEST_PIPELINE_PROBE
+        profile=!stalled;
+#endif
         uint64_t begin=cycles;start(c,base);unsigned sent=0,received=0;
         for(unsigned timeout=0;timeout<20000;++timeout){
             d.input_valid=sent<input_beats && (!stalled || next()%4!=0);if(sent<input_beats)input(c,base,sent,sent==input_beats-1);
@@ -59,7 +84,16 @@ struct Bench {
                 for(unsigned i=0;i<4;++i){auto expected=c.expected[base+received/32][(received%32)*4+i];if(d.output_data[i]!=expected){std::fprintf(stderr,"tag=%u row=%u key=%u got=%08x expected=%08x\n",c.tag,base+received/32,(received%32)*4+i,d.output_data[i],expected);check(false,"leaf semantic mismatch");}}
                 if(d.output_ready)++received;
             }
-            if(d.done_valid){check(sent==input_beats && received==lanes*32,"premature completion");auto elapsed=cycles-begin;finish(c,base,0);return elapsed;}
+            if(d.done_valid){check(sent==input_beats && received==lanes*32,"premature completion");auto elapsed=cycles-begin;
+#ifdef TEST_PIPELINE_PROBE
+                if(profile){
+                    check(arithmetic_cycles==1580+6*(contexts-1) && mul_issues==514*contexts && add_issues==385*contexts,"ordered arithmetic schedule changed");
+                    check(tracked_inflight==0 && max_inflight>=2 && dual_issues>0 && dual_returns>0,"missing pipeline overlap or undrained arithmetic");
+                    std::printf("PIPELINE {\"lanes\":%u,\"physical_lanes\":%u,\"contexts\":%u,\"arithmetic_cycles\":%llu,\"mul_issues\":%llu,\"add_issues\":%llu,\"dual_issues\":%llu,\"dual_returns\":%llu,\"max_inflight\":%u}\n",lanes,physical_lanes,contexts,(unsigned long long)arithmetic_cycles,(unsigned long long)mul_issues,(unsigned long long)add_issues,(unsigned long long)dual_issues,(unsigned long long)dual_returns,max_inflight);
+                }
+                profile=false;
+#endif
+                finish(c,base,0);return elapsed;}
             tick();if(accepted)++sent;
         }
         throw std::runtime_error("positive timeout");
@@ -89,23 +123,35 @@ int main(int argc,char**argv){
     try{
         if(argc!=2 && argc!=3)return 2;bool only=argc==3 && std::string(argv[2])=="--vectors-only";if(argc==3 && !only)return 2;
         const auto cases=read(argv[1]);if(cases.size()<2)throw std::runtime_error("insufficient vectors");Bench b;uint64_t clean=b.positive(cases[1],0,false),total=0,max_cycles=0,commands=0;
-        for(const auto&c:cases)for(unsigned base=0;base<8;base+=lanes){auto n=b.positive(c,base,true);total+=n;max_cycles=std::max(max_cycles,n);++commands;}
+        for(const auto&c:cases)for(unsigned base=0;base<vector_rows;base+=lanes){auto n=b.positive(c,base,true);total+=n;max_cycles=std::max(max_cycles,n);++commands;}
         unsigned failures=0;const auto c=cases[1];
         if(!only){
             auto bad=[&](Tile x,unsigned status,int beat=-1,unsigned word=0,uint32_t value=0x7fc00000,int last=input_beats-1){b.negative(x,status,beat,word,value,last);++failures;};
-            for(unsigned row:{0u,lanes-1})for(uint32_t v:{0x7fc00000u,0x7f800000u,0xff800000u,1u}){auto x=c;x.values[row]=v;bad(x,4);}
+            for(unsigned row=0;row<lanes;++row)if(row==0 || row==physical_lanes-1 || row==physical_lanes || row==lanes-1)for(uint32_t v:{0x7fc00000u,0x7f800000u,0xff800000u,1u}){auto x=c;x.values[row]=v;bad(x,4);}
             for(uint32_t v:{0xbf000000u,0x3f800001u,1u}){auto x=c;x.decay=v;bad(x,4);x=c;x.beta=v;bad(x,4);}
             for(uint32_t v:{0u,0x80000000u,0xbf800000u,0x7fc00000u,1u}){auto x=c;x.scale=v;bad(x,4);}
             for(unsigned beat:{0u,31u,32u,63u,64u,input_beats-1})for(unsigned word=0;word<4;++word)bad(c,4,int(beat),word,word==0?1u:word==1?0xff800000u:0x7fc00000u);
             for(int last:{0,31,32,63,64,int(input_beats-2),-1})bad(c,7,-1,0,0,last);
             auto overflow=c;overflow.state[lanes-1].fill(0x7f000000);overflow.k.fill(bits(1));bad(overflow,8);
             overflow=c;overflow.values[lanes-1]=0x7f000000;overflow.k.fill(bits(2));overflow.q.fill(bits(1));bad(overflow,8);
+            // Force failures on clocks where the other arithmetic pipeline
+            // also retires a good result. Neither return may publish state.
+            overflow=c;overflow.state={};overflow.k={};overflow.k[1]=bits(4);overflow.state[lanes-1][1]=0x7f000000;bad(overflow,8);
+            overflow=c;overflow.state={};overflow.k={};overflow.q={};overflow.beta=0;overflow.q[1]=bits(4);overflow.state[lanes-1][1]=0x7f000000;bad(overflow,8);
+            overflow=c;overflow.state={};overflow.k={};overflow.k[0]=bits(.5f);overflow.state[lanes-1][0]=0x7f600000;overflow.values[lanes-1]=0x7f600000;bad(overflow,8);
+            overflow=c;overflow.state={};overflow.k={};overflow.q={};overflow.beta=0;overflow.q[0]=overflow.q[1]=bits(1);overflow.state[lanes-1][0]=overflow.state[lanes-1][1]=0x7f400000;bad(overflow,8);
+            // Final scale failure must not expose the already-updated tile.
+            overflow=c;overflow.scale=0x7f600000;overflow.values[lanes-1]=bits(2);bad(overflow,8);
             // Coincident framing and value errors retain deterministic priority.
             bad(c,7,0,3,0x7fc00000,0);
-            for(unsigned delay:{0u,1u,31u,32u,63u,64u,input_beats-1,input_beats,input_beats+5,1000u,2800u,4000u,7000u})b.cancel(c,delay);
+            for(unsigned delay:{0u,1u,31u,63u,input_beats-1,input_beats,input_beats+5,input_beats+16,input_beats+17,input_beats+779,input_beats+800,input_beats+811,input_beats+1574})b.cancel(c,delay);
             b.cancel(c,0,false,true);b.cancel(c,500,true);b.cancel(c,0,true,true);
         }
+#ifdef TEST_PIPELINE_PROBE
+        if(!only)b.check(b.coincident_faults>=4,"missing simultaneous-result fault coverage");
+        std::printf("PIPELINE_FAULTS {\"coincident_faults\":%llu}\n",(unsigned long long)b.coincident_faults);
+#endif
         uint64_t model_cycles=clean*(2048/lanes)*18;
-        std::printf("{\"status\":\"pass\",\"lanes\":%u,\"vector_tiles\":%llu,\"vector_rows\":%llu,\"negative_cases\":%u,\"completions\":%llu,\"cancellations\":%llu,\"clean_cycles_per_tile\":%llu,\"stalled_max_cycles_per_tile\":%llu,\"stalled_mean_cycles_per_tile\":%.3f,\"serial_cycles_2048_rows_18_layers\":%llu,\"serial_seconds_at_225mhz\":%.9g,\"payload_storage_bytes\":%u,\"note\":\"lockstep sequential row arithmetic; excludes DMA, packing and other operations; no measured frequency claim\"}\n",lanes,(unsigned long long)commands,(unsigned long long)(commands*lanes),failures,(unsigned long long)b.completions,(unsigned long long)b.cancellations,(unsigned long long)clean,(unsigned long long)max_cycles,double(total)/commands,(unsigned long long)model_cycles,double(model_cycles)/225e6,(lanes+2)*512);
+        std::printf("{\"status\":\"pass\",\"lanes\":%u,\"vector_tiles\":%llu,\"vector_rows\":%llu,\"negative_cases\":%u,\"completions\":%llu,\"cancellations\":%llu,\"clean_cycles_per_tile\":%llu,\"stalled_max_cycles_per_tile\":%llu,\"stalled_mean_cycles_per_tile\":%.3f,\"serial_cycles_2048_rows_18_layers\":%llu,\"serial_seconds_at_225mhz\":%.9g,\"payload_storage_bytes\":%u,\"note\":\"ordered pipelined row arithmetic; excludes DMA, packing and other operations; no measured frequency claim\"}\n",lanes,(unsigned long long)commands,(unsigned long long)(commands*lanes),failures,(unsigned long long)b.completions,(unsigned long long)b.cancellations,(unsigned long long)clean,(unsigned long long)max_cycles,double(total)/commands,(unsigned long long)model_cycles,double(model_cycles)/225e6,(lanes+2)*512);
     }catch(const std::exception&e){std::fprintf(stderr,"GDN TILE FAIL: %s\n",e.what());return 1;}
 }
