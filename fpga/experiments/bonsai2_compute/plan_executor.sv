@@ -129,12 +129,16 @@ module bonsai2_plan_executor #(parameter integer ADDR_W=40) (
     // can then advance to ISSUE: its registered validation fault suppresses
     // ISSUE, including when another event already sent the machine to DRAIN.
     wire active=state!=IDLE&&state!=DONE;
-    wire decode_event=state==CHECK&&(record_status!=0||patch_error!=0);
+    wire decode_check=state==CHECK;
     wire fetch_event=active&&!halted&&(fetch_failed||fetch_fault_now);
     wire completion_event=active&&completion&&completion_status!=0;
-    reg decode_fault_q,fetch_fault_q,completion_fault_q;
+    reg decode_checked_q,fetch_fault_q,completion_fault_q;
     reg [31:0] decode_pc_q,fetch_pc_q,completion_pc_q;
     reg [7:0] decode_status_q,completion_status_q;
+    // Capture every CHECK result; only the registered nonzero status denotes
+    // a fault. Wide schema validation must not drive the PC/status register
+    // enables. The check marker and its payload advance on the same edge.
+    wire decode_fault_q=decode_checked_q&&decode_status_q!=0;
     wire fault_valid=decode_fault_q||fetch_fault_q||completion_fault_q;
     wire fault_stop=fault_valid||fetch_event||completion_event;
     // All PC comparisons use independently registered candidates; none takes
@@ -167,7 +171,7 @@ module bonsai2_plan_executor #(parameter integer ADDR_W=40) (
             fetch_failed<=0;fetch_failed_pc<=0;patch_error<=0;done_status<=0;
             completed_records<=0;failed_record<=32'hffffffff;cycles<=0;command_cycles<=0;
             next_pc<=0;record_pc<=0;halted<=0;record_followers<=0;
-            decode_fault_q<=0;fetch_fault_q<=0;completion_fault_q<=0;
+            decode_checked_q<=0;fetch_fault_q<=0;completion_fault_q<=0;
             decode_pc_q<=0;fetch_pc_q<=0;completion_pc_q<=0;
             decode_status_q<=0;completion_status_q<=0;
             group_hold<=0;group_base<=0;group_end<=0;group_good<=0;
@@ -175,8 +179,8 @@ module bonsai2_plan_executor #(parameter integer ADDR_W=40) (
             primary_op<=0;side_op<=0;primary_cycles<=0;side_cycles<=0;
             for(i=0;i<13;i=i+1)begin counts[i]<=0;active_cycles[i]<=0;end
         end else begin
-            decode_fault_q<=decode_event;fetch_fault_q<=fetch_event;completion_fault_q<=completion_event;
-            if(decode_event)begin decode_pc_q<=record_pc;decode_status_q<=patch_error!=0?patch_error:record_status;end
+            decode_checked_q<=decode_check;fetch_fault_q<=fetch_event;completion_fault_q<=completion_event;
+            if(decode_check)begin decode_pc_q<=record_pc;decode_status_q<=patch_error!=0?patch_error:record_status;end
             if(fetch_event)fetch_pc_q<=fetch_failed?fetch_failed_pc:fetched;
             if(completion_event)begin completion_pc_q<=completion_pc;completion_status_q<=completion_status;end
             if(report_fault&&active)begin failed_record<=fault_pc;done_status<=fault_status;end
