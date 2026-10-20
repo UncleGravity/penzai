@@ -41,10 +41,17 @@ module reduce32_folded (
     assign valid_out = rst_n && final_valid;
     assign sum = final_sum;
 
+    // Private payload needs no reset: a complete accepted vector replaces it
+    // before busy permits any subtree launch. A capture during reset is inert;
+    // ownership and both arithmetic trees still flush below. Keep the reset
+    // tree off this wide payload's clock enable.
+    always @(posedge clk) begin
+        if (valid_in && !busy) snapshot <= in;
+    end
+
     always @(posedge clk) begin
         if (!rst_n) begin
             busy <= 0;
-            snapshot <= 0;
             issue_count <= 0;
             root_count <= 0;
             roots <= 0;
@@ -53,7 +60,6 @@ module reduce32_folded (
             final_launch <= 0;
             if (valid_in && ready_in) begin
                 busy <= 1;
-                snapshot <= in;
                 issue_count <= 0;
                 root_count <= 0;
             end
