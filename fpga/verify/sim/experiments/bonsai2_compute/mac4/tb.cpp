@@ -1,4 +1,5 @@
 #include "Vbonsai2_mac4.h"
+#include "Vbonsai2_mac4___024root.h"
 #include "verilated.h"
 #include "../gdn/oracle.h"
 #include <array>
@@ -16,7 +17,11 @@ struct Sim{
     Vbonsai2_mac4 d;uint64_t cycles=0,cases=0,accepted=0,cancelled=0;uint32_t tag=0;
     double max_abs=0,max_relative=0;bool pauses=true;
     Sim(){d.rst_n=0;step();step();d.rst_n=1;step();}
-    void step(){d.clk=0;d.eval();d.clk=1;d.eval();d.clk=0;d.eval();++cycles;}
+    void step(){
+        d.clk=0;d.eval();d.clk=1;d.eval();d.clk=0;d.eval();++cycles;
+        check(d.rootp->bonsai2_mac4__DOT__reserved_q<=4&&d.rootp->bonsai2_mac4__DOT__count_q<=4,
+            "MAC four-entry reservation/product bounds");
+    }
     void start(unsigned count){
         check(d.cfg_ready,"MAC launch readiness");d.cfg_valid=1;d.cfg_terms=count;d.cfg_tag=++tag;d.done_ready=0;step();
         d.cfg_valid=0;d.cfg_terms=0;d.cfg_tag=0;d.eval();
@@ -49,6 +54,69 @@ struct Sim{
         if(!pauses){check(cycles-begin<=data.size()*6+30,"continuous-input throughput regression");if(data.size()>1)std::printf("MAC4_MEASURE terms=%zu cycles=%llu ordered_exact=1\n",data.size(),(unsigned long long)(cycles-begin));}
     }
 };
+static void control_boundaries(Sim&s,const Beat&base){
+    auto&r=*s.d.rootp;
+    auto wait=[&](auto predicate){for(unsigned age=0;!predicate();++age){check(age<40&&!s.d.done_valid,"MAC targeted boundary timeout");s.step();}};
+    auto cancel=[&](bool reset){
+        if(reset)s.d.rst_n=0;else s.d.clear=1;s.step();
+        check(!s.d.done_valid&&!s.d.input_ready&&!s.d.cfg_ready,"MAC targeted cancellation ports");
+        s.d.rst_n=1;s.d.clear=0;s.step();
+        for(unsigned age=0;age<24;++age){check(!s.d.done_valid,"MAC targeted stale completion");s.step();}
+        ++s.cancelled;s.run({base});
+    };
+    Beat invalid=base;invalid.data[0]=0x7fc00000;
+    s.pauses=false;
+    // A captured malformed slot and a preceding add return release two distinct
+    // reservations. Exercise operand and framing failures on precisely that edge.
+    for(bool bad_frame:{false,true}){
+        s.start(3);s.send(base,false);
+        wait([&](){return r.bonsai2_mac4__DOT__arithmetic__BRA__0__KET____DOT__addition__DOT__valid_s3;});
+        s.send(bad_frame?base:invalid,bad_frame);
+        check(r.bonsai2_mac4__DOT__pending_bad&&r.bonsai2_mac4__DOT__add_return&&
+            r.bonsai2_mac4__DOT__reserved_q==2&&!s.d.input_ready,"MAC bad slot/add return alignment");
+        s.step();check(r.bonsai2_mac4__DOT__reserved_q==0&&!r.bonsai2_mac4__DOT__pending_q,
+            "MAC simultaneous two-reservation release");s.finish(bad_frame?7:4);
+    }
+    // CLEAR/reset must discard an accepted but unlaunched slot, even if malformed.
+    for(bool malformed:{false,true})for(bool reset:{false,true}){
+        s.start(1);s.send(malformed?invalid:base,true);
+        check(r.bonsai2_mac4__DOT__pending_q&&r.bonsai2_mac4__DOT__reserved_q==1,
+            "MAC captured cancellation slot");cancel(reset);
+    }
+    Beat large=base;large.data[0]=0x7effffff;large.weight[0]=bits(1);
+    // A later malformed slot cannot mask an earlier overflowing ordered sum,
+    // including when both failures become visible on the very same edge.
+    for(bool bad_frame:{false,true}){
+        s.start(4);s.send(large,false);s.send(large,false);
+        wait([&](){return r.bonsai2_mac4__DOT__retired_q==1&&
+            r.bonsai2_mac4__DOT__arithmetic__BRA__0__KET____DOT__addition__DOT__valid_s3;});
+        s.send(bad_frame?base:invalid,bad_frame);
+        check(r.bonsai2_mac4__DOT__pending_bad&&r.bonsai2_mac4__DOT__arithmetic_fault,
+            "MAC simultaneous earlier arithmetic/later input failure");
+        s.finish(8);
+    }
+    // The final add must cross the publication fence: its raw fault cannot
+    // expose a successful completion, and CLEAR can still discard that decision.
+    for(unsigned mode=0;mode<3;++mode){
+        s.start(2);s.send(large,false);s.send(large,true);
+        wait([&](){return r.bonsai2_mac4__DOT__arithmetic_fault&&r.bonsai2_mac4__DOT__add_return;});
+        check(!s.d.done_valid,"MAC raw final fault is private");s.step();
+        check(r.bonsai2_mac4__DOT__arithmetic_fault_q&&!s.d.done_valid&&!s.d.input_ready,
+            "MAC final fault publication fence");
+        if(mode==0)s.finish(8);else cancel(mode==2);
+    }
+    // A product fault may be discovered on an input acceptance edge. The newly
+    // captured private slot is discarded, and cannot launch or publish a result.
+    Beat overflow=base;overflow.data[0]=0x7f7fffff;overflow.weight[0]=bits(2);
+    s.start(3);s.send(overflow,false);
+    wait([&](){return r.bonsai2_mac4__DOT__arithmetic_fault;});
+    check(s.d.input_ready,"MAC registered arithmetic decision boundary");s.send(base,false);
+    check(r.bonsai2_mac4__DOT__arithmetic_fault_q&&r.bonsai2_mac4__DOT__pending_q&&
+        !r.bonsai2_mac4__DOT__multiply_start&&!s.d.input_ready&&!s.d.done_valid,
+        "MAC pending input suppressed by registered fault");s.finish(8);
+    s.pauses=true;
+    std::puts("MAC4_CONTROL bad_slot_add_return=2 pending_cancellations=4 same_edge_fault_priority=2 final_fault_fences=3 fault_edge_acceptance=1");
+}
 int main(int argc,char**argv){
     Verilated::commandArgs(argc,argv);Sim s;uint32_t random=0x8923fb15;
     auto next=[&](){random^=random<<13;random^=random>>17;random^=random<<5;return bits(float(int(random%20001)-10000)/4096);};
@@ -84,6 +152,7 @@ int main(int argc,char**argv){
     s.start(4);s.send(large,false);s.send(large,false);s.send(invalid,false);s.finish(8);
     s.start(4);s.send(base,false);s.send(base,false);s.send(invalid,false);s.finish(4);
     s.pauses=true;
+    control_boundaries(s,base);
     if(argc==2){
         std::ifstream f(argv[1]);check(bool(f),"real MAC vectors");unsigned count=0;f>>count;
         for(unsigned c=0;c<count;++c){unsigned terms=0;f>>std::dec>>terms;check(terms>0&&terms<=8192,"real MAC term count");std::vector<Beat>data(terms);

@@ -4,7 +4,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../../../../.." && pwd)"
 work="${WORK_DIR:-$repo/.zig-cache/bonsai2-mac4}"
 mkdir -p "$work"
-"${VERILATOR:-verilator}" --cc --exe --assert -Wall -Wno-fatal \
+"${VERILATOR:-verilator}" --cc --exe --assert --public-flat-rw -Wall -Wno-fatal \
   -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL --top-module bonsai2_mac4 --Mdir "$work/obj" \
   -CFLAGS "-std=c++17 -O2 -ffp-contract=off -fno-fast-math" \
   "$repo/fpga/experiments/bonsai2_compute/mac4.v" \
