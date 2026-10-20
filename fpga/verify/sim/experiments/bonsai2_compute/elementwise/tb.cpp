@@ -57,7 +57,14 @@ int main(int argc,char**argv){
     for(unsigned op=0;op<5;++op)for(unsigned operand=0;operand<(op==2?1u:2u);++operand)for(uint32_t bad:{1u,0x80000001u,0x7f800000u,0xff800000u,0x7fc00001u}){
         s.configure(op);s.populate(128);s.memory[operand][3]=bad;auto before=s.memory;s.start();require(s.finish()==4,"bad operand status");require(s.memory==before,"bad first beat wrote memory");++s.cases;
     }
-    for(unsigned op:{0u,1u,3u,4u}){s.configure(op);s.populate(128);s.memory[0][0]=bits(32);s.memory[1][0]=0x7f7fffff;s.start();require(s.finish()==8,"saturated result status");++s.cases;}
+    for(unsigned op:{0u,1u,3u,4u}){
+        s.configure(op);s.populate(128);s.memory[0][0]=bits(32);s.memory[1][0]=0x7f7fffff;
+        auto before=s.memory;auto writes=s.writes;s.start();require(s.finish()==8,"saturated result status");
+        require(s.memory==before && s.writes==writes,"bad first result escaped private storage");++s.cases;
+        // Recover without CLEAR: every successful beat must replace failed
+        // private results before they can reach scratch memory.
+        s.good(op,128);
+    }
     for(unsigned fault=1;fault<=4;++fault){s.configure();s.populate(128);s.fault=fault;s.fault_request=s.requests+(fault==4?3:1);s.start();require(s.finish()==5,"scratch failure status");s.fault=0;s.fault_request=0;++s.cases;}
     for(unsigned op=0;op<5;++op)for(unsigned age:{1u,7u,18u,29u,44u,70u})for(bool reset:{false,true}){
         s.configure(op);s.populate(128);s.start();for(unsigned i=0;i<age;++i)s.tick();

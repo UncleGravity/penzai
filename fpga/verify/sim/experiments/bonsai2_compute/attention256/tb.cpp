@@ -94,14 +94,17 @@ struct Sim {
         for(int i=0;i<7;++i){tick();low();check(d.done_valid&&d.done_status==status&&d.done_tag==requests&&!d.cfg_ready&&!d.q_ready&&!d.k_ready&&!d.v_ready&&!d.output_valid,"held completion");}
         d.done_ready=1;tick();d.done_ready=0;low();check(d.cfg_ready&&!d.busy,"completion retirement");}
     // Fault stream 0/1/2, mode 1 early/missing LAST, 2 nonfinite, 3 both,
-    // mode4 F32 subnormal. A correct frame is otherwise always supplied.
+    // mode4 F32 subnormal. Stream3 corrupts the output counter on the first
+    // returned packet to exercise internal framing faults and slot retirement.
+    // A correct frame is otherwise always supplied.
     std::vector<uint32_t> run(const Case &c,bool stalls=false,int fault_stream=-1,size_t fault_beat=0,int mode=0){
-        begin(c.tokens,c.history);std::vector<uint32_t> out;size_t qi=0,ki=0,vi=0;bool qhold=false,khold=false,vhold=false;
+        begin(c.tokens,c.history);std::vector<uint32_t> out;size_t qi=0,ki=0,vi=0;bool qhold=false,khold=false,vhold=false,injected=false;
         const size_t nq=c.q.size()/8,nkv=c.k.size()/8;std::array<uint32_t,8> held{};bool stalled=false;
         for(uint64_t i=0;i<50000000;++i){
             low();if(d.done_valid){check(fault_stream>=0||out.size()==c.q.size(),"short output");
                 if(fault_stream<0)check(qi==nq&&ki==nkv&&vi==nkv,"short input acceptance");
-                quiet();finish(fault_stream<0?0:(mode==1||mode==3?2:3));return out;}
+                if(fault_stream==3)check(injected,"missing output framing injection");
+                quiet();finish(fault_stream<0?0:fault_stream==3?4:(mode==1||mode==3?2:3));return out;}
             if(!qhold&&qi<nq&&(!stalls||i%7!=2))qhold=true;
             if(!khold&&ki<nkv&&(!stalls||i%11!=3))khold=true;
             if(!vhold&&vi<nkv&&(!stalls||i%13!=5))vhold=true;
@@ -114,10 +117,15 @@ struct Sim {
             if(fault_stream==1&&ki==fault_beat){if(mode==1||mode==3)d.k_last=!d.k_last;if(mode>=2)d.k_data[0]=(d.k_data[0]&0xffff0000)|0x7c00;}
             if(fault_stream==2&&vi==fault_beat){if(mode==1||mode==3)d.v_last=!d.v_last;if(mode>=2)d.v_data[0]=(d.v_data[0]&0xffff0000)|0x7e01;}
             d.output_ready=!stalls||i%9<4;low();
+            if(fault_stream==3 && !injected && d.output_valid && d.output_ready){
+                // Premature LAST, or an out-of-range packet, respectively.
+                d.rootp->bonsai2_attention256__DOT__out_count=mode==1?nq-1:nq;
+                injected=true;low();
+            }
             if(stalled){check(d.output_valid,"lost held output");for(int x=0;x<8;++x)check(d.output_data[x]==held[x],"held output changed");}
             stalled=d.output_valid&&!d.output_ready;
             if(stalled)for(int x=0;x<8;++x)held[x]=d.output_data[x];
-            if(d.output_valid&&d.output_ready){size_t b=out.size()/8;check(d.output_token==b/256&&d.output_head==(b/32)%8&&d.output_beat==b%32&&bool(d.output_last)==(b+1==nq),"output coordinates");for(int x=0;x<8;++x)out.push_back(d.output_data[x]);}
+            if(d.output_valid&&d.output_ready){size_t b=out.size()/8;if(fault_stream!=3)check(d.output_token==b/256&&d.output_head==(b/32)%8&&d.output_beat==b%32&&bool(d.output_last)==(b+1==nq),"output coordinates");for(int x=0;x<8;++x)out.push_back(d.output_data[x]);}
             bool qf=d.q_valid&&d.q_ready,kf=d.k_valid&&d.k_ready,vf=d.v_valid&&d.v_ready;
             tick();if(qf){++qi;qhold=false;}if(kf){++ki;khold=false;}if(vf){++vi;vhold=false;}
         }check(false,"run watchdog");return out;
@@ -146,6 +154,8 @@ int main(int argc,char **argv){
     auto c=synthetic(1,0);
     for(int stream=0;stream<3;++stream)for(int mode=1;mode<=3;++mode)for(size_t beat:{size_t(0),size_t(17),size_t(stream?63:255)}){s.run(c,true,stream,beat,mode);++faults;}
     s.run(c,false,0,0,4);s.run(c,false,0,0,5);faults+=2;
+    for(int mode:{1,2}){s.run(c,false,3,0,mode);++faults;
+        auto got=s.run(c,true);auto ref=reference(c);for(size_t i=0;i<got.size();++i)check(std::abs(value(got[i])-ref[i])<0.0002,"output fault recovery without CLEAR");}
     for(auto p:{std::pair<unsigned,unsigned>{0,0},{9,0},{15,0},{1,512},{8,505},{8,131071}}){s.begin(p.first,p.second);s.finish(1);++faults;}
     // F16 subnormal input is allowed and the production widening policy is FTZ.
     c.v.assign(c.v.size(),1);auto sub=s.run(c,true);for(auto x:sub)check(x==0,"F16 subnormal widening contract");++exact;

@@ -141,12 +141,15 @@ module bonsai2_attention256 (
                         else mask_token<=mask_token+1'b1;
                     end
                     if(output_fire)out_count<=out_count+1'b1;
+                    // DONE gates all private slot use and resets the kernel.
+                    // Retire a failed command through state, keeping framing
+                    // and numeric classification off slot occupancy updates.
+                    // Admission/CLEAR initializes every slot for its next owner.
                     if(framing_failure || numeric_failure) begin
                         done_status<=framing_failure?8'd2:8'd3;state<=DONE;
-                        q_full<=0;k_full<=0;v_full<=0;
                     end else if(output_fire && (bad_f32(kernel_output) ||
                         kernel_output_last!=output_last || kernel_output_keep!=32'hffffffff || out_count>=q_extent)) begin
-                        done_status<=4;state<=DONE;q_full<=0;k_full<=0;v_full<=0;
+                        done_status<=4;state<=DONE;
                     end else if(kernel_done) begin
                         done_status<=(q_count!=q_extent || k_count!=kv_extent || v_count!=kv_extent ||
                             out_count!=q_extent || q_full || k_full || v_full || mask_position!=total_q)?8'd4:8'd0;

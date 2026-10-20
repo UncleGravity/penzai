@@ -103,11 +103,21 @@ module bonsai2_elementwise (
     wire memory_bad=mem_rsp_status!=0 || mem_rsp_tag!=done_tag || (memory_write? |mem_rsp_data:|mem_rsp_data[271:128]);
     wire [127:0] arithmetic_result=op_q==ADD?sums:products;
     wire arithmetic_valid=op_q==ADD?(&add_valid):(&mul_valid);
+    // Results stay private until validation selects WRITE. Keep classification
+    // off the payload clock enables; failed words cannot reach scratch, and
+    // every subsequent successful beat replaces the complete result vector.
+    always @(posedge clk) begin
+        if(!rst_n || clear)result_q<=0;
+        else begin
+            if(state==WAIT_ARITH && arithmetic_valid)result_q<=arithmetic_result;
+            if(state==SWIGLU_RUN && sw_valid)result_q[scalar_out[1:0]*32+:32]<=sw_data;
+        end
+    end
     always @(posedge clk) begin
         if(!rst_n || clear) begin
             state<=IDLE;op_q<=0;scalar_in<=0;scalar_out<=0;beats_q<=0;beat_q<=0;
             source_region<=0;aux_region<=0;destination_region<=0;source_offset<=0;aux_offset<=0;destination_offset<=0;
-            a_q<=0;b_q<=0;result_q<=0;sigmoid_q<=0;mem_wait_q<=0;done_tag<=0;done_status<=0;
+            a_q<=0;b_q<=0;sigmoid_q<=0;mem_wait_q<=0;done_tag<=0;done_status<=0;
         end else begin
             if(mem_req_valid && mem_req_ready)mem_wait_q<=1;
             if(memory_complete)mem_wait_q<=0;
@@ -136,7 +146,7 @@ module bonsai2_elementwise (
                 START:state<=WAIT_ARITH;
                 WAIT_ARITH:if(arithmetic_valid)begin
                     if(bad_result(arithmetic_result))begin done_status<=8;state<=DONE;end
-                    else begin result_q<=arithmetic_result;state<=WRITE;end
+                    else state<=WRITE;
                 end
                 SWIGLU_RUN:begin
                     if(sw_input && sw_ready)scalar_in<=scalar_in+1'b1;
@@ -144,7 +154,7 @@ module bonsai2_elementwise (
                         if(|sw_status || bad(sw_data) || sw_data[30:0]==31'h7f7fffff)begin done_status<=8;state<=DONE;end
                         else if(sw_last!=(scalar_out==3))begin done_status<=7;state<=DONE;end
                         else begin
-                            result_q[scalar_out[1:0]*32+:32]<=sw_data;scalar_out<=scalar_out+1'b1;
+                            scalar_out<=scalar_out+1'b1;
                             if(scalar_out==3)state<=WRITE;
                         end
                     end
