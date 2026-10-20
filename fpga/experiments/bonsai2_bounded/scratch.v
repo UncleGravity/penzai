@@ -66,7 +66,7 @@ module bonsai2_scratch_adapter #(
     output wire q8_rd_rsp_ready,
     input wire [1087:0] q8_rd_rsp_data
 );
-    localparam [2:0] IDLE=0, WRITE=1, DRAIN=2, READ_REQ=3, READ_RSP=4, RESP=5;
+    localparam [2:0] IDLE=0, WRITE=1, DRAIN=2, READ_REQ=3, READ_RSP=4, RESP=5, CHECK=6;
     localparam [7:0] OK=0, BAD_ALIGNMENT=1, OUT_OF_BOUNDS=2, BAD_OPERANDS=3;
     reg [2:0] state;
     reg [63:0] control_q;
@@ -80,17 +80,20 @@ module bonsai2_scratch_adapter #(
         {2'b00,region[0],control_q[54:49]};
     wire raw_wave = control_q[36]; // byte offset bit 4
     wire [11:0] raw_addr = control_q[48:37]; // byte offset bits 16:5
-    wire command_raw = !req_control[59];
-    wire command_write = req_control[60];
-    wire [16:0] command_offset = req_control[48:32];
-    wire bad_operands = req_control[63] ||
-        ((command_raw || !EXTENDED_Q8) && (|req_control[62:61])) ||
-        (!command_write && (|req_data)) ||
-        (command_raw && ((|req_control[57:49]) || (|req_data[271:128]))) ||
+    // Validate the accepted copy in CHECK. Address generation and payload
+    // reduction in callers must not extend through this adapter's state mux.
+    // No native request is visible until the captured descriptor passes.
+    wire command_raw = !control_q[59];
+    wire command_write = control_q[60];
+    wire [16:0] command_offset = control_q[48:32];
+    wire bad_operands = control_q[63] ||
+        ((command_raw || !EXTENDED_Q8) && (|control_q[62:61])) ||
+        (!command_write && (|data_q)) ||
+        (command_raw && ((|control_q[57:49]) || (|data_q[271:128]))) ||
         (!command_raw && (|command_offset));
     wire bad_alignment = command_raw && (|command_offset[3:0]);
     wire out_of_bounds = command_raw &&
-        (req_control[58] ? command_offset >= 17'd65536 :
+        (control_q[58] ? command_offset >= 17'd65536 :
                            command_offset >= 17'd98304);
     wire [7:0] command_status = bad_operands ? BAD_OPERANDS :
         bad_alignment ? BAD_ALIGNMENT : out_of_bounds ? OUT_OF_BOUNDS : OK;
@@ -143,8 +146,12 @@ module bonsai2_scratch_adapter #(
                     control_q <= req_control;
                     data_q <= req_data;
                     rsp_tag <= req_control[31:0];
-                    rsp_status <= command_status;
+                    rsp_status <= OK;
                     rsp_data <= 0;
+                    state <= CHECK;
+                end
+                CHECK: begin
+                    rsp_status <= command_status;
                     state <= command_status != OK ? RESP :
                         command_write ? WRITE : READ_REQ;
                 end

@@ -17,7 +17,7 @@ if [[ $# -eq 1 ]]; then args+=(+trace="$1"); fi
 "${VERILATOR:-verilator}" --binary --timing --assert -Wall -Wno-fatal \
   -Wno-DECLFILENAME -Wno-PROCASSINIT -Wno-UNUSEDSIGNAL \
   -Wno-UNUSEDPARAM -Wno-PINCONNECTEMPTY -Wno-BLKSEQ \
-  --Mdir "$work/obj" --top-module bonsai2_scratch_tb -GEXTENDED_Q8="${EXTENDED_Q8:-0}" \
+  --Mdir "$work/obj" --top-module bonsai2_scratch_tb -GEXTENDED_Q8="${EXTENDED_Q8:-0}" -GSTAGED_ADMISSION="${STAGED_ADMISSION:-1}" \
   "$here/tb.sv" "$repo/fpga/experiments/bonsai2_bounded/scratch.v" \
   "$repo/fpga/rtl/engine/arenas.v" > "$work/build.log" 2>&1 || {
     cat "$work/build.log" >&2; exit 1;

@@ -1,7 +1,7 @@
 `timescale 1ns/1ps
 `default_nettype none
 
-module bonsai2_scratch_tb #(parameter EXTENDED_Q8=0);
+module bonsai2_scratch_tb #(parameter EXTENDED_Q8=0,parameter STAGED_ADMISSION=1);
     localparam integer Q8_BLOCKS=EXTENDED_Q8?256:64;
     reg clk=0;
     always #5 clk=~clk;
@@ -20,7 +20,7 @@ module bonsai2_scratch_tb #(parameter EXTENDED_Q8=0);
     wire gate_rs=!hold_rs && (!random_stalls || cycles%13 >= 4);
     integer native_writes=0,native_reads=0,commands=0,trace_commands=0;
     integer write_stalls=0,read_stalls=0,native_response_stalls=0,response_stalls=0;
-    integer canceled=0;
+    integer canceled=0,setup_cancels=0,check_cycles=0;
     reg active=0;
     reg [63:0] active_control;
     reg [271:0] active_payload;
@@ -227,6 +227,13 @@ module bonsai2_scratch_tb #(parameter EXTENDED_Q8=0);
             active=0;
             previous_stall=0;
         end else begin
+            if(STAGED_ADMISSION && dut.state==6) begin
+                if(req_ready || rsp_valid || r_wr_valid || query_wr_valid || q8_wr_valid ||
+                   r_rd_req_valid || query_rd_req_valid || q8_rd_req_valid ||
+                   r_rd_rsp_ready || query_rd_rsp_ready || q8_rd_rsp_ready)
+                    $fatal(1,"CHECK exposed native access or response");
+                check_cycles=check_cycles+1;
+            end
             if(previous_stall && (!rsp_valid || {rsp_tag,rsp_status,rsp_data}!==previous_response))
                 $fatal(1,"response changed under backpressure");
             previous_stall=rsp_valid && !rsp_ready;
@@ -413,6 +420,61 @@ module bonsai2_scratch_tb #(parameter EXTENDED_Q8=0);
         random_stalls=1;
     endtask
 
+    task automatic setup_cancellation_tests;
+        integer before_access,test_token,test_block;
+        reg [63:0] c;
+        reg [271:0] p;
+        random_stalls=0;
+        for(integer region=0;region<4;region=region+1) begin
+            test_token=region<2?0:7;
+            test_block=region<2?0:Q8_BLOCKS-1;
+            transact(control(region,1,0,test_token,test_block,900),pattern(5000+region,region<2),0,0);
+            for(integer reset_case=0;reset_case<2;reset_case=reset_case+1)
+            for(integer writing=0;writing<2;writing=writing+1)
+            for(integer invalid=0;invalid<2;invalid=invalid+1) begin
+                c=control(region,writing!=0,0,test_token,test_block,901)|(invalid?64'b1<<63:64'd0);
+                p=writing!=0?pattern(6000+region,region<2):272'd0;
+                before_access=native_writes+native_reads;
+                issue_only(c,p);
+                if(dut.state!=6) $fatal(1,"missing captured CHECK stage");
+                // issue_only returns at the first negedge after admission;
+                // cancel now, before CHECK gets its validation edge.
+                req_control=~c;req_data=~p;
+                if(reset_case!=0)rst_n=0;else clear=1;
+                #1;
+                if(req_ready || rsp_valid || r_wr_valid || query_wr_valid || q8_wr_valid ||
+                   r_rd_req_valid || query_rd_req_valid || q8_rd_req_valid)
+                    $fatal(1,"CHECK cancellation was not immediate");
+                @(negedge clk);rst_n=1;clear=0;req_valid=0;rsp_ready=0;
+                repeat(5)begin @(negedge clk);if(rsp_valid)$fatal(1,"CHECK cancellation published stale completion");end
+                if(!req_ready || native_writes+native_reads!=before_access)$fatal(1,"CHECK cancellation reached native memory");
+                canceled=canceled+1;setup_cancels=setup_cancels+1;
+                transact(control(region,0,0,test_token,test_block,902),0,0,pattern(5000+region,region<2));
+            end
+        end
+        random_stalls=1;
+    endtask
+
+    task automatic latency_profile;
+        integer start_cycle;
+        random_stalls=0;
+        for(integer region=0;region<4;region=region+1)begin
+            start_cycle=cycles;
+            transact(control(region,1,0,0,0,950),pattern(7000+region,region<2),0,0);
+            $display("PROFILE region=%0d write=1 status=0 cycles=%0d",region,cycles-start_cycle);
+            start_cycle=cycles;
+            transact(control(region,0,0,0,0,951),0,0,pattern(7000+region,region<2));
+            $display("PROFILE region=%0d write=0 status=0 cycles=%0d",region,cycles-start_cycle);
+        end
+        start_cycle=cycles;transact(control(0,0,0,0,0,952),272'd1,3,0);
+        $display("PROFILE region=0 write=0 status=3 cycles=%0d",cycles-start_cycle);
+        start_cycle=cycles;transact(control(0,0,1,0,0,953),0,1,0);
+        $display("PROFILE region=0 write=0 status=1 cycles=%0d",cycles-start_cycle);
+        start_cycle=cycles;transact(control(0,0,98304,0,0,954),0,2,0);
+        $display("PROFILE region=0 write=0 status=2 cycles=%0d",cycles-start_cycle);
+        random_stalls=1;
+    endtask
+
     integer fd,fields;
     string trace_path;
     reg [63:0] tc;
@@ -421,6 +483,7 @@ module bonsai2_scratch_tb #(parameter EXTENDED_Q8=0);
     initial begin
         repeat(4) @(negedge clk);
         rst_n=1;
+        latency_profile();
         // Exhaustive valid raw beats, all four lane words and both waves.
         for(integer region=0;region<2;region=region+1) begin
             for(integer beat=0;beat<(region==0?6144:4096);beat=beat+1)
@@ -463,6 +526,7 @@ module bonsai2_scratch_tb #(parameter EXTENDED_Q8=0);
                 for(integer highbit=61;highbit<=62;highbit=highbit+1)
                     transact(control(region,1,0,0,0,90)|(64'b1<<highbit),0,3,0);
         cancellation_tests();
+        if(STAGED_ADMISSION)setup_cancellation_tests();
         if($value$plusargs("trace=%s",trace_path)) begin
             fd=$fopen(trace_path,"r");
             if(fd==0) $fatal(1,"cannot open trace %s",trace_path);
@@ -480,7 +544,7 @@ module bonsai2_scratch_tb #(parameter EXTENDED_Q8=0);
         canaries[2].check_unused(); canaries[3].check_unused();
         if(write_stalls==0 || read_stalls==0 || native_response_stalls==0 || response_stalls==0)
             $fatal(1,"backpressure coverage missing");
-        $display("PASS bonsai2_scratch commands=%0d trace_commands=%0d native_writes=%0d native_reads=%0d canceled=%0d write_stalls=%0d read_stalls=%0d native_response_stalls=%0d response_stalls=%0d cycles=%0d",commands,trace_commands,native_writes,native_reads,canceled,write_stalls,read_stalls,native_response_stalls,response_stalls,cycles);
+        $display("PASS bonsai2_scratch commands=%0d trace_commands=%0d native_writes=%0d native_reads=%0d canceled=%0d setup_cancels=%0d check_cycles=%0d write_stalls=%0d read_stalls=%0d native_response_stalls=%0d response_stalls=%0d cycles=%0d",commands,trace_commands,native_writes,native_reads,canceled,setup_cancels,check_cycles,write_stalls,read_stalls,native_response_stalls,response_stalls,cycles);
         $finish;
     end
 endmodule

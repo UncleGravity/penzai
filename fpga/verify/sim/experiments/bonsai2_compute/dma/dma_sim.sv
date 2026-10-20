@@ -48,7 +48,17 @@ module bonsai2_dma_sim #(parameter integer ADDR_W=40)(
     wire enabled=rst_n&&!clear;
     assign cfg_ready=enabled&&dma_ready&&!host_active&&!host_req_valid;
     assign busy=dma_busy||host_active;
-    bonsai2_dma dma(.cfg_valid(cfg_valid&&cfg_ready),.cfg_ready(dma_ready),.busy(dma_busy),.*);
+    // This bench exercises legacy raw-scratch DMA. The optional native span
+    // interface stays inactive; spell it out so wildcard wiring cannot leave
+    // new wrapper ports unresolved.
+    bonsai2_dma #(.LOCAL_STREAM(0)) dma(
+        .cfg_valid(cfg_valid&&cfg_ready),.cfg_ready(dma_ready),.busy(dma_busy),
+        .stream_cfg_valid(),.stream_cfg_ready(1'b0),.stream_cfg_write(),.stream_cfg_region(),
+        .stream_cfg_offset(),.stream_cfg_bytes(),.stream_cfg_tag(),.stream_abort(),
+        .stream_wvalid(),.stream_wlast(),.stream_wready(1'b0),.stream_wdata(),
+        .stream_rvalid(1'b0),.stream_rlast(1'b0),.stream_rready(),.stream_rdata(128'd0),
+        .stream_done_valid(1'b0),.stream_done_ready(),.stream_done_tag(32'd0),
+        .stream_done_status(8'd0),.stream_done_bytes(17'd0),.stream_busy(1'b0),.*);
     wire adapter_ready,adapter_valid,adapter_response_ready;
     wire [31:0] adapter_tag;
     wire [7:0] adapter_status;
