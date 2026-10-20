@@ -19,6 +19,7 @@ module bonsai2_gdn_tile_sim #(
     output wire [LANES*CONTEXTS*32-1:0] done_attention,
     output wire probe_arithmetic,probe_mul_issue,probe_add_issue,
     output wire probe_mul_return,probe_add_return,probe_fault,
+    output wire probe_fault_pending,probe_state_write,probe_publication_fence,
     output wire [3:0] probe_inflight
 );
     bonsai2_gdn_tile #(.LANES(LANES),.CONTEXTS(CONTEXTS)) dut (
@@ -50,11 +51,14 @@ module bonsai2_gdn_tile_sim #(
         .done_attention(done_attention)
     );
     assign probe_arithmetic=dut.state==dut.FIRST || dut.state==dut.DELTA || dut.state==dut.SECOND || dut.state==dut.FINAL;
-    assign probe_mul_issue=dut.mul_issue;
-    assign probe_add_issue=dut.add_issue;
+    assign probe_mul_issue=dut.mul_issue && !dut.arithmetic_fault_q;
+    assign probe_add_issue=dut.add_issue && !dut.arithmetic_fault_q;
     assign probe_mul_return=dut.mul_return;
     assign probe_add_return=dut.add_return;
     assign probe_fault=dut.arithmetic_fault;
+    assign probe_fault_pending=dut.arithmetic_fault_q;
+    assign probe_state_write=dut.load_state || dut.store_decay || dut.store_update;
+    assign probe_publication_fence=dut.state==dut.EMIT_READ;
     assign probe_inflight=dut.inflight;
 endmodule
 `default_nettype wire

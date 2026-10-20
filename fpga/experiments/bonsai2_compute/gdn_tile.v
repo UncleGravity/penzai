@@ -67,6 +67,7 @@ module bonsai2_gdn_tile #(
     reg [LANES*32-1:0] answer [0:CONTEXTS-1];
     reg [LANES*32-1:0] mul_a,mul_b,add_a,add_b;
     reg mul_issue,add_issue;
+    reg arithmetic_fault_q;
     reg [3:0] mul_kind,add_kind;
     reg [6:0] mul_key,add_key;
     reg mul_context,add_context;
@@ -93,11 +94,11 @@ module bonsai2_gdn_tile #(
     genvar lane;
     generate for(lane=0;lane<LANES;lane=lane+1) begin : arithmetic
         fmul #(.MUL_PIPE(1)) multiply (
-            .clk(clk),.rst_n(leaf_reset),.valid_in(enabled && mul_issue),
+            .clk(clk),.rst_n(leaf_reset),.valid_in(enabled && !arithmetic_fault_q && mul_issue),
             .a(mul_a[lane*32+:32]),.b(mul_b[lane*32+:32]),
             .valid_out(mul_valid[lane]),.out(product[lane*32+:32]));
         fadd addition (
-            .clk(clk),.rst_n(leaf_reset),.valid_in(enabled && add_issue),
+            .clk(clk),.rst_n(leaf_reset),.valid_in(enabled && !arithmetic_fault_q && add_issue),
             .a(add_a[lane*32+:32]),.b(add_b[lane*32+:32]),
             .valid_out(add_valid[lane]),.out(sum[lane*32+:32]));
     end endgenerate
@@ -129,7 +130,7 @@ module bonsai2_gdn_tile #(
         bad_float(cfg_scale) || cfg_scale[31] || cfg_scale[30:0]==0;
     wire [9:0] state_load_index=load_index-10'd64;
     wire [3:0] load_row=state_load_index[8:5];
-    wire accepted_load=enabled && state==LOAD && input_valid && input_ready &&
+    wire accepted_load=enabled && !arithmetic_fault_q && state==LOAD && input_valid && input_ready &&
         input_last==(load_index==LAST_INPUT) && !bad_beat(input_data);
     wire load_state=accepted_load && load_index>=64;
     wire mul_return=|mul_valid,add_return=|add_valid;
@@ -148,14 +149,18 @@ module bonsai2_gdn_tile #(
     wire add_follow=add_return && add_kind_pipe[4]==PREDICT_ADD && add_key_pipe[4]==127;
     wire issue_collision=(read_row && (mul_follow || add_to_mul)) || (mul_follow && add_to_mul) ||
         (mul_to_add && add_follow);
-    // Both leaves can retire on the same clock. Either failure suppresses all
-    // private writes and all publication, including a coincident good result.
+    // Both leaves can retire on the same clock. Check both before publication.
+    // A registered fault decision removes value classification from the wide
+    // private-RAM and operand-register enables. This clock's speculative
+    // private updates are discarded on failure; every new command overwrites
+    // the tile. Product/sum forwarding and reduction cadence stay unchanged.
     wire arithmetic_fault=(mul_return && (!(&mul_valid) || !mul_return_kind_ok || bad_values(product,1'b1))) ||
         (add_return && (!(&add_valid) || !add_return_kind_ok || bad_values(sum,1'b1))) || issue_collision ||
         (mul_return && mul_kind_pipe[3]==SCALE && mul_context_pipe[3]==LAST_CONTEXT &&
             (inflight!=1 || add_return || mul_issue || add_issue));
-    wire store_decay=enabled && !arithmetic_fault && mul_return && mul_kind_pipe[3]==DECAY;
-    wire store_update=enabled && !arithmetic_fault && add_return && add_kind_pipe[4]==UPDATE_ADD;
+    wire arithmetic_state=state==FIRST || state==DELTA || state==SECOND || state==FINAL;
+    wire store_decay=enabled && !arithmetic_fault_q && mul_return && mul_kind_pipe[3]==DECAY;
+    wire store_update=enabled && !arithmetic_fault_q && add_return && add_kind_pipe[4]==UPDATE_ADD;
     wire [6:0] write_key=store_decay?mul_key_pipe[3]:add_key_pipe[4];
     wire write_context=store_decay?mul_context_pipe[3]:add_context_pipe[4];
     wire [4:0] row_read_address=state==EMIT_READ?emit_beat:key[6:2];
@@ -194,19 +199,25 @@ module bonsai2_gdn_tile #(
             decay_q<=0;beta_q<=0;scale_q<=0;values_q<=0;
             for(c=0;c<CONTEXTS;c=c+1)begin k_q[c]<=0;query_context[c][0]<=0;query_context[c][1]<=0;row_q[c]<=0;prediction[c]<=0;delta[c]<=0;answer[c]<=0;end
             mul_a<=0;mul_b<=0;add_a<=0;add_b<=0;emit_q<=0;
-            mul_issue<=0;add_issue<=0;mul_kind<=DECAY;add_kind<=PREDICT_ADD;mul_key<=0;add_key<=0;mul_context<=0;add_context<=0;inflight<=0;
+            mul_issue<=0;add_issue<=0;arithmetic_fault_q<=0;mul_kind<=DECAY;add_kind<=PREDICT_ADD;mul_key<=0;add_key<=0;mul_context<=0;add_context<=0;inflight<=0;
             for(p=0;p<4;p=p+1)begin mul_kind_pipe[p]<=DECAY;mul_key_pipe[p]<=0;mul_context_pipe[p]<=0;end
             for(p=0;p<5;p=p+1)begin add_kind_pipe[p]<=PREDICT_ADD;add_key_pipe[p]<=0;add_context_pipe[p]<=0;end
             done_tag<=0;done_status<=OK;done_attention<=0;
         end else begin
             mul_issue<=0;add_issue<=0;
+            arithmetic_fault_q<=arithmetic_state && arithmetic_fault;
             mul_kind_pipe[0]<=mul_kind;mul_key_pipe[0]<=mul_key;mul_context_pipe[0]<=mul_context;
             add_kind_pipe[0]<=add_kind;add_key_pipe[0]<=add_key;add_context_pipe[0]<=add_context;
             for(p=1;p<4;p=p+1)begin mul_kind_pipe[p]<=mul_kind_pipe[p-1];mul_key_pipe[p]<=mul_key_pipe[p-1];mul_context_pipe[p]<=mul_context_pipe[p-1];end
             for(p=1;p<5;p=p+1)begin add_kind_pipe[p]<=add_kind_pipe[p-1];add_key_pipe[p]<=add_key_pipe[p-1];add_context_pipe[p]<=add_context_pipe[p-1];end
             if(state==IDLE || state==DONE)inflight<=0;
             else inflight<=inflight+{3'd0,mul_issue}+{3'd0,add_issue}-{3'd0,mul_return}-{3'd0,add_return};
-            case(state)
+            // EMIT_READ is also the final validation fence. A bad final SCALE
+            // is recorded on entry and must abort here before output_valid.
+            if(arithmetic_fault_q)begin
+                arithmetic_fault_q<=0;done_status<=ARITHMETIC_ERROR;
+                done_attention<=0;state<=DONE;
+            end else case(state)
                 IDLE: if(cfg_valid && cfg_ready) begin
                     done_tag<=cfg_tag;done_attention<=0;done_status<=bad_config?BAD_VALUE:OK;
                     values_q<=cfg_values;decay_q<=cfg_decay;beta_q<=cfg_beta;scale_q<=cfg_scale;
@@ -227,9 +238,6 @@ module bonsai2_gdn_tile #(
                     end
                 end
                 FIRST,DELTA,SECOND,FINAL: begin
-                    if(arithmetic_fault)begin
-                        done_status<=ARITHMETIC_ERROR;done_attention<=0;state<=DONE;
-                    end else begin
                         // One registered row read every six cycles. A multiply
                         // result becomes the following multiply's registered
                         // operands in five cycles; adder feedback takes six.
@@ -280,7 +288,7 @@ module bonsai2_gdn_tile #(
                                     done_attention[mul_context_pipe[3]*LANES*32+:LANES*32]<=product;
                                     if(mul_context_pipe[3]==LAST_CONTEXT)begin emit_row<=0;emit_beat<=0;state<=EMIT_READ;end
                                 end
-                                default:begin done_status<=ARITHMETIC_ERROR;state<=DONE;end
+                                default:begin end // Registered kind fault aborts before publication.
                             endcase
                         end
                         if(add_return)begin
@@ -309,10 +317,9 @@ module bonsai2_gdn_tile #(
                                         if(add_context_pipe[4]==LAST_CONTEXT)state<=FINAL;
                                     end
                                 end
-                                default:begin done_status<=ARITHMETIC_ERROR;state<=DONE;end
+                                default:begin end // Registered kind fault aborts before publication.
                             endcase
                         end
-                    end
                 end
                 EMIT_READ:begin emit_q<=row_read[emit_row[$clog2(ROWS)-1:0]];state<=EMIT;end
                 EMIT:if(output_ready)begin

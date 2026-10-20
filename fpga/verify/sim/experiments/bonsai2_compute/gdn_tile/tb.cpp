@@ -22,9 +22,14 @@ struct Bench {
 #ifdef TEST_PIPELINE_PROBE
     bool profile=false;
     unsigned tracked_inflight=0,max_inflight=0;
-    uint64_t arithmetic_cycles=0,mul_issues=0,add_issues=0,dual_issues=0,dual_returns=0,coincident_faults=0;
+    uint64_t arithmetic_cycles=0,mul_issues=0,add_issues=0,dual_issues=0,dual_returns=0,coincident_faults=0,final_fault_fences=0;
     void pipeline(){
         if(d.rst_n && !d.clear && d.probe_arithmetic && d.probe_fault && d.probe_mul_return && d.probe_add_return)++coincident_faults;
+        if(d.rst_n && !d.clear && d.probe_fault_pending){
+            check(!d.probe_mul_issue && !d.probe_add_issue && !d.probe_state_write,"pending fault issued private work");
+            check(!d.output_valid && !d.done_valid,"pending fault escaped publication fence");
+            final_fault_fences+=d.probe_publication_fence;
+        }
         if(!profile)return;
         check(d.probe_inflight==tracked_inflight,"arithmetic ownership ledger mismatch");
         arithmetic_cycles+=d.probe_arithmetic;mul_issues+=d.probe_mul_issue;add_issues+=d.probe_add_issue;
@@ -118,6 +123,22 @@ struct Bench {
         for(unsigned n=0;n<20;++n){d.input_valid=1;d.output_ready=1;d.done_ready=1;tick();check(!d.busy && !d.output_valid && !d.done_valid && !d.input_ready,"stale work after cancel");}
         d.input_valid=0;d.done_ready=0;++cancellations;positive(c,0,true);
     }
+#ifdef TEST_PIPELINE_PROBE
+    void cancel_pending_fault(const Tile&bad,const Tile&recovery){
+        start(bad,0);unsigned sent=0;
+        for(unsigned n=0;;++n){
+            check(n<20000,"pending fault cancellation timeout");
+            d.input_valid=sent<input_beats;if(sent<input_beats)input(bad,0,sent,sent==input_beats-1);
+            d.output_ready=1;d.eval();const bool accepted=d.input_valid && d.input_ready;
+            check(!d.output_valid && !d.done_valid,"fault published before pending cancellation");
+            if(d.probe_fault_pending)break;
+            tick();if(accepted)++sent;
+        }
+        d.clear=1;d.input_valid=0;tick();d.clear=0;
+        for(unsigned n=0;n<20;++n){tick();check(!d.busy && !d.probe_fault_pending && !d.output_valid && !d.done_valid,"CLEAR retained pending fault");}
+        ++cancellations;positive(recovery,0,true);
+    }
+#endif
 };
 int main(int argc,char**argv){
     try{
@@ -142,14 +163,24 @@ int main(int argc,char**argv){
             overflow=c;overflow.state={};overflow.k={};overflow.q={};overflow.beta=0;overflow.q[0]=overflow.q[1]=bits(1);overflow.state[lanes-1][0]=overflow.state[lanes-1][1]=0x7f400000;bad(overflow,8);
             // Final scale failure must not expose the already-updated tile.
             overflow=c;overflow.scale=0x7f600000;overflow.values[lanes-1]=bits(2);bad(overflow,8);
+            // Only the final row/context overflows SCALE. The fault must win
+            // in EMIT_READ before the first state beat can become valid.
+            auto final_scale=c;final_scale.state={};final_scale.q={};final_scale.k={};final_scale.values={};
+            final_scale.q[0]=final_scale.k[0]=bits(1);final_scale.decay=0;final_scale.beta=bits(1);
+            final_scale.values[lanes-1]=bits(2);final_scale.scale=0x7f600000;bad(final_scale,8);
+#ifdef TEST_PIPELINE_PROBE
+            b.cancel_pending_fault(final_scale,c);
+            overflow=c;overflow.state[lanes-1].fill(0x7f000000);overflow.k.fill(bits(1));
+            b.cancel_pending_fault(overflow,c);
+#endif
             // Coincident framing and value errors retain deterministic priority.
             bad(c,7,0,3,0x7fc00000,0);
             for(unsigned delay:{0u,1u,31u,63u,input_beats-1,input_beats,input_beats+5,input_beats+16,input_beats+17,input_beats+779,input_beats+800,input_beats+811,input_beats+1574})b.cancel(c,delay);
             b.cancel(c,0,false,true);b.cancel(c,500,true);b.cancel(c,0,true,true);
         }
 #ifdef TEST_PIPELINE_PROBE
-        if(!only)b.check(b.coincident_faults>=4,"missing simultaneous-result fault coverage");
-        std::printf("PIPELINE_FAULTS {\"coincident_faults\":%llu}\n",(unsigned long long)b.coincident_faults);
+        if(!only)b.check(b.coincident_faults>=4 && b.final_fault_fences>=1,"missing simultaneous/final-result fault coverage");
+        std::printf("PIPELINE_FAULTS {\"coincident_faults\":%llu,\"final_fault_fences\":%llu}\n",(unsigned long long)b.coincident_faults,(unsigned long long)b.final_fault_fences);
 #endif
         uint64_t model_cycles=clean*(2048/lanes)*18;
         std::printf("{\"status\":\"pass\",\"lanes\":%u,\"vector_tiles\":%llu,\"vector_rows\":%llu,\"negative_cases\":%u,\"completions\":%llu,\"cancellations\":%llu,\"clean_cycles_per_tile\":%llu,\"stalled_max_cycles_per_tile\":%llu,\"stalled_mean_cycles_per_tile\":%.3f,\"serial_cycles_2048_rows_18_layers\":%llu,\"serial_seconds_at_225mhz\":%.9g,\"payload_storage_bytes\":%u,\"note\":\"ordered pipelined row arithmetic; excludes DMA, packing and other operations; no measured frequency claim\"}\n",lanes,(unsigned long long)commands,(unsigned long long)(commands*lanes),failures,(unsigned long long)b.completions,(unsigned long long)b.cancellations,(unsigned long long)clean,(unsigned long long)max_cycles,double(total)/commands,(unsigned long long)model_cycles,double(model_cycles)/225e6,(lanes+2)*512);
