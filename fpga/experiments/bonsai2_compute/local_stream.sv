@@ -217,7 +217,10 @@ module bonsai2_local_span (
     assign wr_offset=offset_q+{write_sent,4'd0};
     assign wr_data=w_fifo[w_head];
     wire wpop=wr_valid&&wr_ready;
-    assign wready=live&&write_q&&!stop&&received<beats_q&&(w_count<4||wpop);
+    // Capacity depends only on registered occupancy. A full FIFO resumes
+    // producer acceptance one clock after its first drain, keeping native
+    // arbitration out of the producer's ready/refill path.
+    assign wready=live&&write_q&&!stop&&received<beats_q&&w_count<4;
     wire incoming=wvalid&&wready;
     wire bad_frame=incoming&&(wlast!=(received+13'd1==beats_q));
     wire wpush=incoming&&!bad_frame;
