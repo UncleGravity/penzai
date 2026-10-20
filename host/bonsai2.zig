@@ -34,6 +34,7 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     var verify_reference = false;
     var profile = false;
     var transport_cache = true;
+    var resident_plans = true;
     var cache_flags: u32 = 0;
     var staging_mode: ?shared.bonsai2.StagingMode = .dirty;
     var prefill_text: ?[]const u8 = null;
@@ -41,10 +42,16 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
         supplied = true;
         if (std.mem.eql(u8, arg, "--full-staging")) {
             staging_mode = .full;
+            resident_plans = false;
             continue;
         }
         if (std.mem.eql(u8, arg, "--legacy-dispatch")) {
             staging_mode = null;
+            resident_plans = false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--cpu-dispatch")) {
+            resident_plans = false;
             continue;
         }
         if (std.mem.eql(u8, arg, "--profile")) {
@@ -53,6 +60,7 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
         }
         if (std.mem.eql(u8, arg, "--disable-transport-cache")) {
             transport_cache = false;
+            resident_plans = false;
             continue;
         }
         if (std.mem.eql(u8, arg, "--disable-graph-cache")) {
@@ -61,6 +69,7 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
         }
         if (std.mem.eql(u8, arg, "--disable-plan-cache")) {
             cache_flags |= c.PENZAI_BONSAI2_DISABLE_PLAN_CACHE;
+            resident_plans = false;
             continue;
         }
         if (std.mem.eql(u8, arg, "--verify-reference")) {
@@ -82,7 +91,7 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
             "--prefill-batches sets only prompt chunks: each must be 1..batch and their sum must equal the prompt token count (e.g. --prompt-tokens 17). Decoding uses one token per batch.\n" ++
             "--profile reports request phase timings and cache reuse. --disable-graph-cache and --disable-plan-cache retain full validation for performance comparisons.\n" ++
             "--disable-transport-cache sends complete command lists instead of changed words; daemon validation is identical in both modes.\n" ++
-            "Updated daemon required for default changed-word command staging; --full-staging compares full descriptor writes, --legacy-dispatch uses the original daemon protocol.\n");
+            "Default execution installs a bounded plan once and runs it on the FPGA. --cpu-dispatch uses per-command daemon dispatch; --full-staging and --legacy-dispatch also select that diagnostic path.\n");
         return;
     }
     const options = parsed.run;
@@ -98,6 +107,7 @@ fn run(init: std.process.Init, writer: *std.Io.Writer) !void {
     bridge.io = init.io;
     bridge.staging_mode = staging_mode;
     bridge.transport_cache = transport_cache;
+    bridge.resident_plans = resident_plans;
     bridge.preserve_readback = verify_reference;
     defer bridge.deinit();
     c.llama_backend_init();

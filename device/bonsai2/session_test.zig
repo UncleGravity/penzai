@@ -8,6 +8,7 @@ pub const Heap = struct {
     inner: memory.fake.Heap,
     base: u64 = 0x100000,
     released: ?*bool = null,
+    fail_free: bool = false,
     pub fn init(a: std.mem.Allocator, n: usize) !Heap {
         return .{ .inner = try memory.fake.Heap.init(a, n) };
     }
@@ -19,6 +20,7 @@ pub const Heap = struct {
         return s.inner.allocate(n, a);
     }
     pub fn free(s: *Heap, h: u64) !void {
+        if (s.fail_free) return error.InjectedFreeFailure;
         return s.inner.free(h);
     }
     pub fn write(s: *Heap, r: Range, b: []const u8) !void {
@@ -58,6 +60,17 @@ pub const Driver = struct {
         if (s.released) |p| p.* = true;
     }
     pub fn identity(_: *Driver) !void {}
+    pub fn planIdentity(_: *Driver) !void {}
+    pub fn executePlan(s: *Driver, request: @import("driver.zig").PlanRequest) !@import("driver.zig").PlanCompletion {
+        const fail = s.calls == s.fail_at;
+        s.calls += 1;
+        s.counters.submitted_records += request.count;
+        if (fail and s.transport_error) return error.Timeout;
+        var opcodes: [rpc.opcode_count]rpc.OpcodeMetrics = @splat(.{});
+        opcodes[4] = .{ .count = if (fail) 1 else request.count, .cycles = 100 };
+        s.counters.completed_records += opcodes[4].count;
+        return .{ .status = if (fail) 7 else 0, .cycles = 100, .completed = if (fail) 0 else request.count, .failed = if (fail) 0 else 0xffffffff, .opcodes = opcodes };
+    }
     pub fn invalidateShadow(s: *Driver) void {
         s.invalidations += 1;
     }
@@ -221,7 +234,7 @@ test "owned assets cannot upload free or rebind; poisoned state only resets afte
     try std.testing.expectEqual(@as(u32, 0), failed.committed_tokens);
     try std.testing.expect(!f.session.allowUpload(f.work));
     try std.testing.expectError(error.InvalidRequest, f.session.execute(std.testing.allocator, &f.heap, f.header(), &bytes));
-    try std.testing.expectError(error.BackendFailure, f.session.close(.{ .session = 1, .epoch = 1 }));
+    try std.testing.expectError(error.BackendFailure, f.session.close(&f.heap, .{ .session = 1, .epoch = 1 }));
     try std.testing.expect(f.session.ownsHandle(f.asset.handle));
     try f.heap.fill(f.state, 0xac);
     f.session.driver.drain_failure = false;
@@ -232,7 +245,7 @@ test "owned assets cannot upload free or rebind; poisoned state only resets afte
     _ = try f.session.execute(std.testing.allocator, &f.heap, f.header(), &bytes);
     const out = try f.session.download(&f.heap, .{ .session = 1, .epoch = 2 }, f.state);
     try std.testing.expectEqual(@as(usize, 1024), out.len);
-    _ = try f.session.close(.{ .session = 1, .epoch = 2 });
+    _ = try f.session.close(&f.heap, .{ .session = 1, .epoch = 2 });
     try std.testing.expect(f.session.allowFree(f.asset.handle));
 }
 test "transport failure poisons even when clear drains successfully" {
@@ -358,3 +371,127 @@ test "session relocates before dirty comparison and preserves hardware records a
     try std.testing.expectEqual(@as(u64, 291), dirty.result.cycles);
 }
 const SessionForReal = @import("session.zig").SessionFor(@import("driver.zig").DriverFor(Mailbox, 8));
+
+fn residentBatch(f: *Fixture) ![2 * rpc.record_len + 2 * rpc.relocation_len]u8 {
+    var bytes = try f.batch();
+    rpc.put32(&bytes, 4, 1);
+    rpc.put32(&bytes, 128 + 4, 2);
+    return bytes;
+}
+test "resident plans are private immutable bounded allocations and runs commit once" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const bytes = try residentBatch(&f);
+    const installed = try f.session.installPlan(std.testing.allocator, &f.heap, f.header(), &bytes);
+    try std.testing.expectEqual(@as(usize, 0), f.session.driver.calls);
+    const private = f.session.plans[0].range;
+    try std.testing.expect(f.session.ownsPrivateHandle(private.handle));
+    try std.testing.expect(!f.session.allowUpload(private));
+    try std.testing.expect(!f.session.allowFree(private.handle));
+    const image = try f.heap.read(private);
+    const first = try rpc.decodeRecord(image[0..128]);
+    try std.testing.expectEqual(try f.heap.deviceAddress(.{ .handle = f.work.handle, .offset = 0, .nbytes = 16 }), @as(u64, first[18]) | (@as(u64, first[19]) << 32));
+    var h: rpc.Header = .{ .session = f.session.id, .epoch = 1, .token_count = 8 };
+    const run: rpc.PlanRun = .{ .id = installed.id, .ids = .{ 1, 2, 3, 4, 5, 6, 7, 8 } };
+    const result = try f.session.runPlan(h, run, null);
+    try std.testing.expectEqual(@as(u32, 8), result.result.committed_tokens);
+    try std.testing.expectEqual(@as(u64, 2), result.metrics.completed_records);
+    try std.testing.expectEqual(rpc.StagingMode.resident, result.metrics.staging_mode);
+    try std.testing.expectError(error.InvalidRequest, f.session.runPlan(h, run, null));
+    h.first_position = 8;
+    _ = try f.session.runPlan(h, run, null);
+    try std.testing.expectEqualSlices(u8, image, try f.heap.read(private));
+    var template_header = f.header();
+    template_header.first_position = 0;
+    const second = try f.session.installPlan(std.testing.allocator, &f.heap, template_header, &bytes);
+    const third = try f.session.installPlan(std.testing.allocator, &f.heap, template_header, &bytes);
+    try std.testing.expect(second.id != third.id);
+    h.first_position = 16;
+    try std.testing.expectError(error.InvalidRequest, f.session.runPlan(h, run, null));
+    try std.testing.expectError(error.UnknownHandle, f.heap.read(private));
+    _ = try f.session.close(&f.heap, .{ .session = f.session.id, .epoch = 1 });
+    try f.session.releasePlans(&f.heap);
+    for (f.session.plans) |plan| try std.testing.expectEqual(@as(u64, 0), plan.id);
+}
+test "resident faults poison without committing and retain images until successful clear" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const bytes = try residentBatch(&f);
+    const plan = try f.session.installPlan(std.testing.allocator, &f.heap, f.header(), &bytes);
+    const private = f.session.plans[0].range;
+    f.session.driver.fail_at = 0;
+    f.session.driver.transport_error = true;
+    f.session.driver.drain_failure = true;
+    const result = try f.session.runPlan(.{ .session = f.session.id, .epoch = 1, .token_count = 8 }, .{ .id = plan.id }, null);
+    try std.testing.expect(result.result.poisoned and result.result.quarantined);
+    try std.testing.expectEqual(@as(u32, 0), f.session.committed);
+    try std.testing.expect(!f.session.allowFree(private.handle));
+    try std.testing.expectError(error.BackendFailure, f.session.reset(&f.heap, .{ .session = f.session.id, .epoch = 2 }));
+    _ = try f.heap.read(private);
+    f.session.driver.drain_failure = false;
+    _ = try f.session.reset(&f.heap, .{ .session = f.session.id, .epoch = 2 });
+    try std.testing.expectError(error.UnknownHandle, f.heap.read(private));
+    try std.testing.expect(!f.session.poisoned);
+}
+test "resident preflight rejects short dynamic coefficient extents before allocation or execution" {
+    var heap = try Heap.init(std.testing.allocator, 256 * 1024);
+    defer heap.deinit();
+    const asset = try heap.allocate(131072, 64);
+    var session = Session.init(.{});
+    defer std.debug.assert(session.tryDeinit());
+    var binding: [rpc.binding_len]u8 = undefined;
+    try rpc.encodeBinding(&binding, .{ .range = asset, .kind = .immutable });
+    _ = try session.install(&heap, .{ .epoch = 1, .binding_count = 1 }, &binding);
+    var record: rpc.Record = @splat(0);
+    record[0] = 0x10004;
+    record[1] = 1;
+    record[3] = 8 * 256;
+    record[26] = @intFromEnum(rpc.PatchKind.coefficient_address);
+    var bytes: [rpc.record_len + rpc.relocation_len]u8 = undefined;
+    try rpc.encodeRecord(record, bytes[0..128]);
+    var range = asset;
+    range.nbytes = 2048;
+    try rpc.encodeRelocation(bytes[128..], .{ .record_index = 0, .address_slot = 0, .range = range });
+    const header: rpc.Header = .{ .session = session.id, .epoch = 1, .token_count = 8, .record_count = 1, .relocation_count = 1 };
+    try std.testing.expectError(error.InvalidRequest, session.installPlan(std.testing.allocator, &heap, header, &bytes));
+    try std.testing.expectEqual(@as(u64, 1), session.next_plan_id);
+    try rpc.encodeRelocation(bytes[128..], .{ .record_index = 0, .address_slot = 0, .range = asset });
+    _ = try session.installPlan(std.testing.allocator, &heap, header, &bytes);
+    try std.testing.expectEqual(@as(usize, 0), session.driver.calls);
+    rpc.put32(&bytes, 26 * 4, @intFromEnum(rpc.PatchKind.cache_append_address));
+    try std.testing.expectError(error.InvalidRequest, session.installPlan(std.testing.allocator, &heap, header, &bytes));
+}
+
+test "resident close retains session and bindings if private image release fails" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const bytes = try residentBatch(&f);
+    const plan = try f.session.installPlan(std.testing.allocator, &f.heap, f.header(), &bytes);
+    const private = f.session.plans[0].range;
+    f.heap.fail_free = true;
+    try std.testing.expectError(error.BackendFailure, f.session.close(&f.heap, .{ .session = f.session.id, .epoch = 1 }));
+    try std.testing.expect(f.session.id != 0 and f.session.ownsHandle(f.state.handle) and f.session.ownsPrivateHandle(private.handle));
+    try std.testing.expectEqual(plan.id, f.session.plans[0].id);
+    f.heap.fail_free = false;
+    _ = try f.session.close(&f.heap, .{ .session = f.session.id, .epoch = 1 });
+    try std.testing.expectEqual(@as(u64, 0), f.session.id);
+    try std.testing.expectError(error.UnknownHandle, f.heap.read(private));
+}
+
+test "resident installation rollback retains an unpublished private image if freeing fails" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const bytes = try residentBatch(&f);
+    _ = try f.session.installPlan(std.testing.allocator, &f.heap, f.header(), &bytes);
+    _ = try f.session.installPlan(std.testing.allocator, &f.heap, f.header(), &bytes);
+    f.heap.fail_free = true;
+    try std.testing.expectError(error.BackendFailure, f.session.installPlan(std.testing.allocator, &f.heap, f.header(), &bytes));
+    const pending = f.session.pending_plan.?;
+    try std.testing.expect(f.session.poisoned and f.session.ownsPrivateHandle(pending.handle));
+    try std.testing.expect(!f.session.allowFree(pending.handle) and !f.session.allowUpload(pending));
+    try std.testing.expectEqual(@as(u64, 3), f.session.next_plan_id);
+    f.heap.fail_free = false;
+    _ = try f.session.reset(&f.heap, .{ .session = f.session.id, .epoch = 2 });
+    try std.testing.expect(f.session.pending_plan == null and !f.session.poisoned);
+    try std.testing.expectError(error.UnknownHandle, f.heap.read(pending));
+}

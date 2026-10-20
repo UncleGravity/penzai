@@ -2,8 +2,8 @@
 const std = @import("std");
 const wire = @import("../protocol/wire.zig");
 pub const identity: u32 = 0xb05a4200;
-pub const interface_version: u32 = 0x00010001;
-pub const layout: u64 = 0xcf3665728429749f;
+pub const interface_version: u32 = 0x00010002;
+pub const layout: u64 = 0x57553fb31c480857;
 pub const scratch_version: u32 = 2;
 pub const protocol_version: u32 = 1;
 pub const feature: u32 = 1 << 3;
@@ -16,8 +16,8 @@ pub const max_records: usize = 262144;
 pub const max_relocations: usize = 524288;
 pub const max_batch_len = header_len + max_records * record_len + max_relocations * relocation_len;
 pub const Record = [32]u32;
-pub const Action = enum(u16) { inspect = 1, install = 2, reset = 3, close = 4, execute = 5, download = 6, execute_profiled = 7, execute_cached = 8 };
-pub const StagingMode = enum(u32) { full = 0, dirty = 1 };
+pub const Action = enum(u16) { inspect = 1, install = 2, reset = 3, close = 4, execute = 5, download = 6, execute_profiled = 7, execute_cached = 8, install_plan = 9, run_plan = 10 };
+pub const StagingMode = enum(u32) { full = 0, dirty = 1, resident = 2 };
 pub const profile_options_len: usize = 8;
 pub const max_profiled_batch_len = max_batch_len + profile_options_len;
 pub fn encodeProfileOptions(mode: StagingMode, out: []u8) Error!void {
@@ -28,7 +28,9 @@ pub fn encodeProfileOptions(mode: StagingMode, out: []u8) Error!void {
 pub fn decodeProfileOptions(b: []const u8) Error!StagingMode {
     if (b.len != profile_options_len) return error.InvalidLength;
     if (get32(b, 4) != 0) return error.InvalidReserved;
-    return std.enums.fromInt(StagingMode, get32(b, 0)) orelse error.InvalidOperand;
+    const mode = std.enums.fromInt(StagingMode, get32(b, 0)) orelse return error.InvalidOperand;
+    if (mode == .resident) return error.InvalidOperand;
+    return mode;
 }
 pub const CacheKind = enum(u32) { full = 0, delta = 1 };
 pub const CacheOptions = struct { kind: CacheKind, body_len: u32, base_generation: u64 = 0, patch_count: u32 = 0 };
@@ -48,6 +50,93 @@ pub fn decodeCacheOptions(b: []const u8) Error!CacheOptions {
     if (b.len != cache_options_len) return error.InvalidLength;
     if (get32(b, 20) != 0) return error.InvalidReserved;
     return .{ .kind = std.enums.fromInt(CacheKind, get32(b, 0)) orelse return error.InvalidOperand, .body_len = get32(b, 4), .base_generation = get64(b, 8), .patch_count = get32(b, 16) };
+}
+pub const plan_abi: u32 = 1;
+pub const plan_capabilities: u32 = 3;
+pub const max_resident_plans: usize = 2;
+pub const plan_run_len: usize = 48;
+pub const plan_install_result_len: usize = result_len + 16;
+pub const plan_run_result_len: usize = result_len + metrics_len;
+pub const PatchKind = enum(u32) { none = 0, embedding_tokens = 1, rope_position = 2, attention_position = 3, coefficient_address = 4, cache_append_address = 5 };
+pub const PlanRun = struct { id: u64, ids: [8]u32 = @splat(0) };
+pub fn encodePlanRun(run: PlanRun, out: []u8) Error!void {
+    if (out.len < plan_run_len) return error.OutputTooSmall;
+    @memset(out[0..plan_run_len], 0);
+    put64(out, 0, run.id);
+    for (run.ids, 0..) |id, i| put32(out, 8 + i * 4, id);
+}
+pub fn decodePlanRun(b: []const u8, count: u32) Error!PlanRun {
+    if (b.len != plan_run_len or count == 0 or count > 8) return error.InvalidLength;
+    if (!zero(b[40..])) return error.InvalidReserved;
+    var run: PlanRun = .{ .id = get64(b, 0) };
+    if (run.id == 0) return error.InvalidOperand;
+    for (&run.ids, 0..) |*id, i| {
+        id.* = get32(b, 8 + i * 4);
+        if (if (i < count) id.* >= 248320 else id.* != 0) return error.InvalidOperand;
+    }
+    return run;
+}
+/// Origin records contain virtual/relocated addresses only outside this check.
+/// The daemon strips typed metadata before the existing canonical validation.
+/// Only these monotone dynamic fields are admitted; other reserved words stay
+/// zero. Endpoint validation therefore covers every allowed context position.
+pub fn validateTemplate(r: Record, count: u32) Error!PatchKind {
+    if (count == 0 or count > 8) return error.InvalidOperand;
+    const kind = std.enums.fromInt(PatchKind, r[26]) orelse return error.InvalidRecord;
+    var base = r;
+    base[26] = 0;
+    if (r[27] != 0 and (op(r) != 7 or r[27] > 2)) return error.InvalidRecord;
+    base[27] = 0;
+    try validateRecord(base);
+    switch (kind) {
+        .none => if (op(r) == 9 or op(r) == 10 or op(r) == 11) return error.InvalidRecord,
+        .embedding_tokens => {
+            if (op(r) != 10 or tokens(r) != count or !empty(r, 10, 18)) return error.InvalidRecord;
+        },
+        .rope_position => if (op(r) != 9 or tokens(r) != count or r[11] != 0) return error.InvalidRecord,
+        .attention_position => if (op(r) != 11 or tokens(r) != count or r[10] != 0) return error.InvalidRecord,
+        .coefficient_address => if (op(r) != 4 or r[3] != count * 256) return error.InvalidRecord,
+        .cache_append_address => if (op(r) != 5 or r[3] != count * 1024) return error.InvalidRecord,
+    }
+    if (kind == .rope_position) base[11] = 512 - count;
+    if (kind == .attention_position) base[10] = 512 - count;
+    try validateRecord(base);
+    return kind;
+}
+/// Bounded overlap groups contain one GDN followed by one or two sequential
+/// DMA records. The GDN owns all six views until completion; readers may share
+/// its read-only inputs, while writers must be disjoint from every view.
+pub fn validateTemplateGroups(records: []const u8) Error!void {
+    if (records.len == 0 or records.len % record_len != 0) return error.InvalidLength;
+    const count = records.len / record_len;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const owner = try decodeRecord(records[i * record_len ..][0..record_len]);
+        const followers = owner[27];
+        if (followers == 0) continue;
+        if (op(owner) != 7 or followers > 2 or followers >= count - i) return error.InvalidRecord;
+        const spans = [_]u64{ 512, 512, 64, 4096, 64, 128 };
+        for (1..followers + 1) |j| {
+            const dma = try decodeRecord(records[(i + j) * record_len ..][0..record_len]);
+            const code = op(dma);
+            if ((code != 4 and code != 5) or dma[27] != 0) return error.InvalidRecord;
+            const view = dma[if (code == 4) 5 else 4];
+            for (spans, 0..) |bytes, role| {
+                if ((code == 4 or role == 3 or role == 4) and overlap(view, dma[3], owner[4 + role], bytes)) return error.InvalidRecord;
+            }
+        }
+        i += followers;
+    }
+}
+pub fn templateAddressBytes(r: Record, slot: u32, count: u32) Error!u64 {
+    if (count == 0 or count > 8) return error.InvalidOperand;
+    const base = try addressBytes(r, slot);
+    return switch (std.enums.fromInt(PatchKind, r[26]) orelse return error.InvalidRecord) {
+        .attention_position => 512 * 1024,
+        .coefficient_address => base + @as(u64, 512 - count) * 256,
+        .cache_append_address => base + @as(u64, 512 - count) * 1024,
+        else => base,
+    };
 }
 pub const Kind = enum(u32) { immutable = 1, state = 2, work = 3 };
 pub const Binding = struct { range: wire.TensorRange, kind: Kind };
@@ -224,7 +313,7 @@ pub fn validateRecord(r: Record) Error!void {
             var spans: [6]u64 = undefined;
             if (code == 7) {
                 if (c != 0 or r[10] >= 16) return error.InvalidRecord;
-                spans = .{ 512, 512, 32, 2048, 32, 128 };
+                spans = .{ 512, 512, 64, 4096, 64, 128 };
             } else switch (r[10]) {
                 0 => {
                     if (c < 4 or c > 1536 or c % 4 != 0) return error.InvalidRecord;
@@ -495,4 +584,118 @@ test "attention exact alias is legal but partial alias and coefficient aliases a
     try std.testing.expectError(error.InvalidRecord, validateRecord(r));
     r[6] = 16384;
     try validateRecord(r);
+}
+
+test "resident run parameters are bounded and carry no executable records" {
+    var bytes: [plan_run_len]u8 = undefined;
+    const run: PlanRun = .{ .id = 0x100000000, .ids = .{ 0, 248319, 0, 0, 0, 0, 0, 0 } };
+    try encodePlanRun(run, &bytes);
+    try std.testing.expectEqualDeep(run, try decodePlanRun(&bytes, 2));
+    try std.testing.expectError(error.InvalidOperand, decodePlanRun(&bytes, 1));
+    try std.testing.expectError(error.InvalidLength, decodePlanRun(&bytes, 0));
+    put32(&bytes, 12, 248320);
+    try std.testing.expectError(error.InvalidOperand, decodePlanRun(&bytes, 2));
+    put32(&bytes, 12, 248319);
+    bytes[40] = 1;
+    try std.testing.expectError(error.InvalidReserved, decodePlanRun(&bytes, 2));
+    bytes[40] = 0;
+    put64(&bytes, 0, 0);
+    try std.testing.expectError(error.InvalidOperand, decodePlanRun(&bytes, 2));
+}
+
+test "resident dynamic templates validate origin shape and complete position extents" {
+    var r: Record = @splat(0);
+    r[0] = 0x10004;
+    r[3] = 8 * 256;
+    r[26] = 4;
+    try std.testing.expectEqual(PatchKind.coefficient_address, try validateTemplate(r, 8));
+    try std.testing.expectEqual(@as(u64, 512 * 256), try templateAddressBytes(r, 0, 8));
+    r[26] = 5;
+    try std.testing.expectError(error.InvalidRecord, validateTemplate(r, 8));
+    r[0] = 0x10005;
+    r[3] = 8 * 1024;
+    try std.testing.expectEqual(PatchKind.cache_append_address, try validateTemplate(r, 8));
+    try std.testing.expectEqual(@as(u64, 512 * 1024), try templateAddressBytes(r, 0, 8));
+    r = @splat(0);
+    r[0] = 0x1000b;
+    r[2] = 256 << 16 | 8;
+    r[26] = 3;
+    try std.testing.expectEqual(PatchKind.attention_position, try validateTemplate(r, 8));
+    try std.testing.expectEqual(@as(u64, 512 * 1024), try templateAddressBytes(r, 1, 8));
+    r[10] = 1;
+    try std.testing.expectError(error.InvalidRecord, validateTemplate(r, 8));
+    r[10] = 0;
+    r[26] = 0;
+    try std.testing.expectError(error.InvalidRecord, validateTemplate(r, 8));
+    r[26] = 6;
+    try std.testing.expectError(error.InvalidRecord, validateTemplate(r, 8));
+    r = @splat(0);
+    r[0] = 0x1000a;
+    r[2] = 2048 << 16 | 8;
+    r[26] = 1;
+    try std.testing.expectEqual(PatchKind.embedding_tokens, try validateTemplate(r, 8));
+    r[10] = 1;
+    try std.testing.expectError(error.InvalidRecord, validateTemplate(r, 8));
+    r = @splat(0);
+    r[0] = 0x10009;
+    r[2] = 256 << 16 | 8;
+    r[10] = 2;
+    r[6] = 32768;
+    r[26] = 2;
+    try std.testing.expectEqual(PatchKind.rope_position, try validateTemplate(r, 8));
+    try std.testing.expectError(error.InvalidRecord, validateTemplate(r, 7));
+    r[28] = 1;
+    try std.testing.expectError(error.InvalidRecord, validateTemplate(r, 8));
+}
+
+test "resident GDN overlap admits only bounded conflict-free DMA followers" {
+    var owner: Record = @splat(0);
+    owner[0] = 0x10007;
+    owner[2] = 1;
+    owner[4] = 0;
+    owner[5] = 512;
+    owner[6] = 1024;
+    owner[7] = 4096;
+    owner[8] = 1088;
+    owner[9] = 1152;
+    owner[27] = 2;
+    _ = try validateTemplate(owner, 1);
+    try std.testing.expectError(error.InvalidRecord, validateRecord(owner));
+    var dma: Record = @splat(0);
+    dma[0] = 0x10004;
+    dma[3] = 4096;
+    dma[5] = 8192;
+    _ = try validateTemplate(dma, 1);
+    var records: [record_len * 3]u8 = undefined;
+    try encodeRecord(owner, records[0..record_len]);
+    try encodeRecord(dma, records[record_len..][0..record_len]);
+    try encodeRecord(dma, records[record_len * 2 ..]);
+    try validateTemplateGroups(&records);
+    try std.testing.expectError(error.InvalidRecord, validateTemplateGroups(records[0 .. record_len * 2]));
+    for ([_]u32{ 0, 512, 1024, 4096, 1088, 1152 }) |view| {
+        dma[5] = view;
+        dma[3] = 16;
+        try encodeRecord(dma, records[record_len..][0..record_len]);
+        try std.testing.expectError(error.InvalidRecord, validateTemplateGroups(&records));
+    }
+    dma[0] = 0x10005;
+    dma[5] = 0;
+    dma[4] = 0;
+    try encodeRecord(dma, records[record_len..][0..record_len]);
+    try validateTemplateGroups(&records); // Shared read-only Q input is legal.
+    for ([_]u32{ 4096, 1088 }) |view| {
+        dma[4] = view;
+        try encodeRecord(dma, records[record_len..][0..record_len]);
+        try std.testing.expectError(error.InvalidRecord, validateTemplateGroups(&records));
+    }
+    dma[4] = 8192;
+    dma[27] = 1;
+    try encodeRecord(dma, records[record_len..][0..record_len]);
+    try std.testing.expectError(error.InvalidRecord, validateTemplateGroups(&records));
+    dma[27] = 0;
+    dma[0] = 0x10008;
+    try encodeRecord(dma, records[record_len..][0..record_len]);
+    try std.testing.expectError(error.InvalidRecord, validateTemplateGroups(&records));
+    owner[27] = 3;
+    try std.testing.expectError(error.InvalidRecord, validateTemplate(owner, 1));
 }

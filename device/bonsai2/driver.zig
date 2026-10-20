@@ -4,6 +4,8 @@ const rpc = @import("shared").bonsai2;
 const regwin = @import("regwin");
 pub const Error = error{ BadIdentity, BadLayout, BadScratch, BadCapabilities, Busy, Timeout, BadCompletion, Quarantined };
 pub const Completion = struct { status: u8, cycles: u32 };
+pub const PlanRequest = struct { address: u64, count: u32, tag: u32, position: u32, tokens: u32, ids: [8]u32 };
+pub const PlanCompletion = struct { status: u32, cycles: u64, completed: u32, failed: u32, opcodes: [rpc.opcode_count]rpc.OpcodeMetrics };
 pub const Counters = struct {
     mmio_reads: u64 = 0,
     mmio_writes: u64 = 0,
@@ -88,6 +90,55 @@ pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
             self.quarantined = true;
             return error.Timeout;
         }
+        pub fn planIdentity(self: *Self) Error!void {
+            try self.identity();
+            if (self.read(0x38) != rpc.plan_abi or self.read(0x3c) != rpc.plan_capabilities) return error.BadCapabilities;
+        }
+        pub fn executePlan(self: *Self, request: PlanRequest) Error!PlanCompletion {
+            self.invalidateShadow();
+            if (request.address == 0 or request.address % 128 != 0 or request.address >= (@as(u64, 1) << 40) or
+                request.count == 0 or request.count > rpc.max_records or @as(u64, request.count) * 128 > (@as(u64, 1) << 40) - request.address or
+                request.tokens == 0 or request.tokens > 8 or request.position > 512 - request.tokens) return error.BadCompletion;
+            for (request.ids, 0..) |id, i| if (if (i < request.tokens) id >= 248320 else id != 0) return error.BadCompletion;
+            try self.planIdentity();
+            if (!self.ready()) return error.Busy;
+            self.write(0x40, @truncate(request.address));
+            self.write(0x44, @truncate(request.address >> 32));
+            self.write(0x48, request.count);
+            self.write(0x4c, request.tag);
+            self.write(0x50, request.position);
+            self.write(0x54, request.tokens);
+            for (request.ids, 0..) |id, i| self.write(@intCast(0x58 + i * 4), id);
+            self.write(0x1c, 8);
+            self.counters.submitted_records +|= request.count;
+            // One plan can cover eight complete tokens. Keep a finite budget
+            // while allowing substantially longer runs than a single record.
+            for (0..poll_limit * 8) |_| {
+                const status = self.poll();
+                if (status & ~@as(u32, 15) != 0) return error.BadCompletion;
+                if (status & 4 == 0) continue;
+                const tag = self.read(0x20);
+                var result: PlanCompletion = .{ .status = self.read(0x24), .cycles = @as(u64, self.read(0x28)) | (@as(u64, self.read(0x2c)) << 32), .completed = self.read(0x30), .failed = self.read(0x34), .opcodes = @splat(.{}) };
+                if (tag != request.tag or result.status > 255 or result.completed > request.count or
+                    (result.status == 0 and (result.completed != request.count or result.failed != 0xffffffff)) or
+                    (result.status != 0 and (result.failed >= request.count or result.completed > result.failed))) return error.BadCompletion;
+                var completed: u64 = 0;
+                for (&result.opcodes, 0..) |*op, i| {
+                    const offset: u32 = @intCast(0x300 + i * 16);
+                    op.* = .{ .count = self.read(offset), .cycles = @as(u64, self.read(offset + 4)) | (@as(u64, self.read(offset + 8)) << 32) };
+                    if (self.read(offset + 12) != 0) return error.BadCompletion;
+                    completed += op.count;
+                }
+                if (completed > request.count or completed < result.completed) return error.BadCompletion;
+                self.write(0x1c, 2);
+                for (0..poll_limit) |_| if (self.poll() == 1) {
+                    self.counters.completed_records +|= completed;
+                    return result;
+                };
+                return error.Timeout;
+            }
+            return error.Timeout;
+        }
         pub fn execute(self: *Self, record: rpc.Record) Error!Completion {
             return self.executeMode(record, .full);
         }
@@ -133,7 +184,7 @@ pub fn DriverFor(comptime Window: type, comptime poll_limit: usize) type {
 }
 const Fake = struct {
     const State = struct {
-        regs: [160]u32 = @splat(0),
+        regs: [256]u32 = @splat(0),
         writes: usize = 0,
         reads: usize = 0,
         submitted: bool = false,
@@ -163,6 +214,18 @@ const Fake = struct {
             self.state.regs[8] = self.state.regs[0x104 / 4] + @intFromBool(self.state.wrong_tag);
             self.state.regs[9] = self.state.result;
             self.state.regs[10] = 97;
+        } else if (x == 8) {
+            self.state.submitted = true;
+            self.state.regs[6] = if (self.state.missing_completion) 2 else 4;
+            self.state.regs[8] = self.state.regs[0x4c / 4] + @intFromBool(self.state.wrong_tag);
+            self.state.regs[9] = self.state.result;
+            self.state.regs[10] = 97;
+            self.state.regs[11] = 1;
+            self.state.regs[12] = if (self.state.result == 0) self.state.regs[0x48 / 4] else 1;
+            self.state.regs[13] = if (self.state.result == 0) 0xffffffff else 1;
+            @memset(self.state.regs[0x300 / 4 ..][0 .. 13 * 4], 0);
+            self.state.regs[0x340 / 4] = if (self.state.result == 0) self.state.regs[0x48 / 4] else 2;
+            self.state.regs[0x344 / 4] = 90;
         } else if (!self.state.stuck) self.state.regs[6] = 1;
     }
     fn deinit(_: Fake) void {}
@@ -176,6 +239,8 @@ fn fakeState() Fake.State {
     s.regs[4] = rpc.scratch_version;
     s.regs[5] = 0x1fff;
     s.regs[6] = 1;
+    s.regs[0x38 / 4] = rpc.plan_abi;
+    s.regs[0x3c / 4] = rpc.plan_capabilities;
     return s;
 }
 test "driver exact identity before any write and tagged completion" {
@@ -297,4 +362,39 @@ test "driver counters saturate rather than wrap" {
     _ = try d.execute(@splat(0));
     _ = try d.execute(@splat(0));
     inline for (std.meta.fields(Counters)) |field| try std.testing.expectEqual(std.math.maxInt(u64), @field(d.counters, field.name));
+}
+
+test "resident driver stages bounded parameters once and reads tagged 64-bit completion" {
+    var state = fakeState();
+    var d = try DriverFor(Fake, 8).initWindow(.{ .state = &state });
+    const request: PlanRequest = .{ .address = 0x123400, .count = 3, .tag = 87, .position = 4, .tokens = 2, .ids = .{ 9, 10, 0, 0, 0, 0, 0, 0 } };
+    const done = try d.executePlan(request);
+    try std.testing.expectEqual(@as(u64, 0x100000061), done.cycles);
+    try std.testing.expectEqual(@as(u32, 3), done.completed);
+    try std.testing.expectEqual(@as(u32, 0xffffffff), done.failed);
+    try std.testing.expectEqual(@as(u64, 3), done.opcodes[4].count);
+    try std.testing.expectEqual(@as(u64, 0), d.counters.descriptor_writes);
+    try std.testing.expectEqual(@as(u32, 10), state.regs[0x5c / 4]);
+    try std.testing.expect(!d.shadow_valid);
+    state.result = 7;
+    const failed = try d.executePlan(request);
+    try std.testing.expectEqual(@as(u32, 1), failed.completed);
+    try std.testing.expectEqual(@as(u32, 1), failed.failed);
+    try std.testing.expectEqual(@as(u64, 2), failed.opcodes[4].count);
+    state.result = 256;
+    try std.testing.expectError(error.BadCompletion, d.executePlan(request));
+    try d.clearRun();
+    state.result = 0;
+    state.wrong_tag = true;
+    try std.testing.expectError(error.BadCompletion, d.executePlan(request));
+    state.wrong_tag = false;
+    try d.clearRun();
+    state.missing_completion = true;
+    try std.testing.expectError(error.Timeout, d.executePlan(request));
+    state.missing_completion = false;
+    try d.clearRun();
+    state.regs[0x38 / 4] = 99;
+    const writes = state.writes;
+    try std.testing.expectError(error.BadCapabilities, d.executePlan(request));
+    try std.testing.expectEqual(writes, state.writes);
 }

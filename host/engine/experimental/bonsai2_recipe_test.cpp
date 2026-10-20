@@ -16,14 +16,28 @@ struct Ledger{
     void access(uint32_t view,unsigned bytes,bool write){unsigned region=(view>>17)&3,offset=view&131071;check(region<2&&offset%16==0&&bytes%16==0&&offset/16+bytes/16<=raw[region].size(),"recipe raw view bounds/alignment");
         for(unsigned i=offset/16;i<(offset+bytes)/16;++i){if(write)raw[region][i]=true;else check(raw[region][i],"recipe reads raw storage without a producer");if(region==1)(write?residual_writes:residual_reads)[i]=true;}if(write)writes+=bytes;else reads+=bytes;
     }
-    void run(const r::Plan&plan){unsigned tag=0;for(const auto&record:plan.commands){auto&w=record.words;check(w[1]==++tag,"recipe local tag order");unsigned op=w[0]&255,n=w[2]&255,cols=w[2]>>16;auto rd=[&](unsigned i,unsigned size){access(w[4+i],size,false);};auto wr=[&](unsigned i,unsigned size){access(w[4+i],size,true);};
+    void run(const r::Plan&plan){
+        uint32_t previous_end=0;
+        for(auto group:plan.overlaps){
+            check(group.dma_followers>=1&&group.dma_followers<=2&&group.record>=previous_end&&group.record+group.dma_followers<plan.commands.size(),"bounded nonnested parallel group");
+            const auto&g=plan.commands[group.record].words;check((g[0]&255)==7,"parallel compute must be GDN");
+            const unsigned sizes[]={512,512,64,4096,64,128};
+            for(unsigned j=1;j<=group.dma_followers;++j){const auto&d=plan.commands[group.record+j].words;unsigned op=d[0]&255;check(op==4||op==5,"parallel follower must be DMA");
+                unsigned local=d[op==4?5:4],region=local>>17,offset=local&131071;
+                for(unsigned view=0;view<6;++view){if(op==5&&view!=3&&view!=4)continue;unsigned gv=g[4+view];
+                    check(region!=(gv>>17)||offset+ d[3]<=(gv&131071)||(gv&131071)+sizes[view]<=offset,"parallel DMA conflicts with live GDN footprint");
+                }
+            }
+            previous_end=group.record+group.dma_followers+1;
+        }
+        unsigned tag=0;for(const auto&record:plan.commands){auto&w=record.words;check(w[1]==++tag,"recipe local tag order");unsigned op=w[0]&255,n=w[2]&255,cols=w[2]>>16;auto rd=[&](unsigned i,unsigned size){access(w[4+i],size,false);};auto wr=[&](unsigned i,unsigned size){access(w[4+i],size,true);};
         if(op==0){rd(0,n*cols*4);if(!(w[0]&256))rd(2,cols*4);wr(1,n*cols*4);}
         else if(op==1){rd(0,2048);rd(2,2048);wr(1,2048);}
         else if(op==2){rd(0,n*cols*4);unsigned view=(w[5]>>17)-2,first=(w[2]>>8)&255,block=w[10];check(view<2&&first+n<=8&&block+cols/32<=256,"recipe Q8 producer bounds");for(unsigned t=first;t<first+n;++t)for(unsigned b=block;b<block+cols/32;++b)q8[view][t][b]=true;}
         else if(op==3){unsigned view=(w[4]>>17)-2;check(view<2,"recipe Q8 source");check(w[11]>=16&&w[11]<=16384&&w[11]%16==0,"recipe projection row range");check(n==1||w[10]>=w[11]*4,"recipe projection token overlap");for(unsigned t=0;t<n;++t){for(unsigned b=0;b<cols/32;++b)check(q8[view][t][b],"recipe Q8 reads without a producer");access(w[5]+t*w[10],w[11]*4,true);}}
         else if(op==4)wr(1,w[3]);else if(op==5)rd(0,w[3]);
         else if(op==6){if(w[10]==0){rd(0,cols*12);rd(1,cols*4);rd(2,cols*16);wr(0,cols*12);wr(4,cols*4);}else if(w[10]==1){rd(0,8192);rd(1,32768);wr(4,16);}else{for(unsigned i=0;i<4;++i)rd(i,64);wr(4,64);wr(5,64);}}
-        else if(op==7){rd(0,512);rd(1,512);rd(2,32);rd(3,2048);rd(5,128);wr(3,2048);wr(4,32);}
+        else if(op==7){rd(0,512);rd(1,512);rd(2,64);rd(3,4096);rd(5,128);wr(3,4096);wr(4,64);}
         else if(op==8){rd(0,cols*4);if(w[10]!=2)rd(2,cols*4);wr(1,cols*4);}
         else if(op==9){rd(0,n*w[10]*1024);rd(2,n*256);wr(1,n*w[10]*1024);}
         else if(op==10)wr(1,n*8192);
@@ -38,8 +52,8 @@ static uint64_t matrix(unsigned columns,unsigned rows){return uint64_t(columns)/
 static r::Recurrent recurrentAssets(Assets&a){return {a.add(8192),a.add(512),a.add(98304),a.add(131072),a.add(131072),a.add(64),a.add(64),a.add(matrix(2048,6144)),a.add(matrix(2048,2048)),a.add(matrix(2048,2048)),a.add(8192),a.add(73728),a.add(524288)};}
 static r::FeedForward ffnAssets(Assets&a){return {a.add(8192),a.add(matrix(2048,6144)),a.add(matrix(2048,6144)),a.add(matrix(6144,2048)),a.add(8192),a.add(24576)};}
 static r::Attention attentionAssets(Assets&a){return {a.add(8192),a.add(matrix(2048,4096)),a.add(matrix(2048,512)),a.add(matrix(2048,512)),a.add(matrix(2048,2048)),a.add(1024),a.add(1024),a.add(8192),a.add(131072),a.add(524288),a.add(524288)};}
-static void append(r::Plan&plan,const r::Plan&part){for(auto record:part.commands){record.words[1]=uint32_t(plan.commands.size()+1);plan.commands.push_back(record);}plan.weight_bytes+=part.weight_bytes;plan.load_bytes+=part.load_bytes;plan.store_bytes+=part.store_bytes;}
-static void samePlan(const r::Plan&a,const r::Plan&b){check(a.commands.size()==b.commands.size(),"plan command count differs");for(size_t i=0;i<a.commands.size();++i)check(a.commands[i].words==b.commands[i].words,"plan command differs");check(a.weight_bytes==b.weight_bytes&&a.load_bytes==b.load_bytes&&a.store_bytes==b.store_bytes,"plan byte accounting differs");}
+static void append(r::Plan&plan,const r::Plan&part){for(auto group:part.overlaps){group.record+=uint32_t(plan.commands.size());plan.overlaps.push_back(group);}for(auto record:part.commands){record.words[1]=uint32_t(plan.commands.size()+1);plan.commands.push_back(record);}plan.weight_bytes+=part.weight_bytes;plan.load_bytes+=part.load_bytes;plan.store_bytes+=part.store_bytes;}
+static void samePlan(const r::Plan&a,const r::Plan&b){check(a.commands.size()==b.commands.size(),"plan command count differs");check(a.overlaps.size()==b.overlaps.size(),"plan overlap count differs");for(size_t i=0;i<a.overlaps.size();++i)check(a.overlaps[i].record==b.overlaps[i].record&&a.overlaps[i].dma_followers==b.overlaps[i].dma_followers,"plan overlap rebasing differs");for(size_t i=0;i<a.commands.size();++i)check(a.commands[i].words==b.commands[i].words,"plan command differs");check(a.weight_bytes==b.weight_bytes&&a.load_bytes==b.load_bytes&&a.store_bytes==b.store_bytes,"plan byte accounting differs");}
 // Reconstruct the previously qualified full-token path only in this test.
 // Saving its prefix before the final FFN makes skipped state updates visible.
 static r::Plan legacyModel(const r::Model&m,const uint32_t*ids,unsigned tokens,unsigned position,r::Plan&stateful_prefix){

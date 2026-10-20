@@ -113,19 +113,22 @@ struct Plans::Impl {
     enum class Kind {token,position,address};
     struct Patch {size_t record;unsigned word;Kind kind;uint64_t base=0,step=0;};
     struct Entry {uint32_t tokens=0;bool emit=false;uint64_t used=0;recipes::Plan plan;std::vector<Patch>patches;};
-    const recipes::Model &model;std::array<Entry,2>entries{};recipes::Plan uncached;uint64_t serial=0;
+    const recipes::Model &model;std::array<Entry,2>entries{};recipes::Plan uncached;uint64_t serial=0,next_template_id=1;
     explicit Impl(const recipes::Model&m):model(m){}
     Entry build(uint32_t tokens,bool emit){
+        require(next_template_id!=0,"Bonsai2 template identity exhausted");
         Entry entry;entry.tokens=tokens;entry.emit=emit;
         const std::array<uint32_t,8>zero{};
         entry.plan=recipes::wholeModel(model,zero.data(),tokens,0,emit);
+        entry.plan.template_id=next_template_id++;entry.plan.template_tokens=tokens;
+        auto metadata=[&](size_t index,recipes::PatchKind kind){entry.plan.template_patches.push_back({uint32_t(index),kind});};
         unsigned embedding=0,rope=0,attention=0,coefficients=0,appends=0;
         for(size_t i=0;i<entry.plan.commands.size();++i){
             const auto&w=entry.plan.commands[i].words;const unsigned op=w[0]&255;
             const uint64_t address=uint64_t(w[18])|(uint64_t(w[19])<<32);
-            if(op==10){++embedding;for(unsigned t=0;t<tokens;++t)entry.patches.push_back({i,10+t,Kind::token,0,t});}
-            else if(op==9){require(w[11]==0,"Bonsai2 template RoPE origin");++rope;entry.patches.push_back({i,11,Kind::position});}
-            else if(op==11){require(w[10]==0,"Bonsai2 template attention origin");++attention;entry.patches.push_back({i,10,Kind::position});}
+            if(op==10){metadata(i,recipes::PatchKind::embedding_tokens);++embedding;for(unsigned t=0;t<tokens;++t)entry.patches.push_back({i,10+t,Kind::token,0,t});}
+            else if(op==9){metadata(i,recipes::PatchKind::rope_position);require(w[11]==0,"Bonsai2 template RoPE origin");++rope;entry.patches.push_back({i,11,Kind::position});}
+            else if(op==11){metadata(i,recipes::PatchKind::attention_position);require(w[10]==0,"Bonsai2 template attention origin");++attention;entry.patches.push_back({i,10,Kind::position});}
             else if(op==4||op==5){
                 bool coefficient=false,append=false;
                 for(unsigned layer=3;layer<24;layer+=4){const auto&a=model.layers[layer].attention;
@@ -133,8 +136,8 @@ struct Plans::Impl {
                     append|=op==5&&(address==a.k_cache.address||address==a.v_cache.address);
                 }
                 require(!(coefficient&&append),"Bonsai2 dynamic asset roles overlap");
-                if(coefficient){require(w[3]==tokens*256,"Bonsai2 coefficient template extent");++coefficients;entry.patches.push_back({i,18,Kind::address,address,256});}
-                if(append){require(w[3]==tokens*1024,"Bonsai2 append template extent");++appends;entry.patches.push_back({i,18,Kind::address,address,1024});}
+                if(coefficient){metadata(i,recipes::PatchKind::coefficient_address);require(w[3]==tokens*256,"Bonsai2 coefficient template extent");++coefficients;entry.patches.push_back({i,18,Kind::address,address,256});}
+                if(append){metadata(i,recipes::PatchKind::cache_append_address);require(w[3]==tokens*1024,"Bonsai2 append template extent");++appends;entry.patches.push_back({i,18,Kind::address,address,1024});}
             }
         }
         require(embedding==1&&rope==12&&attention==6&&coefficients==12&&appends==12,"Bonsai2 dynamic template coverage");
@@ -160,6 +163,7 @@ struct Plans::Impl {
 Plans::Plans(const recipes::Model&m):impl(std::make_unique<Impl>(m)){}
 Plans::~Plans()=default;
 const recipes::Plan&Plans::get(const uint32_t*ids,uint32_t tokens,uint32_t position,bool emit,bool reuse,bool&hit){return impl->get(ids,tokens,position,emit,reuse,hit);}
+const recipes::Plan&Plans::getTemplate(uint32_t tokens,bool emit,bool&hit){const std::array<uint32_t,8>zero{};return impl->get(zero.data(),tokens,0,emit,true,hit);}
 
 struct Session::Impl{
     bonsai2_graph::Profile&profile;InstallCallbacks install;ExecuteCallbacks execute;
@@ -191,9 +195,10 @@ struct Session::Impl{
         std::array<uint32_t,8>tokens{};for(unsigned i=0;i<r.token_count;++i)tokens[i]=uint32_t(r.tokens[i]);
         const bool emit=r.output_index!=UINT32_MAX;
         const recipes::Plan*plan;bool plan_hit=false;
-        {Timer timer{stats.plan_ns};plan=&plans->get(tokens.data(),r.token_count,position,emit,options.plan_cache,plan_hit);}
+        const bool resident=execute.executeTemplate && options.plan_cache;
+        {Timer timer{stats.plan_ns};plan=resident?&plans->getTemplate(r.token_count,emit,plan_hit):&plans->get(tokens.data(),r.token_count,position,emit,options.plan_cache,plan_hit);}
         if(plan_hit)++stats.plan_hits;else ++stats.plan_misses;
-        {Timer timer{stats.execute_ns};require(execute.execute(execute.user,*plan,position,r.token_count),"Bonsai2 device execution failed");}
+        {Timer timer{stats.execute_ns};require(resident?execute.executeTemplate(execute.user,*plan,tokens.data(),position,r.token_count):execute.execute(execute.user,*plan,position,r.token_count),"Bonsai2 device execution failed");}
         uint32_t winner=0;float winning_logit=0;
         if(emit){Timer timer{stats.readback_ns};std::vector<float>logits(248320);
             require(execute.read(execute.user,model->assets().output.logits_work,0,logits.data(),logits.size()*4),"Bonsai2 logits readback failed");

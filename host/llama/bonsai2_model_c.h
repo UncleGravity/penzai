@@ -26,6 +26,11 @@ struct penzai_bonsai2_callbacks {
     // before RPC; physical addresses never cross the host protocol.
     bool (*execute)(void*,const uint8_t*,size_t,uint32_t,uint32_t);
     bool (*read)(void*,struct penzai_bonsai2_asset,size_t,void*,size_t);
+    // Optional pair. Install receives immutable origin records with typed
+    // plan-ABI metadata in words26/27; run receives only that template's identity
+    // and bounded runtime parameters. Neither callback owns borrowed pointers.
+    bool (*install_plan)(void*,uint64_t,const uint8_t*,size_t,uint32_t);
+    bool (*run_plan)(void*,uint64_t,const uint32_t*,uint32_t,uint32_t);
 };
 struct penzai_bonsai2_session *penzai_bonsai2_create(const char *gguf_path,
     const struct penzai_bonsai2_callbacks*,char *error,size_t error_capacity);

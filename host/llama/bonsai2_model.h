@@ -40,6 +40,9 @@ struct ExecuteCallbacks {
     // It commits its position only after all device commands succeed.
     bool (*execute)(void*,const recipes::Plan&,uint32_t position,uint32_t tokens)=nullptr;
     bool (*read)(void*,recipes::Asset,size_t offset,void *output,size_t bytes)=nullptr;
+    // Optional immutable-origin template path. Runtime IDs and position are
+    // explicit; the canonical callback remains available for diagnostics.
+    bool (*executeTemplate)(void*,const recipes::Plan&,const uint32_t *ids,uint32_t position,uint32_t tokens)=nullptr;
 };
 struct Options {bool graph_cache=true,plan_cache=true;};
 struct Statistics {
@@ -54,6 +57,7 @@ public:
     explicit Plans(const recipes::Model&);
     ~Plans();
     const recipes::Plan &get(const uint32_t*ids,uint32_t tokens,uint32_t position,bool emit,bool reuse,bool &hit);
+    const recipes::Plan &getTemplate(uint32_t tokens,bool emit,bool &hit);
 private:
     struct Impl;std::unique_ptr<Impl>impl;
 };

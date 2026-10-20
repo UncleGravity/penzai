@@ -37,6 +37,9 @@ struct Mock{
     unsigned installed=0,released=0,fail_install=0,bad_install=0,executions=0,reads=0,committed=0;
     unsigned q2_tiles=0,gate_values=0,raw_images=0,zero_images=0,fail_execute=0,fail_read=0,nonfinite_read=0;
     bool negative_logits=false,inspect=true;
+    unsigned plan_installs=0,plan_runs=0;
+    struct Template {std::vector<uint8_t>bytes;uint32_t tokens;};
+    std::map<uint64_t,Template>templates;
     explicit Mock(const bg::Recognized&r):bindings(r){for(const auto&w:r.weights)sources.emplace(w.name,&w);for(const auto&w:r.transforms)sources.emplace(w.name,&w);}
     template<size_t N>void tile(const bg::Binding&w,unsigned columns,unsigned rows,unsigned first,const uint8_t*image){
         std::array<bp::Beat,N>expected;CHECK(bp::pack(b2::Matrix{b2::Format::q2_0_g64,w.data,size_t(w.bytes),columns,rows},first,expected));
@@ -90,6 +93,21 @@ static llama_context*context(llama_model*model,unsigned&cpu_calls){auto p=llama_
 static int decode(llama_context*ctx,unsigned n,unsigned position,bool emit){auto b=llama_batch_init(n,0,1);b.n_tokens=n;
     for(unsigned i=0;i<n;++i){b.token[i]=123+((position+i)*17)%1000;b.pos[i]=position+i;b.n_seq_id[i]=1;b.seq_id[i][0]=0;b.logits[i]=emit&&i+1==n;}
     int status=llama_decode(ctx,b);llama_batch_free(b);return status;}
+static void patchTemplate(b2::command::Record&record,b2::recipes::PatchKind kind,const uint32_t*ids,uint32_t position,uint32_t tokens){
+    auto&r=record.words;
+    switch(kind){
+        case b2::recipes::PatchKind::none:break;
+        case b2::recipes::PatchKind::embedding_tokens:for(unsigned i=0;i<tokens;++i)r[10+i]=ids[i];break;
+        case b2::recipes::PatchKind::rope_position:r[11]=position;break;
+        case b2::recipes::PatchKind::attention_position:r[10]=position;break;
+        case b2::recipes::PatchKind::coefficient_address:
+        case b2::recipes::PatchKind::cache_append_address:{
+            uint64_t a=uint64_t(r[18])|(uint64_t(r[19])<<32);
+            a+=uint64_t(position)*(kind==b2::recipes::PatchKind::coefficient_address?256:1024);
+            r[18]=uint32_t(a);r[19]=uint32_t(a>>32);break;}
+        default:CHECK(false);
+    }
+}
 static unsigned plan_tests(const b2::recipes::Model&model){
     bm::Plans plans(model);unsigned checks=0;
     auto compare=[&](unsigned n,unsigned position,bool emit,bool reuse){
@@ -119,9 +137,23 @@ static unsigned plan_tests(const b2::recipes::Model&model){
     ids[7]=248320;rejected([&]{plans.get(ids.data(),8,24,false,true,hit);});ids[7]=0;
     const auto&after=plans.get(ids.data(),8,24,false,true,hit);CHECK(hit&&after.commands.size()==saved.commands.size());
     for(size_t i=0;i<after.commands.size();++i)CHECK(after.commands[i].words==saved.commands[i].words);
+    for(unsigned n=1;n<=8;++n)for(bool emit:{false,true}){
+        const auto origin=plans.getTemplate(n,emit,hit);CHECK(origin.template_id&&origin.template_tokens==n&&!origin.template_patches.empty()&&!origin.overlaps.empty());
+        CHECK(plans.getTemplate(n,emit,hit).template_id==origin.template_id&&hit);
+        for(unsigned position:{0u,255u,512-n}){
+            std::array<uint32_t,8>tokens{};for(unsigned i=0;i<n;++i)tokens[i]=(position*127+i*19)%248320;
+            auto patched=origin;
+            for(const auto&patch:origin.template_patches)patchTemplate(patched.commands.at(patch.record),patch.kind,tokens.data(),position,n);
+            const auto fresh=b2::recipes::wholeModel(model,tokens.data(),n,position,emit);
+            CHECK(patched.commands.size()==fresh.commands.size()&&patched.overlaps.size()==fresh.overlaps.size());
+            for(size_t i=0;i<fresh.commands.size();++i)CHECK(patched.commands[i].words==fresh.commands[i].words);
+            for(size_t i=0;i<fresh.overlaps.size();++i)CHECK(patched.overlaps[i].record==fresh.overlaps[i].record&&patched.overlaps[i].dma_followers==fresh.overlaps[i].dma_followers);
+            ++checks;
+        }
+    }
     return checks;
 }
-static unsigned c_api_tests(const char*path,llama_model*model,bg::Recognized&bindings,unsigned&cpu_calls){
+static unsigned c_api_tests(const char*path,llama_model*model,bg::Recognized&bindings,unsigned&cpu_calls,bool resident=false){
     Mock transport(bindings);transport.inspect=false;unsigned checks=0;
     penzai_bonsai2_callbacks callbacks{&transport,
         [](void*u,const char*n,const void*d,size_t bytes,uint32_t role,penzai_bonsai2_asset*out)->bool{
@@ -132,7 +164,24 @@ static unsigned c_api_tests(const char*path,llama_model*model,bg::Recognized&bin
                 for(unsigned w=0;w<32;++w){uint32_t value=0;for(unsigned b=0;b<4;++b)value|=uint32_t(bytes[i*128+w*4+b])<<(b*8);record.words[w]=value;}plan.commands.push_back(record);}
             return Mock::execute(u,plan,position,tokens);},
         [](void*u,penzai_bonsai2_asset a,size_t offset,void*out,size_t bytes)->bool{return Mock::read(u,{a.address,a.bytes},offset,out,bytes);}};
-    char error[256];auto*s=penzai_bonsai2_create(path,&callbacks,error,sizeof(error));CHECK(s&&error[0]==0);
+    if(resident){
+        callbacks.install_plan=[](void*u,uint64_t id,const uint8_t*bytes,size_t count,uint32_t tokens)->bool{
+            auto&s=*static_cast<Mock*>(u);CHECK(id&&!s.templates.count(id)&&count&&tokens);++s.plan_installs;
+            s.templates.emplace(id,Mock::Template{std::vector<uint8_t>(bytes,bytes+count*128),tokens});return true;};
+        callbacks.run_plan=[](void*u,uint64_t id,const uint32_t*ids,uint32_t position,uint32_t tokens)->bool{
+            auto&s=*static_cast<Mock*>(u);const auto&t=s.templates.at(id);CHECK(t.tokens==tokens);++s.plan_runs;
+            b2::recipes::Plan plan;size_t patches=0,groups=0;
+            for(size_t i=0;i<t.bytes.size()/128;++i){b2::command::Record r(b2::command::Op::norm);
+                for(unsigned w=0;w<32;++w){uint32_t v=0;for(unsigned b=0;b<4;++b)v|=uint32_t(t.bytes[i*128+w*4+b])<<(8*b);r.words[w]=v;}
+                const auto kind=b2::recipes::PatchKind(r.words[26]);patches+=kind!=b2::recipes::PatchKind::none;
+                if(r.words[27]){CHECK((r.words[0]&255)==7&&r.words[27]<=2);++groups;}
+                r.words[26]=r.words[27]=0;patchTemplate(r,kind,ids,position,tokens);plan.commands.push_back(r);
+            }
+            CHECK(patches&&groups);return Mock::execute(u,plan,position,tokens);};
+    }
+    char error[256];
+    if(resident){auto bad=callbacks;bad.run_plan=nullptr;CHECK(!penzai_bonsai2_create(path,&bad,error,sizeof(error)));++checks;}
+    auto*s=penzai_bonsai2_create(path,&callbacks,error,sizeof(error));CHECK(s&&error[0]==0);
     penzai_bonsai2_stats stats{};stats.struct_size=sizeof(stats);stats.version=PENZAI_BONSAI2_STATS_VERSION;
     CHECK(penzai_bonsai2_get_stats(s,&stats)&&stats.requests==0&&stats.serialize_ns==0);++checks;
     CHECK(!penzai_bonsai2_get_stats(nullptr,&stats)&&!penzai_bonsai2_get_stats(s,nullptr));checks+=2;
@@ -143,11 +192,16 @@ static unsigned c_api_tests(const char*path,llama_model*model,bg::Recognized&bin
     --options.struct_size;CHECK(!penzai_bonsai2_set_options(s,&options));++options.struct_size;++options.version;CHECK(!penzai_bonsai2_set_options(s,&options));--options.version;checks+=2;
     CHECK(!penzai_bonsai2_set_options(nullptr,&options)&&!penzai_bonsai2_set_options(s,nullptr));checks+=2;
     CHECK(penzai_bonsai2_set_options(s,&options));auto*ctx=context(model,cpu_calls);CHECK(penzai_bonsai2_attach(s,ctx,512));
-    CHECK(decode(ctx,1,0,false)==0&&decode(ctx,1,1,true)==0&&decode(ctx,1,2,true)==0&&decode(ctx,1,3,true)==0);
+    CHECK(decode(ctx,1,0,false)==0&&decode(ctx,1,1,true)==0);
+    CHECK(penzai_bonsai2_get_stats(s,&stats));const auto serialized=stats.serialize_ns;
+    CHECK(decode(ctx,1,2,true)==0&&decode(ctx,1,3,true)==0);
+    if(resident){CHECK(penzai_bonsai2_get_stats(s,&stats)&&stats.serialize_ns==serialized&&transport.plan_installs==2&&transport.plan_runs==4);++checks;}
     CHECK(!penzai_bonsai2_set_options(s,&options)&&!penzai_bonsai2_attach(s,ctx,512));checks+=2;
     CHECK(penzai_bonsai2_get_stats(s,&stats)&&stats.requests==4&&stats.graph_hits>0&&stats.graph_hits+stats.graph_misses==4&&stats.plan_hits==2&&stats.plan_misses==2);
     CHECK(stats.capture_ns&&stats.recognize_ns&&stats.plan_ns&&stats.install_ns&&stats.execute_ns&&stats.readback_ns&&stats.serialize_ns&&stats.serialize_ns<=stats.execute_ns);++checks;
-    CHECK(penzai_bonsai2_position(s)==4&&!penzai_bonsai2_poisoned(s));llama_free(ctx);penzai_bonsai2_destroy(s);CHECK(transport.live.empty());return checks;
+    CHECK(penzai_bonsai2_position(s)==4&&!penzai_bonsai2_poisoned(s));
+    if(resident){transport.fail_execute=transport.executions+1;CHECK(decode(ctx,1,4,false)!=0&&penzai_bonsai2_poisoned(s)&&penzai_bonsai2_position(s)==4&&transport.committed==4);++checks;}
+    llama_free(ctx);penzai_bonsai2_destroy(s);CHECK(transport.live.empty());return checks;
 }
 int main(int argc,char**argv){CHECK(argc==2);llama_log_set(quiet,nullptr);llama_backend_init();bg::Profile profile(argv[1]);auto mp=llama_model_default_params();
     ggml_backend_dev_t devices[]={nullptr};mp.devices=devices;mp.n_gpu_layers=0;mp.use_extra_bufts=false;auto*model=llama_model_load_from_file(argv[1],mp);CHECK(model);
@@ -204,7 +258,7 @@ int main(int argc,char**argv){CHECK(argc==2);llama_log_set(quiet,nullptr);llama_
             llama_free(ctx);++sessions;
         }CHECK(transport.live.empty()&&transport.released==transport.installed);
     }
-    const unsigned c_checks=c_api_tests(argv[1],model,capture.bindings,cpu_calls);
+    const unsigned c_checks=c_api_tests(argv[1],model,capture.bindings,cpu_calls)+c_api_tests(argv[1],model,capture.bindings,cpu_calls,true);
     CHECK(cpu_calls==0);llama_free(probe);llama_model_free(model);llama_backend_free();
     std::printf("{\"bonsai2_model_installer\":true,\"passed\":true,\"images\":%u,\"immutable_bytes\":%llu,\"mutable_bytes\":%llu,\"sampled_q2_tiles\":%u,\"gate_values\":%u,\"zero_images\":%u,\"binding_and_lifecycle_rejections\":%u,\"hook_sessions\":%u,\"plan_checks\":%u,\"c_abi_checks\":%u,\"cpu_graph_calls\":%u,\"device_execution\":\"mock transport only\",\"full_model_numerical_validation\":false}\n",stats.images,(unsigned long long)stats.immutable_bytes,(unsigned long long)stats.mutable_bytes,oracle.q2_tiles,oracle.gate_values,oracle.zero_images,negatives,sessions,plan_checks,c_checks,cpu_calls);
 }

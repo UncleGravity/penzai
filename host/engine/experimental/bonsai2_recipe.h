@@ -17,9 +17,21 @@ struct Embedding{Asset tied_matrix,ones512,signs2048;};
 struct Output{Asset output_norm,tied_matrix,signs2048,logits_work;};
 struct Layer{Recurrent recurrent;Attention attention;FeedForward feed_forward;};
 struct Model{std::array<Layer,24>layers;Embedding embedding;Output output;};
+// A finite resident plan may patch only these typed runtime fields. Values
+// match plan ABI v1. Bounded overlap metadata is separate from substitutions;
+// canonical diagnostic execution retains the listed command order.
+enum class PatchKind:uint32_t {none=0,embedding_tokens=1,rope_position=2,attention_position=3,coefficient_address=4,cache_append_address=5};
+struct TemplatePatch {uint32_t record;PatchKind kind;};
+struct TemplateOverlap {uint32_t record,dma_followers;};
 struct Plan{
     std::vector<command::Record> commands;
     uint64_t weight_bytes=0,load_bytes=0,store_bytes=0;
+    // Nonzero only for model-owned, bounded reusable templates. Canonical
+    // diagnostic execution ignores this metadata and uses commands directly.
+    uint64_t template_id=0;
+    uint32_t template_tokens=0;
+    std::vector<TemplatePatch> template_patches;
+    std::vector<TemplateOverlap> overlaps;
 };
 // A validated layer recipe consumes and updates the active token-major prefix
 // of Residual. It has no host arithmetic or activation callbacks. State updates

@@ -109,13 +109,34 @@ pub fn RuntimeFor(comptime Heap: type, comptime Driver: type) type {
             if (comptime !hardware) return error.UnsupportedOp;
             const action = std.enums.fromInt(rpc.Action, request.action) orelse return error.UnsupportedOp;
             switch (action) {
-                .install, .reset, .close, .execute, .execute_profiled => self.invalidateCache(),
+                .install, .reset, .close, .execute, .execute_profiled, .install_plan, .run_plan => self.invalidateCache(),
                 else => {},
             }
             errdefer if (action == .execute_cached) self.invalidateCache();
             const h = rpc.decodeHeader(request.bytes) catch return error.InvalidRequest;
             const body = request.bytes[rpc.header_len..];
             if (action == .execute_cached) return self.executeCached(request.request_id, h, body, io);
+            if (action == .install_plan) {
+                // The image is a private daemon allocation: the client gets
+                // only a session-scoped plan identity, never its heap handle.
+                const bytes = self.allocator.alloc(u8, rpc.plan_install_result_len) catch return error.OutOfMemory;
+                errdefer self.allocator.free(bytes);
+                const plan = self.session.installPlan(self.allocator, &self.heap, h, body) catch |err| return mapError(err);
+                rpc.encodeResult(self.session.snapshot(), bytes[0..rpc.result_len]) catch unreachable;
+                rpc.put64(bytes, rpc.result_len, plan.id);
+                rpc.put32(bytes, rpc.result_len + 8, plan.records);
+                rpc.put32(bytes, rpc.result_len + 12, plan.tokens);
+                return owned(request.request_id, bytes);
+            }
+            if (action == .run_plan) {
+                const run = rpc.decodePlanRun(body, h.token_count) catch return error.InvalidRequest;
+                const bytes = self.allocator.alloc(u8, rpc.plan_run_result_len) catch return error.OutOfMemory;
+                errdefer self.allocator.free(bytes);
+                const profiled = self.session.runPlan(h, run, io) catch |err| return mapError(err);
+                rpc.encodeResult(profiled.result, bytes[0..rpc.result_len]) catch unreachable;
+                rpc.encodeMetrics(profiled.metrics, bytes[rpc.result_len..]) catch unreachable;
+                return owned(request.request_id, bytes);
+            }
             if (action == .inspect) {
                 if (!std.meta.eql(h, rpc.Header{}) or body.len != 0) return error.InvalidRequest;
                 self.session.driver.identity() catch return error.BackendFailure;
@@ -149,7 +170,7 @@ pub fn RuntimeFor(comptime Heap: type, comptime Driver: type) type {
             const result = switch (action) {
                 .install => self.session.install(&self.heap, h, body),
                 .reset => self.session.reset(&self.heap, h),
-                .close => self.session.close(h),
+                .close => self.session.close(&self.heap, h),
                 .execute => self.session.execute(self.allocator, &self.heap, h, body),
                 else => unreachable,
             } catch |err| return mapError(err);
@@ -584,4 +605,97 @@ test "cached allocation failures happen before MMIO and invalidate the acknowled
         try std.testing.expect(f.runtime.cached_body == null and !f.runtime.session.poisoned);
         try std.testing.expectEqual(@as(u64, 2), try f.seed());
     }
+}
+
+test "resident RPC keeps executable images private and returns bounded run metrics" {
+    var f = try CacheFixture.init();
+    defer f.runtime.deinit();
+    var install: [rpc.header_len + 336]u8 = undefined;
+    try rpc.encodeHeader(f.header(), &install);
+    const body = try f.body();
+    @memcpy(install[rpc.header_len..], &body);
+    rpc.put32(&install, rpc.header_len + 4, 1);
+    rpc.put32(&install, rpc.header_len + 128 + 4, 2);
+    var installed = try f.runtime.dispatch(.{ .bonsai2 = .{ .request_id = 1, .action = 9, .bytes = &install } }, null);
+    defer installed.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, rpc.plan_install_result_len), installed.payload.len);
+    const id = rpc.get64(installed.payload, rpc.result_len);
+    const private = f.runtime.session.plans[0].range;
+    try std.testing.expectEqual(@as(u32, 2), rpc.get32(installed.payload, rpc.result_len + 8));
+    try std.testing.expectEqual(@as(usize, 0), f.runtime.session.driver.calls);
+    try std.testing.expectError(error.InvalidRequest, f.runtime.dispatch(.{ .free = .{ .request_id = 2, .handle = private.handle } }, null));
+    try std.testing.expectError(error.InvalidRequest, f.runtime.dispatch(.{ .upload = .{ .request_id = 3, .range = private, .bytes = &(@as([256]u8, @splat(0))) } }, null));
+    var read: [rpc.header_len + 24]u8 = undefined;
+    try rpc.encodeHeader(.{ .session = 1, .epoch = 1 }, &read);
+    rpc.putRange(&read, rpc.header_len, private);
+    try std.testing.expectError(error.InvalidRequest, f.runtime.dispatch(.{ .bonsai2 = .{ .request_id = 4, .action = 6, .bytes = &read } }, null));
+    var run: [rpc.header_len + rpc.plan_run_len]u8 = undefined;
+    try rpc.encodeHeader(.{ .session = 1, .epoch = 1, .token_count = 1 }, &run);
+    try rpc.encodePlanRun(.{ .id = id, .ids = .{ 123, 0, 0, 0, 0, 0, 0, 0 } }, run[rpc.header_len..]);
+    var result = try f.runtime.dispatch(.{ .bonsai2 = .{ .request_id = 5, .action = 10, .bytes = &run } }, null);
+    defer result.deinit(std.testing.allocator);
+    const done = try rpc.decodeResult(result.payload[0..rpc.result_len]);
+    try std.testing.expectEqual(@as(u32, 1), done.committed_tokens);
+    const measured = try rpc.decodeMetrics(result.payload[rpc.result_len..]);
+    try std.testing.expectEqual(rpc.StagingMode.resident, measured.staging_mode);
+    try std.testing.expectEqual(@as(u64, 2), measured.completed_records);
+    try std.testing.expectEqual(@as(u64, 0), measured.descriptor_writes);
+    try std.testing.expectError(error.InvalidRequest, f.runtime.dispatch(.{ .bonsai2 = .{ .request_id = 6, .action = 10, .bytes = &run } }, null));
+    var close: [rpc.header_len]u8 = undefined;
+    try rpc.encodeHeader(.{ .session = 1, .epoch = 1 }, &close);
+    f.runtime.session.driver.drain_failure = true;
+    try std.testing.expectError(error.BackendFailure, f.runtime.dispatch(.{ .bonsai2 = .{ .request_id = 7, .action = 4, .bytes = &close } }, null));
+    try std.testing.expect(f.runtime.session.ownsPrivateHandle(private.handle) and f.runtime.session.ownsHandle(f.work.handle));
+    _ = try f.runtime.heap.read(private);
+    f.runtime.session.driver.drain_failure = false;
+    var closed = try f.runtime.dispatch(.{ .bonsai2 = .{ .request_id = 8, .action = 4, .bytes = &close } }, null);
+    defer closed.deinit(std.testing.allocator);
+    try std.testing.expectError(error.UnknownHandle, f.runtime.heap.read(private));
+}
+
+test "resident RPC rejects stale identities malformed parameters and allocation failures before dispatch" {
+    var f = try CacheFixture.init();
+    defer f.runtime.deinit();
+    var install: [rpc.header_len + 336]u8 = undefined;
+    try rpc.encodeHeader(f.header(), &install);
+    const body = try f.body();
+    @memcpy(install[rpc.header_len..], &body);
+    rpc.put32(&install, rpc.header_len + 4, 1);
+    rpc.put32(&install, rpc.header_len + 128 + 4, 2);
+    for (0..2) |allocation_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = allocation_index });
+        f.runtime.allocator = failing.allocator();
+        try std.testing.expectError(error.OutOfMemory, f.runtime.dispatch(.{ .bonsai2 = .{ .request_id = 1, .action = 9, .bytes = &install } }, null));
+        f.runtime.allocator = std.testing.allocator;
+        try std.testing.expectEqual(@as(u64, 1), f.runtime.session.next_plan_id);
+        try std.testing.expectEqual(@as(usize, 0), f.runtime.session.driver.calls);
+    }
+    var installed = try f.runtime.dispatch(.{ .bonsai2 = .{ .request_id = 1, .action = 9, .bytes = &install } }, null);
+    defer installed.deinit(std.testing.allocator);
+    var origin: [rpc.header_len + rpc.plan_run_len]u8 = undefined;
+    try rpc.encodeHeader(.{ .session = 1, .epoch = 1, .token_count = 1 }, &origin);
+    try rpc.encodePlanRun(.{ .id = rpc.get64(installed.payload, rpc.result_len) }, origin[rpc.header_len..]);
+    for (0..8) |fault| {
+        var run = origin;
+        switch (fault) {
+            0 => rpc.put64(&run, 24, 2),
+            1 => rpc.put32(&run, 32, 2),
+            2 => rpc.put32(&run, 36, 1),
+            3 => rpc.put32(&run, 40, 2),
+            4 => rpc.put32(&run, 44, 1),
+            5 => rpc.put64(&run, 64, 2),
+            6 => rpc.put32(&run, 72, 248320),
+            7 => rpc.put32(&run, 104, 1),
+            else => unreachable,
+        }
+        try std.testing.expectError(error.InvalidRequest, f.runtime.dispatch(.{ .bonsai2 = .{ .request_id = 2, .action = 10, .bytes = &run } }, null));
+        try std.testing.expectEqual(@as(usize, 0), f.runtime.session.driver.calls);
+        try std.testing.expect(!f.runtime.session.poisoned);
+    }
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    f.runtime.allocator = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, f.runtime.dispatch(.{ .bonsai2 = .{ .request_id = 3, .action = 10, .bytes = &origin } }, null));
+    f.runtime.allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 0), f.runtime.session.driver.calls);
+    try std.testing.expectEqual(@as(u32, 0), f.runtime.session.committed);
 }

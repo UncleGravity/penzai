@@ -23,18 +23,25 @@ pub const Metrics = struct {
     cache_full_requests: u64 = 0,
     cache_delta_requests: u64 = 0,
     cache_patch_words: u64 = 0,
+    plan_installs: u64 = 0,
+    plan_install_bytes: u64 = 0,
+    plan_runs: u64 = 0,
 };
 
 pub fn Bridge(comptime Link: type) type {
     return struct {
         const Self = @This();
         const Allocation = struct { address: u64, range: Range, kind: rpc.Kind };
+        const Resident = struct { template_id: u64 = 0, remote_id: u64 = 0, records: u32 = 0, tokens: u32 = 0, used: u64 = 0 };
         allocator: std.mem.Allocator,
         link: *Link,
         io: ?std.Io = null,
         metrics: Metrics = .{},
         staging_mode: ?rpc.StagingMode = null,
         transport_cache: bool = false,
+        resident_plans: bool = false,
+        plans: [rpc.max_resident_plans]Resident = @splat(.{}),
+        plan_serial: u64 = 0,
         cached_payload: ?[]u8 = null,
         cache_generation: u64 = 0,
         last_device_metrics: ?rpc.Metrics = null,
@@ -81,7 +88,7 @@ pub fn Bridge(comptime Link: type) type {
             return false;
         }
         pub fn callbacks(self: *Self) c.struct_penzai_bonsai2_callbacks {
-            return .{ .user = self, .install = installCallback, .release = releaseCallback, .execute = executeCallback, .read = readCallback };
+            return .{ .user = self, .install = installCallback, .release = releaseCallback, .execute = executeCallback, .read = readCallback, .install_plan = if (self.resident_plans) installPlanCallback else null, .run_plan = if (self.resident_plans) runPlanCallback else null };
         }
         fn installCallback(user: ?*anyopaque, _: [*c]const u8, data: ?*const anyopaque, bytes: usize, role: u32, out: [*c]c.struct_penzai_bonsai2_asset) callconv(.c) bool {
             const self = owner(user);
@@ -99,6 +106,18 @@ pub fn Bridge(comptime Link: type) type {
             const self = owner(user);
             if (count > rpc.max_records) return self.failed(error.InvalidRecordCount);
             self.execute(records[0 .. count * rpc.record_len], position, tokens) catch |err| return self.failed(err);
+            return true;
+        }
+        fn installPlanCallback(user: ?*anyopaque, id: u64, records: [*c]const u8, count: usize, tokens: u32) callconv(.c) bool {
+            const self = owner(user);
+            if (count > rpc.max_records) return self.failed(error.InvalidRecordCount);
+            self.installPlan(id, records[0 .. count * rpc.record_len], tokens) catch |err| return self.failed(err);
+            return true;
+        }
+        fn runPlanCallback(user: ?*anyopaque, id: u64, ids: [*c]const u32, position: u32, tokens: u32) callconv(.c) bool {
+            const self = owner(user);
+            if (tokens == 0 or tokens > 8) return self.failed(error.InvalidBatch);
+            self.runPlan(id, ids[0..tokens], position) catch |err| return self.failed(err);
             return true;
         }
         fn readCallback(user: ?*anyopaque, asset: c.struct_penzai_bonsai2_asset, offset: usize, output: ?*anyopaque, bytes: usize) callconv(.c) bool {
@@ -157,7 +176,10 @@ pub fn Bridge(comptime Link: type) type {
         }
         // Preflight every record and relocation before opening a device lease.
         pub fn prepare(self: *Self, records: []const u8, position: u32, tokens: u32) ![]u8 {
-            if (records.len == 0 or records.len % rpc.record_len != 0 or records.len / rpc.record_len > rpc.max_records or tokens == 0 or tokens > 8 or position > 512 - tokens or position != self.committed) return error.InvalidBatch;
+            return self.prepareImpl(records, position, tokens, false);
+        }
+        fn prepareImpl(self: *Self, records: []const u8, position: u32, tokens: u32, template: bool) ![]u8 {
+            if (records.len == 0 or records.len % rpc.record_len != 0 or records.len / rpc.record_len > rpc.max_records or tokens == 0 or tokens > 8 or position > 512 - tokens or (!template and position != self.committed) or (template and position != 0)) return error.InvalidBatch;
             const count = records.len / rpc.record_len;
             var relocated: std.ArrayList(rpc.Relocation) = .empty;
             defer relocated.deinit(self.allocator);
@@ -173,22 +195,27 @@ pub fn Bridge(comptime Link: type) type {
                         if (address != 0) return error.UnexpectedAddress;
                         continue;
                     }
-                    const bytes = try rpc.addressBytes(record, @intCast(slot));
+                    const bytes = if (template) try rpc.templateAddressBytes(record, @intCast(slot), tokens) else try rpc.addressBytes(record, @intCast(slot));
                     if (address == 0 or address % rpc.addressAlignment(record) != 0) return error.UnalignedAsset;
                     const range = try self.locate(address, bytes, rpc.writesAddress(record, @intCast(slot)), rpc.immutableAddress(record, @intCast(slot)));
                     try relocated.append(self.allocator, .{ .record_index = @intCast(i), .address_slot = @intCast(slot), .range = range });
                     record[18 + slot * 2] = 0;
                     record[19 + slot * 2] = 0;
                 }
-                try rpc.validateRecord(record);
+                if (template) {
+                    _ = try rpc.validateTemplate(record, tokens);
+                } else try rpc.validateRecord(record);
                 try rpc.encodeRecord(record, copy[i * rpc.record_len ..][0..rpc.record_len]);
             }
             if (relocated.items.len > rpc.max_relocations) return error.TooManyRelocations;
-            const body_start = rpc.header_len + @as(usize, if (self.staging_mode != null) rpc.profile_options_len else 0);
+            if (template) try rpc.validateTemplateGroups(copy);
+            const body_start = rpc.header_len + @as(usize, if (!template and self.staging_mode != null) rpc.profile_options_len else 0);
             const payload = try self.allocator.alloc(u8, body_start + records.len + relocated.items.len * rpc.relocation_len);
             errdefer self.allocator.free(payload);
             try rpc.encodeHeader(.{ .session = self.session, .epoch = self.epoch, .first_position = position, .token_count = tokens, .record_count = @intCast(count), .relocation_count = @intCast(relocated.items.len) }, payload);
-            if (self.staging_mode) |mode| try rpc.encodeProfileOptions(mode, payload[rpc.header_len..][0..rpc.profile_options_len]);
+            if (!template) {
+                if (self.staging_mode) |mode| try rpc.encodeProfileOptions(mode, payload[rpc.header_len..][0..rpc.profile_options_len]);
+            }
             @memcpy(payload[body_start..][0..copy.len], copy);
             for (relocated.items, 0..) |r, i| try rpc.encodeRelocation(payload[body_start + copy.len + i * rpc.relocation_len ..][0..rpc.relocation_len], r);
             return payload;
@@ -235,6 +262,73 @@ pub fn Bridge(comptime Link: type) type {
                 self.metrics.cache_full_requests +|= 1;
             }
             return bytes;
+        }
+        pub fn installPlan(self: *Self, template_id: u64, records: []const u8, tokens: u32) !void {
+            if (self.poisoned or template_id == 0) return error.InvalidPlan;
+            errdefer self.poisoned = true;
+            for (self.plans) |plan| if (plan.template_id == template_id) return error.DuplicatePlan;
+            const started = shared.timing.nowNs(self.io);
+            const payload = try self.prepareImpl(records, 0, tokens, true);
+            defer self.allocator.free(payload);
+            self.metrics.prepare_ns +|= shared.timing.elapsed(started, shared.timing.nowNs(self.io));
+            try self.bind();
+            rpc.put64(payload, 24, self.session);
+            rpc.put32(payload, 32, self.epoch);
+            var reply = try self.link.bonsai2(.install_plan, payload);
+            defer reply.deinit(self.allocator);
+            if (reply.payload.len != rpc.plan_install_result_len) return error.InvalidPlanReply;
+            const result = try rpc.decodeResult(reply.payload[0..rpc.result_len]);
+            const remote_id = rpc.get64(reply.payload, rpc.result_len);
+            const count: u32 = @intCast(records.len / rpc.record_len);
+            if (result.session != self.session or result.epoch != self.epoch or result.committed_tokens != self.committed or result.status != 0 or result.poisoned or result.quarantined or result.completed_records != 0 or result.failed_record != 0xffffffff or remote_id == 0 or rpc.get32(reply.payload, rpc.result_len + 8) != count or rpc.get32(reply.payload, rpc.result_len + 12) != tokens) return error.InvalidPlanReply;
+            var victim: usize = 0;
+            for (self.plans, 0..) |plan, i| if (plan.used < self.plans[victim].used) {
+                victim = i;
+            };
+            self.plan_serial +|= 1;
+            self.plans[victim] = .{ .template_id = template_id, .remote_id = remote_id, .records = count, .tokens = tokens, .used = self.plan_serial };
+            self.metrics.plan_installs +|= 1;
+            self.metrics.plan_install_bytes +|= payload.len;
+            self.metrics.relocations +|= rpc.get32(payload, 48);
+            self.invalidateCache();
+        }
+        pub fn runPlan(self: *Self, template_id: u64, ids: []const u32, position: u32) !void {
+            if (self.poisoned or self.session == 0 or ids.len == 0 or ids.len > 8 or position != self.committed or position > 512 - ids.len) return error.InvalidBatch;
+            errdefer self.poisoned = true;
+            self.last_device_metrics = null;
+            var selected: ?*Resident = null;
+            for (&self.plans) |*plan| if (plan.template_id == template_id and plan.template_id != 0) {
+                selected = plan;
+            };
+            const plan = selected orelse return error.UnknownPlan;
+            if (plan.tokens != ids.len) return error.InvalidBatch;
+            var run: rpc.PlanRun = .{ .id = plan.remote_id };
+            for (ids, 0..) |id, i| {
+                if (id >= 248320) return error.InvalidToken;
+                run.ids[i] = id;
+            }
+            var payload: [rpc.header_len + rpc.plan_run_len]u8 = undefined;
+            try rpc.encodeHeader(.{ .session = self.session, .epoch = self.epoch, .first_position = position, .token_count = @intCast(ids.len) }, &payload);
+            try rpc.encodePlanRun(run, payload[rpc.header_len..]);
+            const started = shared.timing.nowNs(self.io);
+            var reply = try self.link.bonsai2(.run_plan, &payload);
+            defer reply.deinit(self.allocator);
+            self.metrics.execute_rpc_ns +|= shared.timing.elapsed(started, shared.timing.nowNs(self.io));
+            self.metrics.execute_server_ns +|= reply.timing.device_rpc_ns;
+            self.metrics.execute_bytes +|= payload.len;
+            self.metrics.records +|= plan.records;
+            if (reply.payload.len != rpc.plan_run_result_len) return error.InvalidExecutionReply;
+            const result = try rpc.decodeResult(reply.payload[0..rpc.result_len]);
+            const measured = try rpc.decodeMetrics(reply.payload[rpc.result_len..]);
+            if (measured.staging_mode != .resident or measured.submitted_records != plan.records or measured.descriptor_writes != 0 or (result.status == 0 and measured.completed_records != plan.records)) return error.InvalidExecutionMetrics;
+            self.last_device_metrics = measured;
+            self.device_cycles +|= result.cycles;
+            if (result.session != self.session or result.epoch != self.epoch or result.status != 0 or result.poisoned or result.quarantined or result.failed_record != 0xffffffff or result.completed_records != plan.records or result.committed_tokens != position + ids.len) return error.RemoteExecutionFailed;
+            self.committed = result.committed_tokens;
+            self.executions += 1;
+            self.metrics.plan_runs +|= 1;
+            self.plan_serial +|= 1;
+            plan.used = self.plan_serial;
         }
         pub fn execute(self: *Self, records: []const u8, position: u32, tokens: u32) !void {
             if (self.poisoned) return error.Poisoned;
@@ -319,6 +413,7 @@ pub fn Bridge(comptime Link: type) type {
             const result = try rpc.decodeResult(reply.payload);
             if (result.session != self.session or result.epoch != self.epoch or result.quarantined or result.status != 0 or result.completed_records != 0 or result.failed_record != 0xffffffff) return error.RemoteCloseFailed;
             self.session = 0;
+            self.plans = @splat(.{});
         }
         pub fn release(self: *Self, asset: c.struct_penzai_bonsai2_asset) !void {
             self.close() catch |err| {
@@ -335,7 +430,7 @@ pub fn Bridge(comptime Link: type) type {
 }
 
 const MockLink = struct {
-    const Fault = enum { none, install_sync, install_lost, execute_status, execute_lost, profile_mode, profile_reserved, cache_zero_generation, cache_stale_generation, read_short, close_quarantine, close_status, close_completed, close_failed_index };
+    const Fault = enum { none, install_sync, install_lost, execute_status, execute_lost, profile_mode, profile_reserved, cache_zero_generation, cache_stale_generation, plan_zero_id, plan_shape, read_short, close_quarantine, close_status, close_completed, close_failed_index };
     allocator: std.mem.Allocator = std.testing.allocator,
     fault: Fault = .none,
     next_handle: u64 = 1,
@@ -346,6 +441,10 @@ const MockLink = struct {
     installs: u32 = 0,
     executes: u32 = 0,
     closes: u32 = 0,
+    plan_installs: u32 = 0,
+    plan_runs: u32 = 0,
+    plan_records: u32 = 0,
+    plan_tokens: u32 = 0,
     bound: bool = false,
     committed: u32 = 0,
     last: std.ArrayList(u8) = .empty,
@@ -383,6 +482,7 @@ const MockLink = struct {
         @memcpy(self.last.items, payload);
         const h = try rpc.decodeHeader(payload);
         var mode: rpc.StagingMode = .full;
+        var measured_records = h.record_count;
         var result: rpc.Result = .{ .session = 99, .epoch = 1, .committed_tokens = self.committed, .completed_records = 0 };
         switch (action) {
             .install => {
@@ -447,6 +547,42 @@ const MockLink = struct {
                     if (action == .execute_cached) self.cache_generation += 1;
                 }
             },
+            .install_plan => {
+                try std.testing.expect(self.bound);
+                try std.testing.expectEqual(@as(u64, 99), h.session);
+                try std.testing.expectEqual(@as(u32, 0), h.first_position);
+                const records = payload[rpc.header_len..][0 .. h.record_count * rpc.record_len];
+                try std.testing.expectEqual(rpc.header_len + records.len + h.relocation_count * rpc.relocation_len, payload.len);
+                for (0..h.record_count) |i| _ = try rpc.validateTemplate(try rpc.decodeRecord(records[i * rpc.record_len ..][0..rpc.record_len]), h.token_count);
+                try rpc.validateTemplateGroups(records);
+                self.plan_installs += 1;
+                self.plan_records = h.record_count;
+                self.plan_tokens = h.token_count;
+            },
+            .run_plan => {
+                try std.testing.expect(self.bound and self.plan_installs != 0);
+                try std.testing.expectEqual(@as(u64, 99), h.session);
+                try std.testing.expectEqual(self.committed, h.first_position);
+                try std.testing.expectEqual(self.plan_tokens, h.token_count);
+                try std.testing.expectEqual(@as(u32, 0), h.record_count | h.relocation_count | h.binding_count);
+                const run = try rpc.decodePlanRun(payload[rpc.header_len..], h.token_count);
+                try std.testing.expectEqual(@as(u64, self.plan_installs), run.id);
+                mode = .resident;
+                measured_records = self.plan_records;
+                self.plan_runs += 1;
+                if (self.fault == .execute_lost) return error.ConnectionLost;
+                if (self.fault == .execute_status) {
+                    result.status = 7;
+                    result.poisoned = true;
+                    result.failed_record = 1;
+                    result.completed_records = 1;
+                } else {
+                    self.committed += h.token_count;
+                    result.committed_tokens = self.committed;
+                    result.completed_records = self.plan_records;
+                    result.cycles = 0x10000007b;
+                }
+            },
             .close => {
                 self.closes += 1;
                 try std.testing.expect(self.bound);
@@ -466,14 +602,19 @@ const MockLink = struct {
             },
             else => return error.UnexpectedAction,
         }
-        const profiled = action == .execute_profiled or action == .execute_cached;
-        const bytes = try self.allocator.alloc(u8, if (action == .execute_cached) rpc.cached_result_len else rpc.result_len + @as(usize, if (profiled) rpc.metrics_len else 0));
+        const profiled = action == .execute_profiled or action == .execute_cached or action == .run_plan;
+        const bytes = try self.allocator.alloc(u8, if (action == .execute_cached) rpc.cached_result_len else if (action == .install_plan) rpc.plan_install_result_len else rpc.result_len + @as(usize, if (profiled) rpc.metrics_len else 0));
         try rpc.encodeResult(result, bytes[0..rpc.result_len]);
         if (profiled) {
-            var measured: rpc.Metrics = .{ .staging_mode = if (self.fault == .profile_mode) .full else mode, .submitted_records = h.record_count, .completed_records = h.record_count, .descriptor_writes = 7, .mmio_writes = 9, .mmio_reads = 6, .poll_reads = 2 };
-            measured.opcodes[4] = .{ .count = h.record_count, .cycles = result.cycles };
+            var measured: rpc.Metrics = .{ .staging_mode = if (self.fault == .profile_mode) .full else mode, .submitted_records = measured_records, .completed_records = measured_records, .descriptor_writes = if (action == .run_plan) 0 else 7, .mmio_writes = 17, .mmio_reads = 60, .poll_reads = 2 };
+            measured.opcodes[4] = .{ .count = measured_records, .cycles = result.cycles };
             try rpc.encodeMetrics(measured, bytes[rpc.result_len..][0..rpc.metrics_len]);
             if (self.fault == .profile_reserved) rpc.put32(bytes, rpc.result_len + 12, 1);
+        }
+        if (action == .install_plan) {
+            rpc.put64(bytes, rpc.result_len, if (self.fault == .plan_zero_id) 0 else self.plan_installs);
+            rpc.put32(bytes, rpc.result_len + 8, h.record_count);
+            rpc.put32(bytes, rpc.result_len + 12, h.token_count + @intFromBool(self.fault == .plan_shape));
         }
         if (action == .execute_cached) rpc.put64(bytes, rpc.result_len + rpc.metrics_len, if (self.fault == .cache_zero_generation) 0 else self.cache_generation - @intFromBool(self.fault == .cache_stale_generation));
         return .{ .payload = bytes, .timing = .{ .device_rpc_ns = 17 } };
@@ -783,5 +924,58 @@ test "bridge checks virtual exhaustion before subtraction and refuses malformed 
         bridge.deinit();
         try std.testing.expectEqual(@as(u32, 0), link.frees);
         try std.testing.expectEqual(@as(u32, 1), link.closes);
+    }
+}
+
+test "resident bridge installs once and repeats only bounded run parameters" {
+    var link: MockLink = .{};
+    defer link.deinit();
+    var bridge = Bridge(MockLink).init(std.testing.allocator, &link);
+    defer bridge.deinit();
+    bridge.resident_plans = true;
+    try std.testing.expect(bridge.callbacks().install_plan != null and bridge.callbacks().run_plan != null);
+    var data: [64]u8 = @splat(0);
+    const a = try bridge.install(&data, 2);
+    var records: [rpc.record_len * 2]u8 = undefined;
+    @memcpy(records[0..rpc.record_len], &testDma(4, 1, a.address, 64));
+    @memcpy(records[rpc.record_len..], &testDma(5, 2, a.address, 64));
+    try bridge.installPlan(123, &records, 1);
+    const install_bytes = bridge.metrics.plan_install_bytes;
+    const relocations = bridge.metrics.relocations;
+    try std.testing.expectEqual(@as(u32, 1), link.plan_installs);
+    for (0..3) |position| try bridge.runPlan(123, &.{@intCast(position + 19)}, @intCast(position));
+    try std.testing.expectEqual(@as(u32, 3), bridge.committed);
+    try std.testing.expectEqual(@as(u32, 3), link.plan_runs);
+    try std.testing.expectEqual(@as(u32, 0), link.executes);
+    try std.testing.expectEqual(@as(usize, 112), link.last.items.len);
+    try std.testing.expectEqual(@as(u64, 3 * 112), bridge.metrics.execute_bytes);
+    try std.testing.expectEqual(install_bytes, bridge.metrics.plan_install_bytes);
+    try std.testing.expectEqual(relocations, bridge.metrics.relocations);
+    try std.testing.expectEqual(rpc.StagingMode.resident, bridge.last_device_metrics.?.staging_mode);
+    try std.testing.expectEqual(@as(u64, 0), bridge.last_device_metrics.?.descriptor_writes);
+    try std.testing.expectEqual(@as(u64, 3 * 0x10000007b), bridge.device_cycles);
+    try bridge.close();
+    try std.testing.expectEqual(@as(u64, 0), bridge.plans[0].template_id);
+}
+
+test "resident bridge rejects malformed install and execution replies without committing" {
+    for ([_]MockLink.Fault{ .plan_zero_id, .plan_shape, .execute_lost, .execute_status, .profile_mode, .profile_reserved }) |fault| {
+        var link: MockLink = .{};
+        defer link.deinit();
+        var bridge = Bridge(MockLink).init(std.testing.allocator, &link);
+        defer bridge.deinit();
+        var data: [64]u8 = @splat(0);
+        const a = try bridge.install(&data, 2);
+        const record = testDma(4, 1, a.address, 64);
+        if (fault == .plan_zero_id or fault == .plan_shape) {
+            link.fault = fault;
+            try std.testing.expectError(error.InvalidPlanReply, bridge.installPlan(1, &record, 1));
+        } else {
+            try bridge.installPlan(1, &record, 1);
+            link.fault = fault;
+            try std.testing.expect(if (bridge.runPlan(1, &.{17}, 0)) |_| false else |_| true);
+        }
+        try std.testing.expect(bridge.poisoned);
+        try std.testing.expectEqual(@as(u32, 0), bridge.committed);
     }
 }

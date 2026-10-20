@@ -59,11 +59,26 @@ Plan recurrent(const Recurrent&w,uint32_t tokens){
         }
         b.add(c::elementwise(c::Elementwise::silu,c::query(),{},c::query(),tokens*1536));
         for(unsigned t=0;t<tokens;++t)for(unsigned head=0;head<8;++head){auto qk=c::query(t*6144+head*512);b.add(c::norm(qk,qk,{},128,1,true));}
-        for(unsigned h=0;h<4;++h)for(unsigned row=0;row<128;row+=8){
-            const unsigned global_head=group*4+h,state_offset=(global_head*16384+row*128)*2;
-            b.load(c::query(81920),w.recurrent_state,state_offset,2048);
-            for(unsigned t=0;t<tokens;++t)b.add(c::gdn({c::query(t*6144+h*512),c::query(t*6144+2048+h*512),c::query(t*6144+4096+h*512+row*4),c::query(81920),c::query(65536+t*2048+h*512+row*4),c::query(gates+t*128)},global_head));
-            b.store(c::query(81920),w.recurrent_state,state_offset,2048);
+        // Two4KiB state buffers alternate. Each token still rounds state to
+        // F16 before the next token uses it. Only the first token of a tile
+        // overlaps independent DMA; the other tokens keep their exact order.
+        for(unsigned h=0;h<4;++h){
+            const unsigned global_head=group*4+h;
+            auto stateOffset=[&](unsigned tile){return (global_head*16384+tile*16*128)*2;};
+            auto stateBuffer=[&](unsigned tile){return c::query(81920+(tile&1)*4096);};
+            b.load(stateBuffer(0),w.recurrent_state,stateOffset(0),4096);
+            for(unsigned tile=0;tile<8;++tile)for(unsigned t=0;t<tokens;++t){
+                const unsigned row=tile*16;
+                const uint32_t record=uint32_t(b.plan.commands.size());
+                b.add(c::gdn({c::query(t*6144+h*512),c::query(t*6144+2048+h*512),c::query(t*6144+4096+h*512+row*4),stateBuffer(tile),c::query(65536+t*2048+h*512+row*4),c::query(gates+t*128)},global_head));
+                if(t==0){
+                    const uint32_t followers=(tile>0)+(tile+1<8);
+                    b.plan.overlaps.push_back({record,followers});
+                    if(tile>0)b.store(stateBuffer(tile-1),w.recurrent_state,stateOffset(tile-1),4096);
+                    if(tile+1<8)b.load(stateBuffer(tile+1),w.recurrent_state,stateOffset(tile+1),4096);
+                }
+            }
+            b.store(stateBuffer(7),w.recurrent_state,stateOffset(7),4096);
         }
         b.load(c::query(83968),w.output_norm,0,512);b.load(c::query(84480),w.signs,first*4,2048);
         for(unsigned t=0;t<tokens;++t){
@@ -158,7 +173,7 @@ Plan output(const Output&w,uint32_t tokens){
 
 Plan wholeModel(const Model&m,const uint32_t*ids,uint32_t tokens,uint32_t position,bool emit){
     c::ensure(tokens>=1&&tokens<=8&&position<=512-tokens);Plan plan;
-    auto append=[&](Plan part){c::ensure(plan.commands.size()+part.commands.size()<=262144);for(auto&r:part.commands){r.words[1]=uint32_t(plan.commands.size()+1);plan.commands.push_back(r);}plan.weight_bytes+=part.weight_bytes;plan.load_bytes+=part.load_bytes;plan.store_bytes+=part.store_bytes;};
+    auto append=[&](Plan part){c::ensure(plan.commands.size()+part.commands.size()<=262144);for(auto group:part.overlaps){group.record+=uint32_t(plan.commands.size());plan.overlaps.push_back(group);}for(auto&r:part.commands){r.words[1]=uint32_t(plan.commands.size()+1);plan.commands.push_back(r);}plan.weight_bytes+=part.weight_bytes;plan.load_bytes+=part.load_bytes;plan.store_bytes+=part.store_bytes;};
     append(embedding(m.embedding,ids,tokens));
     for(unsigned layer=0;layer<24;++layer){
         append(layer%4==3?attention(m.layers[layer].attention,tokens,position):recurrent(m.layers[layer].recurrent,tokens));
