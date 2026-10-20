@@ -1,0 +1,248 @@
+#include "Vbonsai2_command_mailbox.h"
+#include "verilated.h"
+#include "../command/axi_lite.h"
+#include <cstring>
+struct Sim {
+    Vbonsai2_command_mailbox d;
+    uint64_t cycle=0,base=0x1f80,address=0;unsigned remaining=0,received=0,bursts=0;
+    unsigned starts=0,finished=0,delay=0,latency=40,tag=0,quarantine=0;
+    unsigned side_delay=0,side_tag=0,primary_index=0,side_index=0;
+    unsigned fail_command=~0u,fail_beat=~0u,bad_last=~0u;
+    unsigned overlapping=0,dual_ready=0,lease_after_primary=0;
+    bool live=false,side_live=false,stall_ar=false,stall_r=false,hold_command=false,wrong_tag=false;
+    bool hold_done=false,inject_unknown=false,unknown_sent=false;
+    bool response_valid=false;unsigned response_word=0;
+    std::vector<Command> plan,expected;
+    std::vector<unsigned> latencies,statuses,completion_order;
+    Sim(){d.rst_n=0;for(unsigned i=0;i<4;++i)tick();d.rst_n=1;tick();}
+    bool choose_side()const{return side_live&&side_delay==0;}
+    bool unknown()const{return inject_unknown&&!unknown_sent&&live&&side_live;}
+    void prepare(){
+        d.clk=0;d.eval();
+        d.cfg_ready=!quarantine&&!hold_command&&(d.cfg_parallel?!side_live&&d.group_hold:!live&&!side_live);
+        d.system_busy=live||side_live||quarantine;
+        d.done_valid=!hold_done&&(unknown()||choose_side()||(live&&delay==0));
+        const unsigned index=choose_side()?side_index:primary_index;
+        d.done_tag=unknown()?0xdeadbeef:(choose_side()?side_tag:tag)+(wrong_tag?1:0);
+        d.done_status=index<statuses.size()?statuses[index]:(index==fail_command?0x24:0);
+        d.m_axi_plan_arready=!stall_ar&&!remaining&&!response_valid&&(cycle%5!=0);
+        if(!response_valid&&remaining&&!stall_r&&cycle%7!=1){response_valid=true;response_word=unsigned((address-base)/4);}
+        d.m_axi_plan_rvalid=response_valid;
+        d.m_axi_plan_rlast=(remaining==1)^(received==bad_last);
+        d.m_axi_plan_rresp=received==fail_beat?2:0;
+        for(unsigned j=0;j<4;++j)d.m_axi_plan_rdata[j]=response_valid?plan.at((response_word+j)/32)[(response_word+j)%32]:0;
+        d.eval();
+    }
+    void tick(){
+        prepare();const bool ar=d.m_axi_plan_arvalid&&d.m_axi_plan_arready,r=d.m_axi_plan_rvalid&&d.m_axi_plan_rready;
+        const bool start=d.cfg_valid&&d.cfg_ready,finish=d.done_valid&&d.done_ready,clear=d.system_clear;
+        const bool parallel=d.cfg_parallel,side=choose_side(),bad=unknown();
+        const unsigned new_tag=d.cfg_tag;
+        const auto araddr=d.m_axi_plan_araddr;const unsigned beats=d.m_axi_plan_arlen+1;
+        if(ar){require(d.m_axi_plan_arsize==4&&d.m_axi_plan_arburst==1,"plan read shape");require((araddr&4095)+beats*16<=4096,"plan burst crosses4K");require(!remaining,"multiple read bursts");}
+        if(live&&side_live)++overlapping;
+        if(live&&side_live&&delay==0&&side_delay==0)++dual_ready;
+        if(!live&&d.group_hold)++lease_after_primary;
+        if(side_live&&!clear)require(d.group_hold,"group lease dropped with DMA live");
+        if(start){require(starts<expected.size(),"unexpected command issued");const auto&e=expected[starts];
+            require(d.cfg_op==(e[0]&255)&&d.cfg_tag==e[1],"plan order/tag");
+            require(d.cfg_tokens==(e[2]&15)&&d.cfg_columns==(e[2]>>16),"plan shape");
+            for(unsigned j=0;j<8;++j)require(d.cfg_parameters[j]==e[10+j]&&d.cfg_addresses[j]==e[18+j],"dynamic substitution");
+            if(parallel)require(d.group_hold&&(d.cfg_op==4||d.cfg_op==5)&&!side_live,"invalid parallel admission");
+            else require(!live&&!side_live&&!d.group_hold,"sequential admission with owners");
+        }
+        d.clk=1;d.eval();
+        if(ar){address=araddr;remaining=beats;++bursts;}
+        if(r){response_valid=false;address+=16;--remaining;++received;}
+        if(quarantine)--quarantine;
+        if(clear){live=side_live=false;quarantine=17;}
+        else{
+            if(live&&delay)--delay;
+            if(side_live&&side_delay)--side_delay;
+            if(finish){
+                if(bad)unknown_sent=true;
+                else{completion_order.push_back(side?side_index:primary_index);if(side)side_live=false;else live=false;++finished;}
+            }
+            if(start){
+                const unsigned duration=starts<latencies.size()?latencies[starts]:latency;
+                if(parallel){side_tag=new_tag;side_live=true;side_delay=duration;side_index=starts;}
+                else{tag=new_tag;live=true;delay=duration;primary_index=starts;}
+                ++starts;
+            }
+        }
+        d.clk=0;d.eval();
+        if(start&&!parallel&&expected[starts-1][27])require(d.group_hold,"lease not raised on GDN admission");
+        ++cycle;
+    }
+};
+static void configure(Sim&s,Lite<Sim>&b,unsigned position=19,unsigned tokens=1){
+    require(b.write(0x40,uint32_t(s.base))==0&&b.write(0x44,uint32_t(s.base>>32))==0,"plan address setup");
+    require(b.write(0x48,s.plan.size())==0&&b.write(0x4c,0x1234)==0,"plan count/tag setup");
+    require(b.write(0x50,position)==0&&b.write(0x54,tokens)==0,"plan runtime setup");
+    for(unsigned i=0;i<8;++i)require(b.write(0x58+i*4,i<tokens?77+i:0)==0,"plan IDs setup");
+}
+static uint64_t completed(Sim&s,Lite<Sim>&b,unsigned status,unsigned count,unsigned failed){
+    b.wait([&]{return b.read(0x18)&4;},"plan completion",100000);
+    require(b.read(0x20)==0x1234&&b.read(0x24)==status,"plan result status");
+    require(b.read(0x30)==count&&b.read(0x34)==failed,"plan result index");
+    const auto lo=b.read(0x28),hi=b.read(0x2c);require(lo||hi||status==0xb1,"plan cycle counter");
+    for(unsigned i=0;i<60;++i)s.tick();require(b.read(0x28)==lo&&b.read(0x2c)==hi,"held result changed");
+    require(b.write(0x1c,2)==0,"plan ack");b.wait([&]{return b.read(0x18)==1;},"plan reader drain");return uint64_t(hi)<<32|lo;
+}
+int main(int argc,char**argv){Verilated::commandArgs(argc,argv);unsigned cases=0;
+    // All opcodes, dynamic substitutions, three4K boundaries, prefetch while
+    // compute stalls, independent AXIL AW/W and held replies.
+    for(unsigned tokens:{1u,8u}){Sim s;Lite<Sim>b{s};
+        for(unsigned i=0;i<100;++i){auto r=command(i%13,i+1);r[26]=0;
+            if(i%13==10){r[2]=2048u<<16|tokens;r[26]=1;}
+            if(i%13==9){r[2]=256u<<16|tokens;r[26]=2;}
+            if(i%13==11){r[2]=256u<<16|tokens;r[26]=3;}
+            if(i%13==4)r[26]=4;if(i%13==5)r[26]=5;s.plan.push_back(r);
+            auto e=r;e[26]=0;if(r[26]==1)for(unsigned t=0;t<8;++t)e[10+t]=t<tokens?77+t:0;
+            if(r[26]==2)e[11]=19;if(r[26]==3)e[10]=19;if(r[26]==4)e[18]+=19*256;if(r[26]==5)e[18]+=19*1024;
+            s.expected.push_back(e);
+        }
+        configure(s,b,19,tokens);require(b.write(0x1c,8,15,1,5)==0,"start plan");
+        require(b.write(0x40,0)==2&&b.write(0x1c,1)==2&&b.write(0x1c,8)==2,"running plan ownership");
+        completed(s,b,0,100,~0u);require(s.starts==100&&s.finished==100&&s.bursts>=4,"plan execution count");
+        unsigned count=0;for(unsigned op=0;op<13;++op){count+=b.read(0x300+op*16);require(b.read(0x304+op*16)>0,"opcode cycles");}require(count==100,"opcode counts");++cases;
+    }
+    for(unsigned failure:{0u,1u,7u,31u}){Sim s;Lite<Sim>b{s};for(unsigned i=0;i<50;++i)s.plan.push_back(command(0,i+1));s.expected=s.plan;s.fail_command=failure;
+        configure(s,b);require(b.write(0x1c,8)==0,"failure start");completed(s,b,0x24,failure,failure);require(s.starts==failure+1,"issued beyond failing command");++cases;
+    }
+    for(unsigned mode=0;mode<4;++mode){Sim s;Lite<Sim>b{s};s.plan={command(0,1),command(0,2),command(0,3)};s.expected=s.plan;
+        if(mode==0)s.plan[1][31]=1;if(mode==1)s.plan[1][26]=6;if(mode==2)s.plan[1][26]=1;if(mode==3)s.wrong_tag=true;
+        configure(s,b);require(b.write(0x1c,8)==0,"bad record start");completed(s,b,mode==0?0xa1:mode==3?0xb0:0xb3,mode==3?0:1,mode==3?0:1);++cases;
+    }
+    for(unsigned fault:{0u,3u,7u,8u,25u,255u}){Sim s;Lite<Sim>b{s};for(unsigned i=0;i<70;++i)s.plan.push_back(command(0,i+1));s.expected=s.plan;s.fail_beat=fault;
+        configure(s,b);require(b.write(0x1c,8)==0,"read fault start");b.wait([&]{return b.read(0x18)&4;},"read fault completion");
+        require(b.read(0x24)==0xb2&&b.read(0x30)==s.finished&&b.read(0x34)==fault/8,"read fault boundary");require(b.write(0x1c,2)==0,"read fault ack");++cases;
+    }
+    // Clear while AR is stalled, while R is stalled, during a running command,
+    // and while completion is held. No new admission until both owners drain.
+    for(unsigned phase=0;phase<4;++phase){Sim s;Lite<Sim>b{s};for(unsigned i=0;i<10;++i)s.plan.push_back(command(0,i+1));s.expected=s.plan;
+        s.stall_ar=phase==0;s.stall_r=phase==1;s.latency=phase==2?10000:40;
+        configure(s,b);require(b.write(0x1c,8)==0,"cancel start");
+        if(phase==0)b.wait([&]{return s.d.m_axi_plan_arvalid;},"held AR");
+        if(phase==1)b.wait([&]{return s.remaining!=0;},"stalled R");
+        if(phase==2)b.wait([&]{return s.live;},"running command");
+        if(phase==3)b.wait([&]{return b.read(0x18)&4;},"held plan result");
+        require(b.write(0x1c,4)==0,"cancel plan");if(phase<2){for(unsigned i=0;i<30;++i)s.tick();require(b.read(0x18)!=1&&b.write(0x1c,8)==2,"canceled read ownership lost");}
+        s.stall_ar=s.stall_r=false;b.wait([&]{return b.read(0x18)==1;},"canceled read drain");require(!s.remaining&&!s.response_valid,"AXI not drained");++cases;
+    }
+    for(unsigned mode=0;mode<8;++mode){Sim s;Lite<Sim>b{s};s.plan={command(0)};s.expected=s.plan;configure(s,b);
+        if(mode==0)b.write(0x48,0);if(mode==1)b.write(0x48,262145);if(mode==2)b.write(0x40,1);if(mode==3)b.write(0x44,256);
+        if(mode==4)b.write(0x50,512);if(mode==5)b.write(0x54,0);if(mode==6)b.write(0x54,17);if(mode==7){b.write(0x50,511);b.write(0x54,8);}
+        require(b.write(0x1c,8)==0,"invalid plan descriptor accepted for check");completed(s,b,0xb1,0,0);require(!s.starts&&!s.bursts,"bad descriptor caused work");++cases;
+    }
+    // The lease spans early GDN completion, the gaps between sequential DMA
+    // followers, and every accepted-child drain. No second DMA may overlap.
+    for(unsigned followers:{1u,2u})for(unsigned gdn_latency:{0u,30u,500u})for(unsigned dma_latency:{0u,80u}){
+        Sim s;Lite<Sim>b{s};s.plan={command(0,1),command(7,2)};s.plan[1][27]=followers;
+        s.latencies={3,gdn_latency};
+        for(unsigned i=0;i<followers;++i){s.plan.push_back(command(4+i,3+i));s.latencies.push_back(dma_latency);}
+        s.plan.push_back(command(12,9));s.latencies.push_back(3);s.expected=s.plan;
+        configure(s,b);require(b.read(0x38)==1&&b.read(0x3c)==3,"plan ABI/capabilities");
+        require(b.write(0x1c,8)==0,"overlap success start");completed(s,b,0,s.plan.size(),~0u);
+        require(s.starts==s.plan.size()&&s.finished==s.starts&&!s.d.group_hold,"overlap completion ownership");
+        if(gdn_latency==500)require(s.overlapping>0,"no GDN/DMA overlap measured");
+        if(gdn_latency==0)require(s.lease_after_primary>0,"early GDN lease not exercised");
+        require(b.read(0x370)==1&&b.read(0x340)==1&&b.read(0x350)==followers-1,"overlap opcode counts");++cases;
+    }
+    {Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2),command(5,3)};s.plan[0][27]=2;s.expected=s.plan;s.latencies={10000,1,1};
+        configure(s,b);require(b.write(0x1c,8)==0,"out-of-order prefix start");
+        b.wait([&]{return s.finished==2;},"both DMA followers finish before GDN");
+        require(b.read(0x30)==0&&s.d.group_hold&&s.live,"prefix advanced across unfinished GDN");
+        require(b.read(0x340)==1&&b.read(0x350)==1&&b.read(0x370)==0,"completed child counts");
+        s.delay=0;completed(s,b,0,3,~0u);++cases;
+    }
+    // Both completions ready together: side priority, then GDN next cycle.
+    {Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2)};s.plan[0][27]=1;s.expected=s.plan;s.latency=10000;
+        configure(s,b);require(b.write(0x1c,8)==0,"dual completion start");b.wait([&]{return s.starts==2;},"dual owners");
+        s.delay=s.side_delay=0;s.hold_done=true;for(unsigned i=0;i<100;++i)s.tick();require(s.d.group_hold,"held dual lease");
+        s.hold_done=false;const auto wall=completed(s,b,0,2,~0u);require(s.dual_ready>=100&&s.completion_order==std::vector<unsigned>({1,0}),"dual completion ordering");
+        require(uint64_t(b.read(0x374))+b.read(0x344)>wall,"overlapped child cycles should exceed wall cycles");++cases;
+    }
+    // Completion order must not choose the failed record. Every accepted child
+    // drains even after a younger failure, and successful prefix is exact.
+    for(unsigned mode=0;mode<6;++mode){Sim s;Lite<Sim>b{s};
+        s.plan={command(7,1),command(4,2),command(5,3),command(0,4)};s.plan[0][27]=2;s.expected=s.plan;s.latency=10000;s.statuses={0,0,0,0};
+        configure(s,b);require(b.write(0x1c,8)==0,"overlap failure start");b.wait([&]{return s.starts==2;},"failure dual owners");
+        unsigned failed=0,status=0x26,prefix=0,issued=2;
+        if(mode==0){s.statuses[0]=0x26;s.delay=1;s.side_delay=80;}
+        if(mode==1){s.statuses[0]=0x26;s.statuses[1]=0x24;s.delay=80;s.side_delay=1;}
+        if(mode==2){s.statuses[1]=0x24;s.delay=80;s.side_delay=1;failed=prefix=1;status=0x24;}
+        if(mode==3){s.statuses[1]=0x24;s.delay=1;s.side_delay=80;failed=prefix=1;status=0x24;}
+        if(mode>=4){
+            s.side_delay=0;b.wait([&]{return s.starts==3;},"second DMA owner");issued=3;
+            if(mode==4){s.statuses[2]=0x25;s.delay=1;s.side_delay=80;failed=prefix=2;status=0x25;}
+            else{s.statuses[0]=0x26;s.delay=80;s.side_delay=1;}
+        }
+        completed(s,b,status,prefix,failed);require(s.starts==issued&&s.finished==issued,"failed group did not drain exact owners");
+        require(b.read(0x370)+b.read(0x340)+b.read(0x350)==issued,"failed child omitted from counters");++cases;
+    }
+    // Backpressure on a follower keeps its immutable descriptor and the lease
+    // even if GDN finishes. A failure arriving on that held issue edge wins.
+    for(unsigned failure:{0u,0x26u}){Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2),command(5,3)};s.plan[0][27]=2;s.expected=s.plan;s.latency=10000;s.statuses={failure,0,0};
+        configure(s,b);require(b.write(0x1c,8)==0,"held follower start");b.wait([&]{return s.starts==1;},"GDN admitted before backpressure");
+        s.hold_command=true;b.wait([&]{return s.d.cfg_valid&&s.d.cfg_parallel;},"held follower issue");
+        const auto held_tag=s.d.cfg_tag;for(unsigned i=0;i<40;++i){s.tick();require(s.d.cfg_valid&&s.d.cfg_parallel&&s.d.cfg_tag==held_tag&&s.d.group_hold,"held follower changed");}
+        s.delay=0;
+        if(failure){s.hold_command=false;completed(s,b,failure,0,0);require(s.starts==1,"issued follower on failing GDN edge");}
+        else{b.wait([&]{return !s.live;},"GDN completes while follower held");require(s.d.group_hold,"lease dropped before held follower");s.hold_command=false;s.latency=1;completed(s,b,0,3,~0u);}
+        ++cases;
+    }
+    // A bad second follower is rejected after a successful first DMA, while
+    // the older GDN completion still controls the successful prefix.
+    {Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2),command(5,3)};s.plan[0][27]=2;s.plan[2][31]=1;s.expected=s.plan;s.latencies={500,1,1};
+        configure(s,b);require(b.write(0x1c,8)==0,"bad second follower start");completed(s,b,0xa1,2,2);require(s.starts==2&&s.finished==2,"bad second follower owners");++cases;
+    }
+    // A child error cannot publish plan completion while an accepted fetch
+    // burst is stalled. Unblocking the read retires that last external owner.
+    {Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2),command(5,3)};s.plan[0][27]=2;
+        for(unsigned i=0;i<20;++i)s.plan.push_back(command(0,4+i));s.expected=s.plan;s.latency=10000;s.statuses={0,0x24};
+        configure(s,b);require(b.write(0x1c,8)==0,"fault read-drain start");b.wait([&]{return s.starts==2;},"fault read-drain dual owners");
+        s.stall_r=true;s.delay=s.side_delay=0;for(unsigned i=0;i<100;++i)s.tick();require(s.finished==2&&s.remaining&&!(b.read(0x18)&4)&&s.d.group_hold,"fault escaped read drain");
+        s.stall_r=false;completed(s,b,0x24,1,1);require(s.starts==2,"read-drain fault issued later record");++cases;
+    }
+    // Metadata is checked before admission, including the whole group extent.
+    for(unsigned mode=0;mode<5;++mode){Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2),command(5,3)};s.plan[0][27]=2;
+        if(mode==0)s.plan[0][27]=3;if(mode==1)s.plan[0]=command(0,1),s.plan[0][27]=1;
+        if(mode==2)s.plan.resize(2);if(mode==3)s.plan.resize(1);if(mode==4)s.plan[0][27]=0x10000;
+        s.expected=s.plan;configure(s,b);require(b.write(0x1c,8)==0,"invalid group metadata start");completed(s,b,0xb3,0,0);require(s.starts==0,"invalid group issued GDN");++cases;
+    }
+    // Invalid follower decoding waits for already accepted GDN work.
+    for(unsigned mode=0;mode<5;++mode){Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2),command(5,3)};s.plan[0][27]=2;s.latency=300;
+        if(mode==0)s.plan[1]=command(0,2);if(mode==1)s.plan[1][27]=1;if(mode==2)s.plan[1][31]=1;if(mode==3)s.plan[1][26]=6;if(mode==4)s.plan[1][1]=1;
+        s.expected=s.plan;configure(s,b);require(b.write(0x1c,8)==0,"invalid follower start");completed(s,b,mode==2?0xa1:0xb3,1,1);
+        require(s.starts==1&&s.finished==1,"invalid follower lost accepted GDN");++cases;
+    }
+    // Fetch failure in either follower while GDN is running; later failures
+    // may not hide an earlier GDN arithmetic failure.
+    for(unsigned follower:{1u,2u})for(unsigned gdn_status:{0u,0x26u}){Sim s;Lite<Sim>b{s};
+        s.plan={command(7,1),command(4,2),command(5,3),command(0,4)};s.plan[0][27]=2;s.expected=s.plan;
+        s.latencies={1000,1,1,1};s.statuses={gdn_status,0,0,0};s.fail_beat=follower*8+3;
+        configure(s,b);require(b.write(0x1c,8)==0,"group fetch fault start");
+        b.wait([&]{return b.read(0x18)&4;},"group fetch fault completion");
+        require(s.starts>=1&&s.starts<=follower&&s.finished==s.starts,"group fetch fault owners");
+        require(b.read(0x24)==(gdn_status?gdn_status:0xb2)&&b.read(0x34)==(gdn_status?0:follower),"fetch failure PC precedence");
+        require(b.read(0x30)==(gdn_status?0:s.starts),"fetch failure prefix");require(b.write(0x1c,2)==0,"group fetch fault ack");++cases;
+    }
+    // CLEAR must cancel two live children and preserve external reader drain.
+    for(unsigned mode=0;mode<3;++mode){Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2),command(5,3),command(0,4)};s.plan[0][27]=2;s.expected=s.plan;s.latency=10000;
+        configure(s,b);require(b.write(0x1c,8)==0,"group cancel start");b.wait([&]{return s.starts==2;},"cancel dual owners");
+        if(mode==1){s.delay=0;b.wait([&]{return !s.live;},"cancel after GDN completion");}
+        if(mode==2){s.side_delay=0;b.wait([&]{return s.starts==3;},"cancel second DMA");}
+        require(s.d.group_hold,"missing cancel lease");require(b.write(0x1c,4)==0,"clear overlapping plan");
+        b.wait([&]{return b.read(0x18)==1;},"overlap cancel drain");require(!s.d.group_hold&&!s.live&&!s.side_live&&!s.remaining,"overlap clear retained ownership");++cases;
+    }
+    // A dual-owner unknown tag is quarantined; it cannot silently release a
+    // guessed owner. The software timeout/CLEAR path is the escape hatch.
+    {Sim s;Lite<Sim>b{s};s.plan={command(7,1),command(4,2),command(5,3)};s.plan[0][27]=2;s.expected=s.plan;s.latency=10000;s.inject_unknown=true;
+        configure(s,b);require(b.write(0x1c,8)==0,"unknown dual tag start");b.wait([&]{return s.unknown_sent;},"unknown completion injected");
+        for(unsigned i=0;i<100;++i)s.tick();require(s.starts==2&&s.live&&s.side_live&&s.d.group_hold&&!(b.read(0x18)&4),"unknown tag released owners");
+        require(b.read(0x34)==0&&b.read(0x30)==0,"unknown dual tag failure boundary");
+        require(b.write(0x1c,4)==0,"clear unknown tag quarantine");b.wait([&]{return b.read(0x18)==1;},"unknown tag clear drain");++cases;
+    }
+    std::printf("PASS resident plan: %u success/fault/cancel cases; finite substitutions,4K bursts,held results,owner drain,bounded GDN/DMA overlap\n",cases);
+}

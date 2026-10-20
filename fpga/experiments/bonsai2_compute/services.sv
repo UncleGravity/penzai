@@ -7,7 +7,7 @@
 // second arena, DMA engine, weight reader, host queue or projection datapath.
 // All children capture descriptors on admission. Completion keeps ownership
 // until consumed; no child can lend its scratch response to the next command.
-module bonsai2_services #(parameter NATIVE_Q8 = 0) (
+module bonsai2_services #(parameter NATIVE_Q8 = 0, parameter LOCAL_STREAM=0) (
     input wire clk,rst_n,clear,
     input wire cfg_valid,output wire cfg_ready,
     input wire [7:0] cfg_op,input wire [31:0] cfg_tag,
@@ -38,6 +38,15 @@ module bonsai2_services #(parameter NATIVE_Q8 = 0) (
     output wire [63:0] mem_req_control,output wire [271:0] mem_req_data,
     input wire mem_rsp_valid,output wire mem_rsp_ready,
     input wire [31:0] mem_rsp_tag,input wire [7:0] mem_rsp_status,input wire [271:0] mem_rsp_data,
+    output wire stream_cfg_valid,input wire stream_cfg_ready,
+    output wire stream_cfg_write,output wire [1:0] stream_cfg_region,
+    output wire [16:0] stream_cfg_offset,stream_cfg_bytes,output wire [31:0] stream_cfg_tag,
+    output wire stream_abort,
+    output wire stream_wvalid,stream_wlast,input wire stream_wready,output wire [127:0] stream_wdata,
+    input wire stream_rvalid,stream_rlast,output wire stream_rready,input wire [127:0] stream_rdata,
+    input wire stream_done_valid,output wire stream_done_ready,
+    input wire [31:0] stream_done_tag,input wire [7:0] stream_done_status,
+    input wire [16:0] stream_done_bytes,input wire stream_busy,
     output wire q8_rd_req_valid, input wire q8_rd_req_ready,
     output wire q8_rd_req_wave, output wire [8:0] q8_rd_req_addr,
     input wire q8_rd_rsp_valid, output wire q8_rd_rsp_ready,
@@ -144,6 +153,47 @@ module bonsai2_services #(parameter NATIVE_Q8 = 0) (
         .busy(child_busy[1]),.done_valid(finish[1]),.done_ready(finish_ready[1]),.done_tag(tag[1]),.done_status(status[1]),
         .mem_req_valid(request[1]),.mem_req_ready(request_ready[1]),.mem_req_control(control[1]),.mem_req_data(data[1]),
         .mem_rsp_valid(response[1]),.mem_rsp_ready(response_ready[1]),.mem_rsp_tag(mem_rsp_tag),.mem_rsp_status(mem_rsp_status),.mem_rsp_data(mem_rsp_data));
+    generate if(LOCAL_STREAM)begin:stream_gdn
+        assign request[2]=0;assign control[2]=0;assign data[2]=0;assign response_ready[2]=0;
+        bonsai2_gdn_stream_service gdn(
+            .clk(clk),.rst_n(rst_n),.clear(clear),.cfg_valid(start[2]),.cfg_ready(ready[2]),.cfg_tag(cfg_tag),
+            .cfg_regions(cfg_regions),.cfg_offsets(cfg_offsets),.cfg_head(cfg_parameters[3:0]),
+            .busy(child_busy[2]),.done_valid(finish[2]),.done_ready(finish_ready[2]),.done_tag(tag[2]),.done_status(status[2]),
+        .stream_cfg_valid(stream_cfg_valid),
+        .stream_cfg_ready(stream_cfg_ready),
+        .stream_cfg_write(stream_cfg_write),
+        .stream_cfg_region(stream_cfg_region),
+        .stream_cfg_offset(stream_cfg_offset),
+        .stream_cfg_bytes(stream_cfg_bytes),
+        .stream_cfg_tag(stream_cfg_tag),
+        .stream_abort(stream_abort),
+        .stream_wvalid(stream_wvalid),
+        .stream_wlast(stream_wlast),
+        .stream_wready(stream_wready),
+        .stream_wdata(stream_wdata),
+        .stream_rvalid(stream_rvalid),
+        .stream_rlast(stream_rlast),
+        .stream_rready(stream_rready),
+        .stream_rdata(stream_rdata),
+        .stream_done_valid(stream_done_valid),
+        .stream_done_ready(stream_done_ready),
+        .stream_done_tag(stream_done_tag),
+        .stream_done_status(stream_done_status),
+        .stream_done_bytes(stream_done_bytes),
+        .stream_busy(stream_busy));
+    end else begin:legacy_gdn
+        assign stream_cfg_valid=0;
+        assign stream_cfg_write=0;
+        assign stream_cfg_region=0;
+        assign stream_cfg_offset=0;
+        assign stream_cfg_bytes=0;
+        assign stream_cfg_tag=0;
+        assign stream_abort=0;
+        assign stream_wvalid=0;
+        assign stream_wlast=0;
+        assign stream_wdata=0;
+        assign stream_rready=0;
+        assign stream_done_ready=0;
     bonsai2_gdn_service #(.SCRATCH_GATES(1)) gdn(
         .clk(clk),.rst_n(rst_n),.clear(clear),.cfg_valid(start[2]),.cfg_ready(ready[2]),.cfg_tag(cfg_tag),
         .cfg_decay(32'd0),.cfg_beta(32'd0),.cfg_gate_head(cfg_parameters[3:0]),
@@ -153,6 +203,7 @@ module bonsai2_services #(parameter NATIVE_Q8 = 0) (
         .busy(child_busy[2]),.done_valid(finish[2]),.done_ready(finish_ready[2]),.done_tag(tag[2]),.done_status(status[2]),
         .mem_req_valid(request[2]),.mem_req_ready(request_ready[2]),.mem_req_control(control[2]),.mem_req_data(data[2]),
         .mem_rsp_valid(response[2]),.mem_rsp_ready(response_ready[2]),.mem_rsp_tag(mem_rsp_tag),.mem_rsp_status(mem_rsp_status),.mem_rsp_data(mem_rsp_data));
+    end endgenerate
     bonsai2_elementwise elementwise(
         .clk(clk),.rst_n(rst_n),.clear(clear),.cfg_valid(start[3]),.cfg_ready(ready[3]),.cfg_tag(cfg_tag),
         .cfg_op(cfg_parameters[2:0]),.cfg_count(cfg_columns[14:0]),

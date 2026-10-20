@@ -5,7 +5,7 @@ repo="$(cd "$here/../../../../../../.." && pwd)"
 work="${WORK_DIR:-$repo/.zig-cache/bonsai2-command/integration}"
 mkdir -p "$work"
 sources=();while IFS= read -r source; do sources+=("$repo/$source");done < "$here/../../system/sources.f"
-sources+=("$repo/fpga/experiments/bonsai2_compute/device.sv")
+sources+=("$repo/fpga/experiments/bonsai2_compute/device.sv" "$repo/fpga/experiments/bonsai2_compute/plan_executor.sv")
 python3 "$here/../snapshot.py" begin "$repo" "$work" "${sources[@]}" \
  "$repo/fpga/experiments/bonsai2_compute/command_decode.sv" "$repo/fpga/experiments/bonsai2_compute/command_mailbox.sv" \
  "$here/sim.sv" "$here/tb.cpp" "$here/run.sh" "$here/../../system/sources.f"

@@ -11,7 +11,8 @@ set tops [dict create norm bonsai2_norm fwht bonsai2_fwht512 pack bonsai2_pack \
     projection bonsai2_projection compute bonsai2_compute adapter bonsai2_scratch_adapter \
     arenas resident_arenas scratch_memory bonsai2_scratch_memory \
     fwht_tile bonsai2_fwht512_tile adapter_fast bonsai2_scratch_adapter_fast \
-    compute_tile bonsai2_compute scratch_memory_fast bonsai2_scratch_memory]
+    compute_tile bonsai2_compute scratch_memory_fast bonsai2_scratch_memory \
+    gdn_stream bonsai2_gdn_stream_service memory_stream bonsai2_memory vector bonsai2_vector_service]
 
 proc report_value {report label} {
     set pattern [format {\|[[:space:]]*%s[[:space:]]*\|[[:space:]]*([0-9.]+)[[:space:]]*\|} $label]
@@ -41,7 +42,8 @@ foreach target $targets {
     }
     set_property verilog_define $defines [current_fileset]
     set_property include_dirs [list [file join $source_root fpga rtl lib] \
-        [file join $source_root fpga rtl vector]] [current_fileset]
+        [file join $source_root fpga rtl vector] [file join $source_root fpga rtl attention] \
+        [file join $source_root fpga experiments bonsai2_compute]] [current_fileset]
     foreach raw $source_lines {
         set source [string trim $raw]
         if {$source eq "" || [string index $source 0] eq "#"} { continue }
@@ -56,6 +58,7 @@ foreach target $targets {
     puts "MEASUREMENT_START target=$target top=$top"
     set synthesis [list synth_design -mode out_of_context -part $part -top $top -flatten_hierarchy rebuilt]
     if {$target eq "compute_tile"} { lappend synthesis -generic FWHT_TILE=1 }
+    if {$target eq "memory_stream"} { lappend synthesis -generic {NATIVE_Q8=1 LOCAL_STREAM=1} }
     {*}$synthesis
     report_utilization -file [file join $out_dir utilization.rpt]
     report_utilization -hierarchical -file [file join $out_dir utilization_hier.rpt]

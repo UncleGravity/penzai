@@ -5,7 +5,7 @@
 // datapath. It cannot be used with the production installed-program ABI.
 module bonsai2_top #(parameter integer ADDR_W=40) (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 s_axi_aclk CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF S_AXI:M_AXI_W0:M_AXI_W1:M_AXI_W2:M_AXI_W3:M_AXI_DMA, ASSOCIATED_RESET s_axi_aresetn" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF S_AXI:M_AXI_W0:M_AXI_W1:M_AXI_W2:M_AXI_W3:M_AXI_DMA:M_AXI_PLAN, ASSOCIATED_RESET s_axi_aresetn" *)
     input  wire                 s_axi_aclk,
     (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 s_axi_aresetn RST" *)
     (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
@@ -146,6 +146,30 @@ module bonsai2_top #(parameter integer ADDR_W=40) (
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_W3 RREADY" *)
     output wire                 m_axi_w3_rready,
 
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN ARADDR" *)
+    (* X_INTERFACE_PARAMETER = "XIL_INTERFACENAME M_AXI_PLAN, PROTOCOL AXI4, DATA_WIDTH 128, ADDR_WIDTH 40, READ_WRITE_MODE READ_ONLY" *)
+    output wire [ADDR_W-1:0]    m_axi_plan_araddr,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN ARLEN" *)
+    output wire [7:0]           m_axi_plan_arlen,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN ARSIZE" *)
+    output wire [2:0]           m_axi_plan_arsize,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN ARBURST" *)
+    output wire [1:0]           m_axi_plan_arburst,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN ARVALID" *)
+    output wire                 m_axi_plan_arvalid,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN ARREADY" *)
+    input  wire                 m_axi_plan_arready,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN RDATA" *)
+    input  wire [127:0]         m_axi_plan_rdata,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN RRESP" *)
+    input  wire [1:0]           m_axi_plan_rresp,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN RLAST" *)
+    input  wire                 m_axi_plan_rlast,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN RVALID" *)
+    input  wire                 m_axi_plan_rvalid,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_PLAN RREADY" *)
+    output wire                 m_axi_plan_rready,
+
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 M_AXI_DMA ARADDR" *)
     (* X_INTERFACE_PARAMETER = "XIL_INTERFACENAME M_AXI_DMA, PROTOCOL AXI4, DATA_WIDTH 128, ADDR_WIDTH 40, READ_WRITE_MODE READ_WRITE" *)
     output wire [ADDR_W-1:0] m_axi_dma_araddr,
@@ -201,7 +225,7 @@ module bonsai2_top #(parameter integer ADDR_W=40) (
     // The production Qwen3 shell is deliberately not instantiated here.
     // Four weight lanes remain independent HP masters. All other bulk traffic
     // is the shared DMA read/write master on HPC0 in the opt-in board design.
-    bonsai2_device #(.ADDR_W(ADDR_W)) device(
+    bonsai2_device #(.ADDR_W(ADDR_W),.LOCAL_STREAM(1)) device(
         .clk(s_axi_aclk),.rst_n(s_axi_aresetn),.clear(1'b0),.busy(),
         .s_axi_awaddr(s_axi_awaddr),
         .s_axi_awvalid(s_axi_awvalid),
@@ -233,7 +257,18 @@ module bonsai2_top #(parameter integer ADDR_W=40) (
         .m_axi_weight_rlast({m_axi_w3_rlast,m_axi_w2_rlast,m_axi_w1_rlast,m_axi_w0_rlast}),
         .m_axi_weight_rvalid({m_axi_w3_rvalid,m_axi_w2_rvalid,m_axi_w1_rvalid,m_axi_w0_rvalid}),
         .m_axi_weight_rready({m_axi_w3_rready,m_axi_w2_rready,m_axi_w1_rready,m_axi_w0_rready}),
-        .m_axi_dma_araddr(m_axi_dma_araddr),
+        .m_axi_plan_araddr(m_axi_plan_araddr),
+.m_axi_plan_arlen(m_axi_plan_arlen),
+.m_axi_plan_arsize(m_axi_plan_arsize),
+.m_axi_plan_arburst(m_axi_plan_arburst),
+.m_axi_plan_arvalid(m_axi_plan_arvalid),
+.m_axi_plan_arready(m_axi_plan_arready),
+.m_axi_plan_rdata(m_axi_plan_rdata),
+.m_axi_plan_rresp(m_axi_plan_rresp),
+.m_axi_plan_rlast(m_axi_plan_rlast),
+.m_axi_plan_rvalid(m_axi_plan_rvalid),
+.m_axi_plan_rready(m_axi_plan_rready),
+.m_axi_dma_araddr(m_axi_dma_araddr),
         .m_axi_dma_arlen(m_axi_dma_arlen),
         .m_axi_dma_arsize(m_axi_dma_arsize),
         .m_axi_dma_arburst(m_axi_dma_arburst),

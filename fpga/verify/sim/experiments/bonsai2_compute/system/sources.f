@@ -52,3 +52,6 @@ fpga/rtl/lib/reduce.v
 fpga/rtl/lib/reduce32_folded.v
 fpga/rtl/lib/recip.v
 fpga/rtl/vector/rope4.v
+fpga/experiments/bonsai2_compute/local_stream.sv
+fpga/experiments/bonsai2_compute/dma_stream.v
+fpga/experiments/bonsai2_compute/gdn_stream_service.sv

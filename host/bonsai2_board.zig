@@ -257,7 +257,7 @@ fn run(allocator: std.mem.Allocator, link: *links.TcpLink, out: *std.Io.Writer) 
             _ = link.free(r) catch continue;
         }
     }
-    for ([_]u64{ 262144, 4096, 9216, 9216, groupedWeightBytes(2048), groupedWeightBytes(6144) }) |n| {
+    for ([_]u64{ 262144, 8192, 9216, 9216, groupedWeightBytes(2048), groupedWeightBytes(6144) }) |n| {
         const r = try link.alloc(n, 64);
         try allocations.append(allocator, r.range);
     }
@@ -366,35 +366,35 @@ fn run(allocator: std.mem.Allocator, link: *links.TcpLink, out: *std.Io.Writer) 
         rpc.put32(data, 0, bits(1));
         floats(data, 512, 128, 0);
         rpc.put32(data, 512, bits(1));
-        floats(data, 1024, 8, 1);
+        floats(data, 1024, 16, 1);
         floats(data, 4096, 32, 0.5);
         _ = try link.upload(work, data);
         p = .{};
         p.dma(false, 0, 0, sub(work, 0, 512));
         p.dma(false, 0, 512, sub(work, 512, 512));
-        p.dma(false, 0, 1024, sub(work, 1024, 32));
+        p.dma(false, 0, 1024, sub(work, 1024, 64));
         p.dma(false, 0, 4096, sub(work, 4096, 128));
-        p.dma(false, 0, 8192, sub(state, 0, 2048));
+        p.dma(false, 0, 8192, sub(state, 0, 4096));
         r = record(7, 0, 1);
         r[4] = view(0, 0);
         r[5] = view(0, 512);
         r[6] = view(0, 1024);
         r[7] = view(0, 8192);
-        r[8] = view(0, 12000);
+        r[8] = view(0, 12288);
         r[9] = view(0, 4096);
         r[10] = 15;
         p.add(r);
-        p.dma(true, 0, 8192, sub(state, 0, 2048));
-        p.dma(true, 0, 12000, sub(work, 131072, 32));
+        p.dma(true, 0, 8192, sub(state, 0, 4096));
+        p.dma(true, 0, 12288, sub(work, 131072, 64));
         const done = try d.execute(&p);
-        const packed_state = try d.read(sub(state, 0, 2048));
+        const packed_state = try d.read(sub(state, 0, 4096));
         defer allocator.free(packed_state);
-        const attention = try d.read(sub(work, 131072, 32));
+        const attention = try d.read(sub(work, 131072, 64));
         defer allocator.free(attention);
         const expected: f32 = if (iteration == 0) 0.5 else 0.625;
         const half: u16 = @bitCast(@as(f16, @floatCast(expected)));
-        for (0..1024) |i| try require(std.mem.readInt(u16, packed_state[i * 2 ..][0..2], .little) == (if (i % 128 == 0) half else 0));
-        for (0..8) |i| try require(@abs(value(attention, i * 4) - expected / @sqrt(@as(f32, 128))) < 1e-6);
+        for (0..2048) |i| try require(std.mem.readInt(u16, packed_state[i * 2 ..][0..2], .little) == (if (i % 128 == 0) half else 0));
+        for (0..16) |i| try require(@abs(value(attention, i * 4) - expected / @sqrt(@as(f32, 128))) < 1e-6);
         try d.pass(if (iteration == 0) "gdn-state-first" else "gdn-state-reuse", done);
     }
     // Convolution history is channel-major/oldest-first, persisted separately.
@@ -403,7 +403,7 @@ fn run(allocator: std.mem.Allocator, link: *links.TcpLink, out: *std.Io.Writer) 
         floats(data, 64, 16, 1);
         _ = try link.upload(work, data);
         p = .{};
-        p.dma(false, 0, 0, sub(state, 2048, 48));
+        p.dma(false, 0, 0, sub(state, 4096, 48));
         p.dma(false, 0, 256, sub(work, 0, 16));
         p.dma(false, 0, 512, sub(work, 64, 64));
         r = record(6, 4, 1);
@@ -412,13 +412,13 @@ fn run(allocator: std.mem.Allocator, link: *links.TcpLink, out: *std.Io.Writer) 
         r[6] = view(0, 512);
         r[8] = view(0, 768);
         p.add(r);
-        p.dma(true, 0, 0, sub(state, 2048, 48));
+        p.dma(true, 0, 0, sub(state, 4096, 48));
         p.dma(true, 0, 768, sub(work, 131072, 16));
         const done = try d.execute(&p);
         const result = try d.read(sub(work, 131072, 16));
         defer allocator.free(result);
         for (0..4) |i| try require(value(result, i * 4) == (if (iteration == 0) @as(f32, 1) else 3));
-        const history = try d.read(sub(state, 2048, 48));
+        const history = try d.read(sub(state, 4096, 48));
         defer allocator.free(history);
         for (0..4) |i| {
             try require(value(history, i * 12) == 0);

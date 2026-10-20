@@ -101,13 +101,13 @@ create_bd_cell -type ip -vlnv xilinx.com:ip:zynq_ultra_ps_e:* ps
 apply_bd_automation -rule xilinx.com:bd_rule:zynq_ultra_ps_e \
     -config {apply_board_preset 1} [get_bd_cells ps]
 
-# HPC0 carries the shared read/write DMA. HP0..HP3 carry the shared
+# HPC0 carries the shared read/write DMA; HPC1 fetches resident plans. HP0..HP3 carry the shared
 # four-port reader. Every native memory interface is128-bit/40-bit addressed.
 set_property -dict [list \
     CONFIG.PSU__USE__M_AXI_GP0 {1} \
     CONFIG.PSU__USE__M_AXI_GP1 {0} \
     CONFIG.PSU__USE__S_AXI_GP0 {1} \
-    CONFIG.PSU__USE__S_AXI_GP1 {0} \
+    CONFIG.PSU__USE__S_AXI_GP1 {1} \
     CONFIG.PSU__USE__S_AXI_GP2 {1} \
     CONFIG.PSU__USE__S_AXI_GP3 {1} \
     CONFIG.PSU__USE__S_AXI_GP4 {1} \
@@ -156,7 +156,7 @@ connect_bd_net [get_bd_pins clk_wiz/locked] [get_bd_pins rst/dcm_locked]
 # ---- Clock fan-out -----------------------------------------------------------
 foreach clkpin {
     ps/maxihpm0_fpd_aclk
-    ps/saxihpc0_fpd_aclk
+    ps/saxihpc0_fpd_aclk ps/saxihpc1_fpd_aclk
     ps/saxihp0_fpd_aclk ps/saxihp1_fpd_aclk ps/saxihp2_fpd_aclk ps/saxihp3_fpd_aclk
     engine/s_axi_aclk
 } { connect_bd_net [get_bd_pins $fclk_pin] [get_bd_pins $clkpin] }
@@ -185,6 +185,7 @@ connect_bd_intf_net [get_bd_intf_pins engine/M_AXI_W2] \
 connect_bd_intf_net [get_bd_intf_pins engine/M_AXI_W3] \
     [get_bd_intf_pins ps/S_AXI_HP3_FPD]
 connect_bd_intf_net [get_bd_intf_pins engine/M_AXI_DMA] [get_bd_intf_pins ps/S_AXI_HPC0_FPD]
+connect_bd_intf_net [get_bd_intf_pins engine/M_AXI_PLAN] [get_bd_intf_pins ps/S_AXI_HPC1_FPD]
 set ctrl_segs [get_bd_addr_segs -quiet engine/S_AXI/Reg]
 if {[llength $ctrl_segs] == 0} {set ctrl_segs [get_bd_addr_segs -quiet engine/S_AXI/*]}
 if {[llength $ctrl_segs] != 1} {error "expected one control address segment"}

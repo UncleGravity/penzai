@@ -4,7 +4,7 @@
 // exist for simulation only; the board shell ties them inactive. They cannot
 // overlap an accepted command or a held completion. CLEAR keeps external AXI
 // quarantine active until outstanding transactions drain.
-module bonsai2_device #(parameter integer ADDR_W=40) (
+module bonsai2_device #(parameter integer ADDR_W=40, parameter LOCAL_STREAM=0) (
     input wire clk,rst_n,clear,output wire busy,
 input wire [11:0] s_axi_awaddr,input wire s_axi_awvalid,output wire s_axi_awready,
     input wire [31:0] s_axi_wdata,input wire [3:0] s_axi_wstrb,
@@ -18,6 +18,11 @@ input wire [11:0] s_axi_awaddr,input wire s_axi_awvalid,output wire s_axi_awread
     output wire host_rsp_valid,input wire host_rsp_ready,
     output wire [31:0] host_rsp_tag,output wire [7:0] host_rsp_status,
     output wire [271:0] host_rsp_data,
+    output wire [ADDR_W-1:0] m_axi_plan_araddr,
+    output wire [7:0] m_axi_plan_arlen,output wire [2:0] m_axi_plan_arsize,
+    output wire [1:0] m_axi_plan_arburst,output wire m_axi_plan_arvalid,input wire m_axi_plan_arready,
+    input wire [127:0] m_axi_plan_rdata,input wire [1:0] m_axi_plan_rresp,
+    input wire m_axi_plan_rlast,m_axi_plan_rvalid,output wire m_axi_plan_rready,
     output wire [4*ADDR_W-1:0] m_axi_weight_araddr,
     output wire [31:0] m_axi_weight_arlen,output wire [11:0] m_axi_weight_arsize,
     output wire [7:0] m_axi_weight_arburst,
@@ -40,7 +45,7 @@ input wire [11:0] s_axi_awaddr,input wire s_axi_awvalid,output wire s_axi_awread
     input wire [1:0] m_axi_dma_bresp,input wire m_axi_dma_bvalid,
     output wire m_axi_dma_bready
 );
-    wire cfg_valid;
+    wire cfg_valid,cfg_parallel,group_hold;
     wire cfg_ready;
     wire [7:0] cfg_op;
     wire [31:0] cfg_tag;
@@ -69,11 +74,12 @@ wire core_host_ready,core_host_response;
 assign host_req_ready=!command_busy&&core_host_ready;
 assign host_rsp_valid=!command_busy&&core_host_response;
 wire [31:0] protocol_version;
-bonsai2_system #(.ADDR_W(ADDR_W)) core(.clk(clk),
+bonsai2_system #(.ADDR_W(ADDR_W),.LOCAL_STREAM(LOCAL_STREAM)) core(.clk(clk),
 .rst_n(rst_n),
 .clear(system_clear),
 .protocol_version(protocol_version),
 .cfg_valid(cfg_valid),
+.cfg_parallel(cfg_parallel),.group_hold(group_hold),
 .cfg_ready(cfg_ready),
 .cfg_op(cfg_op),
 .cfg_tag(cfg_tag),
@@ -146,7 +152,7 @@ bonsai2_system #(.ADDR_W(ADDR_W)) core(.clk(clk),
 .m_axi_dma_bresp(m_axi_dma_bresp),
 .m_axi_dma_bvalid(m_axi_dma_bvalid),
 .m_axi_dma_bready(m_axi_dma_bready));
-bonsai2_command_mailbox front(.clk(clk),
+bonsai2_command_mailbox #(.ADDR_W(ADDR_W)) front(.clk(clk),
 .rst_n(rst_n),
 .clear(clear),
 .system_clear(system_clear),.command_busy(command_busy),
@@ -168,6 +174,7 @@ bonsai2_command_mailbox front(.clk(clk),
 .s_axi_rvalid(s_axi_rvalid),
 .s_axi_rready(s_axi_rready),
 .cfg_valid(cfg_valid),
+.cfg_parallel(cfg_parallel),.group_hold(group_hold),
 .cfg_ready(cfg_ready),
 .system_busy(system_busy),
 .cfg_op(cfg_op),
@@ -194,6 +201,17 @@ bonsai2_command_mailbox front(.clk(clk),
 .done_valid(done_valid),
 .done_ready(done_ready),
 .done_tag(done_tag),
-.done_status(done_status));
+.done_status(done_status),
+.m_axi_plan_araddr(m_axi_plan_araddr),
+.m_axi_plan_arlen(m_axi_plan_arlen),
+.m_axi_plan_arsize(m_axi_plan_arsize),
+.m_axi_plan_arburst(m_axi_plan_arburst),
+.m_axi_plan_arvalid(m_axi_plan_arvalid),
+.m_axi_plan_arready(m_axi_plan_arready),
+.m_axi_plan_rdata(m_axi_plan_rdata),
+.m_axi_plan_rresp(m_axi_plan_rresp),
+.m_axi_plan_rlast(m_axi_plan_rlast),
+.m_axi_plan_rvalid(m_axi_plan_rvalid),
+.m_axi_plan_rready(m_axi_plan_rready));
 endmodule
 `default_nettype wire

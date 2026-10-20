@@ -22,12 +22,12 @@ struct Sim {
     }
 };
 int main(int argc,char **argv){Verilated::commandArgs(argc,argv);Sim s;Lite<Sim>b{s};unsigned cases=0;
-    require(b.read(0)==0xb05a4200&&b.read(4)==0x10001&&b.read(8)==0x8429749f&&b.read(12)==0xcf366572&&b.read(16)==2&&b.read(20)==8191,"experimental identity/layout");
+    require(b.read(0)==0xb05a4200&&b.read(4)==0x10002&&b.read(8)==0x1c480857&&b.read(12)==0x57553fb3&&b.read(16)==2&&b.read(20)==8191,"experimental identity/layout");
     for(unsigned i=0;i<32;++i)require(b.read(0x100+4*i)==0&&b.read(0x200+4*i)==0,"reset record not zero");
     uint32_t value=0;for(unsigned strobe=0;strobe<16;++strobe){const uint32_t data=0xa5c37e19u^(strobe*0x01030507u);require(b.write(0x100,data,strobe,int(strobe%3)-1,5)==0,"strobe write");for(unsigned byte=0;byte<4;++byte)if(strobe>>byte&1)value=(value&~(255u<<(8*byte)))|(data&(255u<<(8*byte)));require(b.read(0x100,0,5)==value,"WSTRB byte merge");++cases;}
     for(unsigned address:{1u,0x102u,0x180u,0x280u,0xffcu}){require(b.write(address,1)==2,"bad write address accepted");b.read(address,2,3);++cases;}
     for(unsigned address:{0u,4u,0x18u,0x20u,0x200u})require(b.write(address,1)==2,"read-only register write");
-    for(unsigned control:{0u,2u,3u,5u,6u,7u,8u,0xffffffffu}){require(b.write(0x1c,control)==2,"invalid control accepted");++cases;}
+    for(unsigned control:{0u,2u,3u,5u,6u,7u,16u,0xffffffffu}){require(b.write(0x1c,control)==2,"invalid control accepted");++cases;}
     for(unsigned strobe=1;strobe<15;++strobe){require(b.write(0x1c,4,strobe)==2,"partial control accepted");++cases;}
     require(b.write(0x1c,4,0)==0&&s.clears==0,"zero strobe acted");
     auto execute=[&](Command r,unsigned status=0){const unsigned before=s.starts;s.expected=r;s.check=status<0xa0;b.submit(r);b.finish(r[1],status);require(s.starts==before+(status<0xa0?1:0),"invalid record reached child or valid record missing");++cases;};
