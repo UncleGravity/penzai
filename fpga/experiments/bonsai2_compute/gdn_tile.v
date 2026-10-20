@@ -55,6 +55,9 @@ module bonsai2_gdn_tile #(
     reg row_context;
     reg [2:0] row_delay;
     reg rows_started;
+    reg row_prefetched;
+    reg [LANES*32-1:0] row_prefetch;
+    reg [31:0] key_prefetch,query_prefetch;
     reg [3:0] emit_row;
     reg [4:0] emit_beat;
     reg [31:0] decay_q,beta_q,scale_q;
@@ -130,9 +133,16 @@ module bonsai2_gdn_tile #(
         bad_float(cfg_scale) || cfg_scale[31] || cfg_scale[30:0]==0;
     wire [9:0] state_load_index=load_index-10'd64;
     wire [3:0] load_row=state_load_index[8:5];
-    wire accepted_load=enabled && !arithmetic_fault_q && state==LOAD && input_valid && input_ready &&
-        input_last==(load_index==LAST_INPUT) && !bad_beat(input_data);
+    // Capture handshakes into private payload RAM without putting float/frame
+    // classification in its wide write-enable tree. The LOAD control below
+    // still rejects a bad beat immediately, before any arithmetic/publication;
+    // the next command must overwrite every Q/K/state word before using it.
+    wire accepted_load=enabled && !arithmetic_fault_q && state==LOAD && input_valid && input_ready;
     wire load_state=accepted_load && load_index>=64;
+    always @(posedge clk)begin
+        if(accepted_load && load_index<32)queries[load_index[4:0]]<=input_data;
+        if(accepted_load && load_index>=32 && load_index<64)keys[load_index[4:0]]<=input_data;
+    end
     wire mul_return=|mul_valid,add_return=|add_valid;
     wire mul_return_kind_ok=((mul_kind_pipe[3]==DECAY || mul_kind_pipe[3]==PREDICT) && state==FIRST) ||
         (mul_kind_pipe[3]==DELTA_MUL && state==DELTA) ||
@@ -142,12 +152,18 @@ module bonsai2_gdn_tile #(
         (add_kind_pipe[4]==DELTA_SUB && state==DELTA) ||
         ((add_kind_pipe[4]==UPDATE_ADD || add_kind_pipe[4]==ANSWER_ADD) && state==SECOND);
     wire read_row=(state==FIRST || state==SECOND) && !rows_started && row_delay==0;
+    // Gather the private RAM word before the arithmetic operand mux. The
+    // context/key stay fixed between this prefetch and the following issue;
+    // steady-state issue intervals remain three/six clocks. Each pass needs
+    // only one initial fill clock, independent of its 128 keys.
+    wire prefetch_row=enabled && !arithmetic_fault_q &&
+        (state==FIRST || state==SECOND) && !rows_started && row_delay==1;
     wire mul_follow=mul_return && mul_kind_pipe[3]==DECAY;
     wire add_to_mul=add_return && (add_kind_pipe[4]==DELTA_SUB || add_kind_pipe[4]==UPDATE_ADD ||
         (add_kind_pipe[4]==ANSWER_ADD && add_key_pipe[4]==127));
     wire mul_to_add=mul_return && (mul_kind_pipe[3]==PREDICT || mul_kind_pipe[3]==UPDATE_MUL || mul_kind_pipe[3]==ANSWER_MUL);
     wire add_follow=add_return && add_kind_pipe[4]==PREDICT_ADD && add_key_pipe[4]==127;
-    wire issue_collision=(read_row && (mul_follow || add_to_mul)) || (mul_follow && add_to_mul) ||
+    wire issue_collision=(read_row && (!row_prefetched || mul_follow || add_to_mul)) || (mul_follow && add_to_mul) ||
         (mul_to_add && add_follow);
     // Both leaves can retire on the same clock. Check both before publication.
     // A registered fault decision removes value classification from the wide
@@ -195,7 +211,7 @@ module bonsai2_gdn_tile #(
     integer i,p,c;
     always @(posedge clk) begin
         if(!rst_n || clear) begin
-            state<=IDLE;load_index<=0;key<=0;row_context<=0;row_delay<=0;rows_started<=0;emit_row<=0;emit_beat<=0;
+            state<=IDLE;load_index<=0;key<=0;row_context<=0;row_delay<=0;rows_started<=0;row_prefetched<=0;emit_row<=0;emit_beat<=0;
             decay_q<=0;beta_q<=0;scale_q<=0;values_q<=0;
             for(c=0;c<CONTEXTS;c=c+1)begin k_q[c]<=0;query_context[c][0]<=0;query_context[c][1]<=0;row_q[c]<=0;prediction[c]<=0;delta[c]<=0;answer[c]<=0;end
             mul_a<=0;mul_b<=0;add_a<=0;add_b<=0;emit_q<=0;
@@ -205,6 +221,14 @@ module bonsai2_gdn_tile #(
             done_tag<=0;done_status<=OK;done_attention<=0;
         end else begin
             mul_issue<=0;add_issue<=0;
+            if(prefetch_row)begin
+                key_prefetch<=keys[key[6:2]][key[1:0]*32+:32];
+                query_prefetch<=queries[key[6:2]][key[1:0]*32+:32];
+                for(i=0;i<LANES;i=i+1)
+                    row_prefetch[i*32+:32]<=row_read[row_context*LANES+i][key[1:0]*32+:32];
+                row_prefetched<=1;
+            end
+            if(read_row)row_prefetched<=0;
             arithmetic_fault_q<=arithmetic_state && arithmetic_fault;
             mul_kind_pipe[0]<=mul_kind;mul_key_pipe[0]<=mul_key;mul_context_pipe[0]<=mul_context;
             add_kind_pipe[0]<=add_kind;add_key_pipe[0]<=add_key;add_context_pipe[0]<=add_context;
@@ -221,7 +245,7 @@ module bonsai2_gdn_tile #(
                 IDLE: if(cfg_valid && cfg_ready) begin
                     done_tag<=cfg_tag;done_attention<=0;done_status<=bad_config?BAD_VALUE:OK;
                     values_q<=cfg_values;decay_q<=cfg_decay;beta_q<=cfg_beta;scale_q<=cfg_scale;
-                    load_index<=0;key<=0;row_context<=0;row_delay<=0;rows_started<=0;
+                    load_index<=0;key<=0;row_context<=0;row_delay<=0;rows_started<=0;row_prefetched<=0;
                     for(c=0;c<CONTEXTS;c=c+1)begin prediction[c]<=0;delta[c]<=0;answer[c]<=0;end
                     emit_row<=0;emit_beat<=0;
                     if((LANES!=4 && LANES!=8) || (CONTEXTS!=1 && CONTEXTS!=2))begin done_status<=BAD_OPERANDS;state<=DONE;end
@@ -231,9 +255,7 @@ module bonsai2_gdn_tile #(
                     if(input_last!=(load_index==LAST_INPUT))begin done_status<=BAD_FRAME;state<=DONE;end
                     else if(bad_beat(input_data))begin done_status<=BAD_VALUE;state<=DONE;end
                     else begin
-                        if(load_index<32)queries[load_index[4:0]]<=input_data;
-                        else if(load_index<64)keys[load_index[4:0]]<=input_data;
-                        if(load_index==LAST_INPUT)begin key<=0;row_context<=0;row_delay<=0;rows_started<=0;state<=FIRST;end
+                        if(load_index==LAST_INPUT)begin key<=0;row_context<=0;row_delay<=1;rows_started<=0;state<=FIRST;end
                         else load_index<=load_index+1'b1;
                     end
                 end
@@ -250,12 +272,12 @@ module bonsai2_gdn_tile #(
                                     row_context<=0;
                                     if(key==127)rows_started<=1;else key<=key+1'b1;
                                 end else row_context<=1;
-                                k_q[row_context]<=keys[key[6:2]][key[1:0]*32+:32];
-                                query_context[row_context][key[0]]<=queries[key[6:2]][key[1:0]*32+:32];
+                                k_q[row_context]<=key_prefetch;
+                                query_context[row_context][key[0]]<=query_prefetch;
                                 for(i=0;i<LANES;i=i+1)begin
-                                    row_q[row_context][i*32+:32]<=row_read[row_context*LANES+i][key[1:0]*32+:32];
-                                    mul_a[i*32+:32]<=state==FIRST?row_read[row_context*LANES+i][key[1:0]*32+:32]:delta[row_context][i*32+:32];
-                                    mul_b[i*32+:32]<=state==FIRST?decay_q:keys[key[6:2]][key[1:0]*32+:32];
+                                    row_q[row_context][i*32+:32]<=row_prefetch[i*32+:32];
+                                    mul_a[i*32+:32]<=state==FIRST?row_prefetch[i*32+:32]:delta[row_context][i*32+:32];
+                                    mul_b[i*32+:32]<=state==FIRST?decay_q:key_prefetch;
                                 end
                                 mul_issue<=1;mul_kind<=state==FIRST?DECAY:UPDATE_MUL;mul_key<=key;mul_context<=row_context;
                             end
@@ -275,7 +297,7 @@ module bonsai2_gdn_tile #(
                                 end
                                 DELTA_MUL:begin
                                     delta[mul_context_pipe[3]]<=product;
-                                    if(mul_context_pipe[3]==LAST_CONTEXT)begin key<=0;row_context<=0;row_delay<=0;rows_started<=0;state<=SECOND;end
+                                    if(mul_context_pipe[3]==LAST_CONTEXT)begin key<=0;row_context<=0;row_delay<=1;rows_started<=0;state<=SECOND;end
                                 end
                                 UPDATE_MUL:begin
                                     add_a<=row_q[mul_context_pipe[3]];add_b<=product;add_issue<=1;add_kind<=UPDATE_ADD;add_key<=mul_key_pipe[3];add_context<=mul_context_pipe[3];

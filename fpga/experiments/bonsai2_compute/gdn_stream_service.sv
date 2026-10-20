@@ -124,13 +124,37 @@ module bonsai2_gdn_stream_service (
     wire read_bad=read_fire&&stream_rlast!=(beat+1'b1==span_beats);
     wire tile_bad=tile_done&&(tile_status!=0||tile_tag!=done_tag);
     wire [63:0] packed_codec={codec_data[111:96],codec_data[79:64],codec_data[47:32],codec_data[15:0]};
+    // Payload captures are private until the control machine authorizes the
+    // write spans. Do not route tag/numeric/framing checks through every wide
+    // payload enable: an error still enters DRAIN on this same edge, so these
+    // speculative captures cannot become a new external transfer.
+    always @(posedge clk)begin
+        if(!rst_n||clear)begin
+            decay<=0;beta<=0;values<=0;attention<=0;write_data<=0;write_last<=0;
+        end else begin
+            if(state==IDLE&&cfg_valid&&cfg_ready)begin values<=0;attention<=0;end
+            if(state==READ&&read_fire)begin
+                if(phase==DECAY)decay<=stream_rdata[head[1:0]*32+:32];
+                if(phase==BETA)beta<=stream_rdata[head[1:0]*32+:32];
+                if(phase==VALUES)values[beat[1:0]*128+:128]<=stream_rdata;
+            end
+            if(state==OUTPUT&&codec_output_fire)
+                encoded[encoded_count[8:1]][encoded_count[0]*64+:64]<=packed_codec;
+            if(state==WAIT_TILE&&tile_done)attention<=tile_attention;
+            if(state==CONFIG&&stream_cfg_ready)write_last<=0;
+            if(state==WRITE&&(!write_valid||stream_wready)&&beat<span_beats)begin
+                write_data<=phase==STATE_OUT?encoded[beat[7:0]]:attention[beat[1:0]*128+:128];
+                write_last<=beat+1'b1==span_beats;
+            end
+        end
+    end
     integer i;
     always @(posedge clk)begin
         if(!rst_n||clear)begin
-            state<=IDLE;phase<=DECAY;done_tag<=0;done_status<=0;head<=0;decay<=0;beta<=0;
+            state<=IDLE;phase<=DECAY;done_tag<=0;done_status<=0;head<=0;
             for(i=0;i<6;i=i+1)begin regions[i]<=0;offsets[i]<=0;end
-            values<=0;attention<=0;beat<=0;half<=0;input_count<=0;output_count<=0;encoded_count<=0;
-            write_data<=0;write_valid<=0;write_last<=0;
+            beat<=0;half<=0;input_count<=0;output_count<=0;encoded_count<=0;
+            write_valid<=0;
         end else if(state!=IDLE&&state!=DONE&&state!=DRAIN&&(span_error||codec_bad||output_bad||read_bad||tile_bad))begin
             done_status<=span_error?8'd5:codec_bad?8'd9:tile_bad?(tile_tag!=done_tag?8'd7:tile_status):8'd7;
             state<=DRAIN;write_valid<=0;
@@ -138,11 +162,11 @@ module bonsai2_gdn_stream_service (
             IDLE:if(cfg_valid&&cfg_ready)begin
                 for(i=0;i<6;i=i+1)begin regions[i]<=cfg_regions[i*2+:2];offsets[i]<=cfg_offsets[i*17+:17];end
                 done_tag<=cfg_tag;done_status<=0;head<=cfg_head;phase<=DECAY;state<=CHECK;
-                values<=0;attention<=0;input_count<=0;output_count<=0;encoded_count<=0;
+                input_count<=0;output_count<=0;encoded_count<=0;
             end
             CHECK:if(descriptor_status!=0)begin done_status<=descriptor_status;state<=DONE;end else state<=CONFIG;
             CONFIG:if(stream_cfg_ready)begin
-                beat<=0;half<=0;write_valid<=0;write_last<=0;
+                beat<=0;half<=0;write_valid<=0;
                 state<=phase>=STATE_OUT?WRITE:phase==STATE?UNPACK:READ;
             end
             READ:if(read_fire)begin
@@ -150,11 +174,9 @@ module bonsai2_gdn_stream_service (
                 if(phase==DECAY||phase==BETA)begin
                     if(!unit_interval(stream_rdata[head[1:0]*32+:32]))begin done_status<=4;state<=DRAIN;end
                     else begin
-                        if(phase==DECAY)decay<=stream_rdata[head[1:0]*32+:32];else beta<=stream_rdata[head[1:0]*32+:32];
                         state<=WAIT_READ;
                     end
                 end else begin
-                    if(phase==VALUES)values[beat[1:0]*128+:128]<=stream_rdata;
                     if(beat+1'b1==span_beats)state<=WAIT_READ;
                 end
             end
@@ -175,18 +197,16 @@ module bonsai2_gdn_stream_service (
             OUTPUT:begin
                 if(codec_input_fire)output_count<=output_count+1'b1;
                 if(codec_output_fire)begin
-                    encoded[encoded_count[8:1]][encoded_count[0]*64+:64]<=packed_codec;
                     encoded_count<=encoded_count+1'b1;
                     if(encoded_count==511)state<=WAIT_TILE;
                 end
             end
-            WAIT_TILE:if(tile_done)begin attention<=tile_attention;phase<=STATE_OUT;state<=CONFIG;end
+            WAIT_TILE:if(tile_done)begin phase<=STATE_OUT;state<=CONFIG;end
             WRITE:begin
                 if(!write_valid||stream_wready)begin
                     write_valid<=beat<span_beats;
                     if(beat<span_beats)begin
-                        write_data<=phase==STATE_OUT?encoded[beat[7:0]]:attention[beat[1:0]*128+:128];
-                        write_last<=beat+1'b1==span_beats;beat<=beat+1'b1;
+                        beat<=beat+1'b1;
                     end
                 end
                 if(stream_wvalid&&stream_wready&&write_last)begin write_valid<=0;state<=WAIT_WRITE;end

@@ -92,7 +92,7 @@ struct Bench {
             if(d.done_valid){check(sent==input_beats && received==lanes*32,"premature completion");auto elapsed=cycles-begin;
 #ifdef TEST_PIPELINE_PROBE
                 if(profile){
-                    check(arithmetic_cycles==1580+6*(contexts-1) && mul_issues==514*contexts && add_issues==385*contexts,"ordered arithmetic schedule changed");
+                    check(arithmetic_cycles==1582+6*(contexts-1) && mul_issues==514*contexts && add_issues==385*contexts,"ordered arithmetic schedule changed");
                     check(tracked_inflight==0 && max_inflight>=2 && dual_issues>0 && dual_returns>0,"missing pipeline overlap or undrained arithmetic");
                     std::printf("PIPELINE {\"lanes\":%u,\"physical_lanes\":%u,\"contexts\":%u,\"arithmetic_cycles\":%llu,\"mul_issues\":%llu,\"add_issues\":%llu,\"dual_issues\":%llu,\"dual_returns\":%llu,\"max_inflight\":%u}\n",lanes,physical_lanes,contexts,(unsigned long long)arithmetic_cycles,(unsigned long long)mul_issues,(unsigned long long)add_issues,(unsigned long long)dual_issues,(unsigned long long)dual_returns,max_inflight);
                 }
@@ -175,6 +175,15 @@ int main(int argc,char**argv){
 #endif
             // Coincident framing and value errors retain deterministic priority.
             bad(c,7,0,3,0x7fc00000,0);
+            // Failed input beats may enter private payload RAM. A fresh command
+            // without CLEAR/reset must overwrite Q, K and the final state word
+            // before arithmetic can observe any of that rejected payload.
+            for(unsigned beat:{31u,63u,input_beats-1}){
+                bad(c,4,int(beat),3,0x7fc00000);
+                b.positive(cases[0],0,true);
+            }
+            bad(c,7,int(input_beats-1),3,0x7fc00000,-1);
+            b.positive(c,0,true);
             for(unsigned delay:{0u,1u,31u,63u,input_beats-1,input_beats,input_beats+5,input_beats+16,input_beats+17,input_beats+779,input_beats+800,input_beats+811,input_beats+1574})b.cancel(c,delay);
             b.cancel(c,0,false,true);b.cancel(c,500,true);b.cancel(c,0,true,true);
         }

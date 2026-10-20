@@ -42,7 +42,10 @@ module bonsai2_state_f16 (
     assign input_ready=enabled && (!valid_q || output_ready);
     assign output_valid=enabled && valid_q;
     assign output_unpack=unpack_q;
-    assign output_data=data_q;
+    // The error flag is registered with its payload. Mask rejected values at
+    // the boundary instead of routing conversion/classification into the wide
+    // private payload register's synchronous reset/enable cone.
+    assign output_data=error_q?32'd0:data_q;
     assign output_error=error_q;
     always @(posedge clk) begin
         if(!rst_n || clear) begin valid_q<=0;unpack_q<=0;error_q<=0;data_q<=0;end
@@ -50,7 +53,7 @@ module bonsai2_state_f16 (
             valid_q<=input_valid;
             if(input_valid) begin
                 unpack_q<=input_unpack;error_q<=bad;
-                data_q<=bad?32'd0:(input_unpack?decoded:{16'd0,encoded});
+                data_q<=input_unpack?decoded:{16'd0,encoded};
             end
         end
     end
