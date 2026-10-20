@@ -14,7 +14,7 @@ struct Beat{Words data,weight;};
 static void check(bool ok,const char*s){if(!ok){std::fprintf(stderr,"FAIL %s\n",s);std::abort();}}
 struct Sim{
     Vbonsai2_mac4 d;uint64_t cycles=0,cases=0,accepted=0,cancelled=0;uint32_t tag=0;
-    double max_abs=0,max_relative=0;
+    double max_abs=0,max_relative=0;bool pauses=true;
     Sim(){d.rst_n=0;step();step();d.rst_n=1;step();}
     void step(){d.clk=0;d.eval();d.clk=1;d.eval();d.clk=0;d.eval();++cycles;}
     void start(unsigned count){
@@ -23,7 +23,7 @@ struct Sim{
     }
     void send(const Beat&b,bool last){
         for(unsigned age=0;!d.input_ready;++age){check(age<30&&!d.done_valid,"MAC input readiness timeout");step();}
-        for(unsigned idle=0;idle<cycles%3;++idle)step();
+        if(pauses)for(unsigned idle=0;idle<cycles%3;++idle)step();
         d.input_valid=1;d.input_last=last;for(unsigned i=0;i<4;++i){d.input_data[i]=b.data[i];d.input_weight[i]=b.weight[i];}step();++accepted;
         d.input_valid=0;for(unsigned i=0;i<4;++i){d.input_data[i]=0x7fc00000;d.input_weight[i]=0x7fc00000;}d.eval();
     }
@@ -37,6 +37,7 @@ struct Sim{
         d.done_ready=1;step();check(d.cfg_ready&&!d.done_valid,"MAC retired");++cases;
     }
     void run(const std::vector<Beat>&data){
+        auto begin=cycles;
         Words result{};std::array<float,4>cpu{};start(unsigned(data.size()));
         for(unsigned t=0;t<data.size();++t){
             for(unsigned i=0;i<4;++i){result[i]=gdn_test::add(result[i],gdn_test::multiply(data[t].data[i],data[t].weight[i]));cpu[i]+=value(data[t].data[i])*value(data[t].weight[i]);}
@@ -45,6 +46,7 @@ struct Sim{
         finish(0,result);double error2=0,ref2=0;
         for(unsigned i=0;i<4;++i){double e=std::abs(double(value(result[i]))-cpu[i]);max_abs=std::max(max_abs,e);error2+=e*e;ref2+=double(cpu[i])*cpu[i];}
         max_relative=std::max(max_relative,std::sqrt(error2/std::max(ref2,1e-30)));
+        if(!pauses){check(cycles-begin<=data.size()*6+30,"continuous-input throughput regression");if(data.size()>1)std::printf("MAC4_MEASURE terms=%zu cycles=%llu ordered_exact=1\n",data.size(),(unsigned long long)(cycles-begin));}
     }
 };
 int main(int argc,char**argv){
@@ -67,6 +69,21 @@ int main(int argc,char**argv){
         if(reset)s.d.rst_n=0;else s.d.clear=1;s.step();check(!s.d.done_valid&&!s.d.cfg_ready&&!s.d.input_ready,"MAC cancellation ports");
         s.d.rst_n=1;s.d.clear=0;s.step();for(unsigned i=0;i<24;++i){check(!s.d.done_valid,"stale MAC completion");s.step();}++s.cancelled;s.run({base});
     }
+    // Continuous traffic fills the bounded reservation window, and clear/reset
+    // cuts across multiply, queued products and dependent adds with work live.
+    s.pauses=false;for(unsigned n:{4u,31u,2048u,8192u})s.run(std::vector<Beat>(n,base));
+    for(unsigned age=0;age<24;++age)for(bool reset:{false,true}){
+        s.start(8);for(unsigned i=0;i<4;++i)s.send(base,false);for(unsigned i=0;i<age;++i)s.step();
+        if(reset)s.d.rst_n=0;else s.d.clear=1;s.step();
+        s.d.rst_n=1;s.d.clear=0;s.step();for(unsigned i=0;i<24;++i){check(!s.d.done_valid,"stale pipelined MAC completion");s.step();}
+        ++s.cancelled;s.run({base});
+    }
+    s.start(8);s.send(base,false);s.send(base,false);s.send(base,true);s.finish(7);
+    // An invalid later term must not hide an earlier arithmetic failure.
+    Beat invalid=base;invalid.data[0]=0x7fc00000;
+    s.start(4);s.send(large,false);s.send(large,false);s.send(invalid,false);s.finish(8);
+    s.start(4);s.send(base,false);s.send(base,false);s.send(invalid,false);s.finish(4);
+    s.pauses=true;
     if(argc==2){
         std::ifstream f(argv[1]);check(bool(f),"real MAC vectors");unsigned count=0;f>>count;
         for(unsigned c=0;c<count;++c){unsigned terms=0;f>>std::dec>>terms;check(terms>0&&terms<=8192,"real MAC term count");std::vector<Beat>data(terms);

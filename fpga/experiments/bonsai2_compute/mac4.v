@@ -5,8 +5,11 @@
 // Each beat contains four independent {activation,weight} pairs. A projection
 // producer may repeat one activation across lanes; convolution supplies four
 // channels. The arithmetic order is sum=add(sum,mul(x,w)), starting at +0.
-// One accepted beat owns the four shared fmul/fadd lanes until its accumulation
-// completes. No partial result escapes. Nonfinite/subnormal operands, saturated
+// Four reservations bound all accepted-but-unretired terms. Multiplications
+// overlap the ordered adder feedback; a four-entry product queue retains their
+// order. The next add can consume the just-returned sum without an extra FSM
+// round trip. No reassociation or fused multiply-add is used. No partial result
+// escapes. Nonfinite/subnormal operands, saturated
 // intermediate values and early/late input_last fail the entire command.
 module bonsai2_mac4 (
     input wire clk,rst_n,clear,
@@ -22,13 +25,17 @@ module bonsai2_mac4 (
     output reg [7:0] done_status,
     output wire [127:0] done_result
 );
-    localparam [2:0] IDLE=0, INPUT=1, MUL_START=2, MUL_WAIT=3,
-        ADD_START=4, ADD_WAIT=5, DONE=6;
-    reg [2:0] state;
-    reg [13:0] terms_q,index_q;
-    reg [127:0] data_q,weight_q,product_q,sum_q;
+    localparam [1:0] IDLE=0, RUN=1, DONE=2;
+    reg [1:0] state;
+    reg [13:0] terms_q,accepted_q,retired_q;
+    reg [127:0] sum_q;
+    reg [127:0] product_q[0:3];
+    reg [1:0] read_q,write_q;
+    reg [2:0] count_q,reserved_q;
+    reg add_busy_q;
+    reg [7:0] input_fault_q;
     wire enabled=rst_n && !clear;
-    wire leaf_reset=enabled && state!=DONE;
+    wire leaf_reset=enabled && state==RUN;
     function automatic bad(input [31:0] x);
         bad=x[30:23]==255 || (x[30:23]==0 && |x[22:0]);
     endfunction
@@ -41,48 +48,73 @@ module bonsai2_mac4 (
     endfunction
     wire [3:0] mul_valid,add_valid;
     wire [127:0] products,sums;
+    wire mul_return=&mul_valid;
+    wire add_return=&add_valid;
+    wire arithmetic_fault=(|mul_valid && (!mul_return || bad_result(products))) ||
+        (|add_valid && (!add_return || bad_result(sums)));
+    wire input_take=input_valid && input_ready;
+    wire frame_bad=input_last!=(accepted_q+14'd1==terms_q);
+    wire operand_bad=bad_beat(input_data) || bad_beat(input_weight);
+    wire multiply_start=input_take && !frame_bad && !operand_bad;
+    wire add_start=enabled && state==RUN && count_q!=0 &&
+        (!add_busy_q || add_return) && !arithmetic_fault;
+    wire [127:0] add_sum=add_return?sums:sum_q;
     genvar lane;
     generate for(lane=0;lane<4;lane=lane+1) begin : arithmetic
         fmul #(.MUL_PIPE(1)) multiply(
-            .clk(clk),.rst_n(leaf_reset),.valid_in(enabled && state==MUL_START),
-            .a(data_q[lane*32+:32]),.b(weight_q[lane*32+:32]),
+            .clk(clk),.rst_n(leaf_reset),.valid_in(multiply_start),
+            .a(input_data[lane*32+:32]),.b(input_weight[lane*32+:32]),
             .valid_out(mul_valid[lane]),.out(products[lane*32+:32]));
         fadd addition(
-            .clk(clk),.rst_n(leaf_reset),.valid_in(enabled && state==ADD_START),
-            .a(sum_q[lane*32+:32]),.b(product_q[lane*32+:32]),
+            .clk(clk),.rst_n(leaf_reset),.valid_in(add_start),
+            .a(add_sum[lane*32+:32]),.b(product_q[read_q][lane*32+:32]),
             .valid_out(add_valid[lane]),.out(sums[lane*32+:32]));
     end endgenerate
     assign cfg_ready=enabled && state==IDLE;
-    assign input_ready=enabled && state==INPUT;
+    assign input_ready=enabled && state==RUN && accepted_q<terms_q &&
+        reserved_q<4 && input_fault_q==0 && !arithmetic_fault;
     assign busy=state!=IDLE;
     assign done_valid=enabled && state==DONE;
     assign done_result=done_status==0?sum_q:128'd0;
     always @(posedge clk) begin
         if(!rst_n || clear) begin
-            state<=IDLE;terms_q<=0;index_q<=0;data_q<=0;weight_q<=0;product_q<=0;sum_q<=0;
+            state<=IDLE;terms_q<=0;accepted_q<=0;retired_q<=0;sum_q<=0;
+            read_q<=0;write_q<=0;count_q<=0;reserved_q<=0;add_busy_q<=0;input_fault_q<=0;
             done_tag<=0;done_status<=0;
         end else case(state)
             IDLE: if(cfg_valid && cfg_ready) begin
-                terms_q<=cfg_terms;index_q<=0;sum_q<=0;done_tag<=cfg_tag;
+                terms_q<=cfg_terms;accepted_q<=0;retired_q<=0;sum_q<=0;done_tag<=cfg_tag;
+                read_q<=0;write_q<=0;count_q<=0;reserved_q<=0;add_busy_q<=0;input_fault_q<=0;
                 done_status<=(cfg_terms==0 || cfg_terms>8192)?8'd1:8'd0;
-                state<=(cfg_terms==0 || cfg_terms>8192)?DONE:INPUT;
+                state<=(cfg_terms==0 || cfg_terms>8192)?DONE:RUN;
             end
-            INPUT: if(input_valid && input_ready) begin
-                if(input_last!=(index_q+14'd1==terms_q)) begin done_status<=7;state<=DONE;end
-                else if(bad_beat(input_data) || bad_beat(input_weight)) begin done_status<=4;state<=DONE;end
-                else begin data_q<=input_data;weight_q<=input_weight;state<=MUL_START;end
-            end
-            MUL_START: state<=MUL_WAIT;
-            MUL_WAIT: if(&mul_valid) begin
-                if(bad_result(products)) begin done_status<=8;state<=DONE;end
-                else begin product_q<=products;state<=ADD_START;end
-            end
-            ADD_START: state<=ADD_WAIT;
-            ADD_WAIT: if(&add_valid) begin
-                if(bad_result(sums)) begin done_status<=8;state<=DONE;end
+            RUN: begin
+                if(arithmetic_fault)begin done_status<=8;state<=DONE;end
+                else if(input_fault_q!=0 && reserved_q==0)begin done_status<=input_fault_q;state<=DONE;end
                 else begin
-                    sum_q<=sums;index_q<=index_q+1'b1;
-                    state<=index_q+14'd1==terms_q?DONE:INPUT;
+                    // Stop admission on malformed input, but let preceding
+                    // terms retire first so their arithmetic faults retain
+                    // the serial implementation's error precedence.
+                    if(input_take && (frame_bad || operand_bad))input_fault_q<=frame_bad?8'd7:8'd4;
+                    if(multiply_start)accepted_q<=accepted_q+1'b1;
+                    case({multiply_start,add_return})
+                        2'b10:reserved_q<=reserved_q+1'b1;
+                        2'b01:reserved_q<=reserved_q-1'b1;
+                        default:begin end
+                    endcase
+                    if(mul_return)begin product_q[write_q]<=products;write_q<=write_q+1'b1;end
+                    if(add_start)read_q<=read_q+1'b1;
+                    case({mul_return,add_start})
+                        2'b10:count_q<=count_q+1'b1;
+                        2'b01:count_q<=count_q-1'b1;
+                        default:begin end
+                    endcase
+                    if(add_start)add_busy_q<=1;
+                    else if(add_return)add_busy_q<=0;
+                    if(add_return)begin
+                        sum_q<=sums;retired_q<=retired_q+1'b1;
+                        if(retired_q+14'd1==terms_q)state<=DONE;
+                    end
                 end
             end
             DONE: if(done_ready) state<=IDLE;

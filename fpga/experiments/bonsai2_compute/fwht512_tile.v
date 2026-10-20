@@ -6,7 +6,10 @@
 // vector through all nine butterfly stages. There is no asynchronous tile read
 // or array reset. Each successful command overwrites every row before use.
 // Scratch traffic is 256 source/sign reads followed by128 destination writes;
-// no intermediate butterfly values leave this tile. Physical BRAM allocation
+// no intermediate butterfly values leave this tile. Independent butterflies are
+// issued every two clocks: both RAM ports read on one clock and write on the
+// other. A fixed address/last pipeline follows the five-cycle adders, and each
+// stage drains completely before the next starts. Physical BRAM allocation
 // depends on the target's supported width/depth shapes and must be measured.
 // Clear/reset MUST be shared with scratch. Cancellation/runtime error is not
 // rollback: final destination writes already accepted may remain committed.
@@ -39,8 +42,7 @@ module bonsai2_fwht512_tile (
     input wire [271:0] mem_rsp_data
 );
     localparam [4:0] IDLE=0, INIT_SOURCE=1, INIT_SIGNS=2, MUL_LAUNCH=3,
-        MUL_WAIT=4, INIT_STORE=5, TILE_READ=6, TILE_CAPTURE=7, ADD_LAUNCH=8,
-        ADD_WAIT=9, TILE_STORE=10, OUTPUT_READ=11, DONE=12,
+        MUL_WAIT=4, INIT_STORE=5, TILE_READ=6, TILE_STORE=10, OUTPUT_READ=11, DONE=12,
         OUTPUT_CAPTURE=13, OUTPUT_WRITE=14;
     // Descriptor errors precede memory access. Runtime errors report partial
     // execution: 4=bad sign/input, 5=scratch status/tag/payload violation.
@@ -51,9 +53,14 @@ module bonsai2_fwht512_tile (
     reg [16:0] source_offset_q,destination_offset_q,signs_offset_q;
     reg [6:0] index_q,pair_q;
     reg [3:0] stage_q;
-    reg [127:0] operand_a_q,operand_b_q,result_a_q,result_b_q;
+    reg [127:0] operand_a_q,operand_b_q,result_a_q;
     reg [3:0] signs_q;
     reg mem_wait_q;
+    reg issue_done_q,read_pending_q,operand_valid_q;
+    reg [6:0] read_a_q,read_b_q,operand_address_a_q,operand_address_b_q;
+    reg read_last_q,operand_last_q;
+    reg [4:0] add_tag_valid_q,add_tag_last_q;
+    reg [6:0] add_address_a_q[0:4],add_address_b_q[0:4];
     wire enabled=rst_n && !clear;
     wire arithmetic_rst_n=enabled;
 
@@ -78,26 +85,33 @@ module bonsai2_fwht512_tile (
     wire [6:0] a_beat=stage_q<2?pair_q:
         ((pair_q & ~(stride_beats-7'd1))<<1) | (pair_q & (stride_beats-7'd1));
     wire [6:0] b_beat=a_beat+stride_beats;
-    // Both ports have registered read outputs and no reset. During stages0/1
-    // only portA is active; later stages use distinct addresses on both ports.
+    // The two ports share an alternating read/write schedule. No butterfly
+    // within a stage depends on another pair; the final tagged write is the
+    // barrier before changing stage_q. Addresses travel with the arithmetic.
+    wire compute_state=state==TILE_READ || state==TILE_STORE;
+    wire tile_read=enabled && state==TILE_READ && !issue_done_q;
+    wire tile_retire=enabled && compute_state && add_tag_valid_q[4] && (&add_valid);
     (* ram_style = "block" *) reg [127:0] tile [0:127];
     reg [127:0] tile_a_data,tile_b_data;
-    wire tile_a_enable=enabled && (state==INIT_STORE || state==TILE_READ ||
-        state==TILE_STORE || state==OUTPUT_READ);
-    wire tile_a_write=state==INIT_STORE || state==TILE_STORE;
-    wire [6:0] tile_a_address=(state==INIT_STORE || state==OUTPUT_READ)?index_q:a_beat;
-    wire tile_b_enable=enabled && stage_q>=2 && (state==TILE_READ || state==TILE_STORE);
-    wire tile_b_write=state==TILE_STORE;
+    wire tile_a_enable=enabled && (state==INIT_STORE || tile_read ||
+        tile_retire || state==OUTPUT_READ);
+    wire tile_a_write=state==INIT_STORE || tile_retire;
+    wire [6:0] tile_a_address=(state==INIT_STORE || state==OUTPUT_READ)?index_q:
+        tile_retire?add_address_a_q[4]:a_beat;
+    wire [127:0] tile_a_write_data=state==INIT_STORE?result_a_q:add_data[127:0];
+    wire tile_b_enable=enabled && stage_q>=2 && (tile_read || tile_retire);
+    wire tile_b_write=tile_retire;
+    wire [6:0] tile_b_address=tile_retire?add_address_b_q[4]:b_beat;
     always @(posedge clk) begin
         if(tile_a_enable) begin
-            if(tile_a_write) tile[tile_a_address]<=result_a_q;
+            if(tile_a_write) tile[tile_a_address]<=tile_a_write_data;
             else tile_a_data<=tile[tile_a_address];
         end
     end
     always @(posedge clk) begin
         if(tile_b_enable) begin
-            if(tile_b_write) tile[b_beat]<=result_b_q;
-            else tile_b_data<=tile[b_beat];
+            if(tile_b_write) tile[tile_b_address]<=add_data[255:128];
+            else tile_b_data<=tile[tile_b_address];
         end
     end
     wire memory_state=state==INIT_SOURCE || state==INIT_SIGNS || state==OUTPUT_WRITE;
@@ -162,21 +176,45 @@ module bonsai2_fwht512_tile (
                 .valid_out(mul_valid[g]),.out(mul_data[g*32 +:32]));
         end
         for(g=0;g<8;g=g+1) begin: adders
-            fadd u_butterfly(.clk(clk),.rst_n(arithmetic_rst_n),.valid_in(state==ADD_LAUNCH && enabled),
+            fadd u_butterfly(.clk(clk),.rst_n(arithmetic_rst_n),.valid_in(operand_valid_q && enabled && compute_state),
                 .a(add_a[g*32 +:32]),.b(add_b[g*32 +:32]),
                 .valid_out(add_valid[g]),.out(add_data[g*32 +:32]));
         end
     endgenerate
 
+    integer pipe;
     always @(posedge clk) begin
         if(!rst_n || clear) begin
             state<=IDLE;
+            issue_done_q<=0;read_pending_q<=0;operand_valid_q<=0;
+            read_a_q<=0;read_b_q<=0;operand_address_a_q<=0;operand_address_b_q<=0;
+            read_last_q<=0;operand_last_q<=0;add_tag_valid_q<=0;add_tag_last_q<=0;
+            for(pipe=0;pipe<5;pipe=pipe+1)begin add_address_a_q[pipe]<=0;add_address_b_q[pipe]<=0;end
             source_region_q<=0; destination_region_q<=0; signs_region_q<=0;
             source_offset_q<=0; destination_offset_q<=0; signs_offset_q<=0;
             index_q<=0; pair_q<=0; stage_q<=0;
-            operand_a_q<=0; operand_b_q<=0; result_a_q<=0; result_b_q<=0; signs_q<=0;
+            operand_a_q<=0; operand_b_q<=0; result_a_q<=0; signs_q<=0;
             mem_wait_q<=0; done_tag<=0; done_status<=OK;
         end else begin
+            read_pending_q<=tile_read;
+            operand_valid_q<=read_pending_q;
+            add_tag_valid_q<={add_tag_valid_q[3:0],operand_valid_q && compute_state};
+            add_tag_last_q<={add_tag_last_q[3:0],operand_last_q};
+            add_address_a_q[0]<=operand_address_a_q;add_address_b_q[0]<=operand_address_b_q;
+            for(pipe=1;pipe<5;pipe=pipe+1)begin
+                add_address_a_q[pipe]<=add_address_a_q[pipe-1];
+                add_address_b_q[pipe]<=add_address_b_q[pipe-1];
+            end
+            if(tile_read)begin
+                read_a_q<=a_beat;read_b_q<=b_beat;
+                read_last_q<=pair_q==(stage_q<2?7'd127:7'd63);
+                if(pair_q==(stage_q<2?7'd127:7'd63))issue_done_q<=1;
+                else pair_q<=pair_q+1'b1;
+            end
+            if(read_pending_q)begin
+                operand_a_q<=tile_a_data;operand_b_q<=tile_b_data;
+                operand_address_a_q<=read_a_q;operand_address_b_q<=read_b_q;operand_last_q<=read_last_q;
+            end
             if(mem_req_valid && mem_req_ready) mem_wait_q<=1;
             if(memory_return) begin
                 mem_wait_q<=0;
@@ -205,7 +243,7 @@ module bonsai2_fwht512_tile (
                     source_region_q<=cfg_source_region; destination_region_q<=cfg_destination_region; signs_region_q<=cfg_signs_region;
                     source_offset_q<=cfg_source_offset; destination_offset_q<=cfg_destination_offset; signs_offset_q<=cfg_signs_offset;
                     done_tag<=cfg_tag; done_status<=descriptor_status;
-                    index_q<=0; pair_q<=0; stage_q<=0; mem_wait_q<=0;
+                    index_q<=0; pair_q<=0; stage_q<=0; mem_wait_q<=0;issue_done_q<=0;
                     state<=descriptor_status==OK?INIT_SOURCE:DONE;
                 end
                 MUL_LAUNCH: state<=MUL_WAIT;
@@ -214,19 +252,13 @@ module bonsai2_fwht512_tile (
                     if(index_q==127) begin pair_q<=0; stage_q<=0; state<=TILE_READ; end
                     else begin index_q<=index_q+1'b1; state<=INIT_SOURCE; end
                 end
-                TILE_READ: state<=TILE_CAPTURE;
-                TILE_CAPTURE: begin
-                    operand_a_q<=tile_a_data; operand_b_q<=tile_b_data;
-                    state<=ADD_LAUNCH;
-                end
-                ADD_LAUNCH: state<=ADD_WAIT;
-                ADD_WAIT: if(&add_valid) begin result_a_q<=add_data[127:0]; result_b_q<=add_data[255:128]; state<=TILE_STORE; end
-                TILE_STORE: begin
-                    if(pair_q==(stage_q<2?7'd127:7'd63)) begin
-                        pair_q<=0;
-                        if(stage_q==8) begin index_q<=0; state<=OUTPUT_READ; end
-                        else begin stage_q<=stage_q+1'b1; state<=TILE_READ; end
-                    end else begin pair_q<=pair_q+1'b1; state<=TILE_READ; end
+                TILE_READ,TILE_STORE: begin
+                    state<=state==TILE_READ?TILE_STORE:TILE_READ;
+                    if(tile_retire && add_tag_last_q[4])begin
+                        pair_q<=0;issue_done_q<=0;
+                        if(stage_q==8)begin index_q<=0;state<=OUTPUT_READ;end
+                        else begin stage_q<=stage_q+1'b1;state<=TILE_READ;end
+                    end
                 end
                 OUTPUT_READ: state<=OUTPUT_CAPTURE;
                 OUTPUT_CAPTURE: begin result_a_q<=tile_a_data; state<=OUTPUT_WRITE; end

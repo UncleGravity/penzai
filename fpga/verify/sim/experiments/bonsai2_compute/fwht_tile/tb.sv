@@ -18,15 +18,28 @@ module bonsai2_fwht_tile_tb #(parameter TILE=1);
     reg [7:0] mem_rsp_status=0;
     reg [271:0] mem_rsp_data=0;
     wire [4:0] dut_state;
-    wire dut_memory_wait;
+    wire dut_memory_wait,dut_add_pending,dut_add_drain,dut_final_stage;
+    integer maximum_inflight=0;
     generate if(TILE!=0) begin: tiled
         bonsai2_fwht512_tile dut(.*);
         assign dut_state=dut.state;
         assign dut_memory_wait=dut.mem_wait_q;
+        assign dut_add_pending=|dut.add_tag_valid_q;
+        assign dut_add_drain=dut.issue_done_q && dut_add_pending;
+        assign dut_final_stage=dut.stage_q==8 && dut_add_pending;
+        always @(posedge clk)if(rst_n && !clear)begin
+            if(dut.tile_read && dut.tile_retire)$fatal(1,"tile read/write port collision");
+            if(dut.add_valid!=={8{dut.add_tag_valid_q[4]}})$fatal(1,"butterfly address/result pipeline mismatch");
+            if(dut.tile_retire && dut.state!=10)$fatal(1,"butterfly returned outside write slot");
+            if(dut.tile_b_enable && dut.tile_a_address==dut.tile_b_address)$fatal(1,"dual-port butterfly alias");
+            if($countones(dut.add_tag_valid_q)>maximum_inflight)maximum_inflight=$countones(dut.add_tag_valid_q);
+        end
     end else begin: baseline
         bonsai2_fwht512 dut(.*);
         assign dut_state=dut.state;
         assign dut_memory_wait=dut.mem_wait_q;
+        assign dut_add_pending=0;
+        assign dut_add_drain=0;assign dut_final_stage=0;
     end endgenerate
     reg [127:0] query_mem[0:6143],residual_mem[0:4095];
     reg [127:0] query_expected[0:6143],residual_expected[0:4095];
@@ -207,7 +220,7 @@ module bonsai2_fwht_tile_tb #(parameter TILE=1);
         prepare(0,0);
         launch();
         timeout=0;
-        while(int'(dut_state)!=target_state || (target_state==1 && !dut_memory_wait) ||
+        while((target_state==16?!dut_add_pending:target_state==17?!dut_add_drain:target_state==18?!dut_final_stage:int'(dut_state)!=target_state) || (target_state==1 && !dut_memory_wait) ||
             (target_state==14 && (!dut_memory_wait || writes<3))) begin
             @(negedge clk); timeout=timeout+1;
             if(timeout>60000) $fatal(1,"cancel phase timeout");
@@ -281,9 +294,11 @@ module bonsai2_fwht_tile_tb #(parameter TILE=1);
         for(integer reset_case=0;reset_case<2;reset_case=reset_case+1) begin
             cancel(reset_case!=0,1);
             cancel(reset_case!=0,4);
-            cancel(reset_case!=0,9);
+            cancel(reset_case!=0,TILE!=0?16:9);
             cancel(reset_case!=0,12);
             if(TILE!=0) begin
+                cancel(reset_case!=0,17); // final in-flight operations at a stage barrier
+                cancel(reset_case!=0,18); // arithmetic in the final stage
                 cancel(reset_case!=0,5);  // local initialization store
                 cancel(reset_case!=0,6);  // synchronous tile read
                 cancel(reset_case!=0,10); // butterfly tile store
@@ -291,6 +306,7 @@ module bonsai2_fwht_tile_tb #(parameter TILE=1);
                 cancel(reset_case!=0,14); // external final write
             end
         end
+        if(TILE!=0 && maximum_inflight<2)$fatal(1,"no overlapped butterflies exercised");
         if(request_stalls==0) $fatal(1,"no request backpressure");
         $display("PASS bonsai2_fwht_tile tile=%0d cases=%0d completed=%0d canceled=%0d request_stalls=%0d cycles=%0d measured_commands=%0d measured_cycles=%0d exact_truncating_model=1",TILE,cases,completed,canceled,request_stalls,cycles,success_commands,success_cycles);
         $finish;

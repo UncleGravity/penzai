@@ -42,7 +42,7 @@ module bonsai2_vector_service (
     reg [2:0] role_q;
     reg [1:0] beat_q,group_q,head_lane_q;
     reg [10:0] term_q,channels_q,channel_q;
-    reg mem_wait_q;
+    reg mem_wait_q,mac_fault_q;
     reg [383:0] history_q;
     reg [127:0] current_q,input_q,weight_q,write_q;
     reg [511:0] kernel_q,gate_inputs_q;
@@ -144,9 +144,10 @@ module bonsai2_vector_service (
     assign cfg_ready=enabled && state==IDLE;
     assign busy=state!=IDLE;
     assign done_valid=enabled && state==DONE;
-    // No read-ahead while MAC owns an arithmetic beat: a child fault can only
-    // occur with no advertised memory request. A held request is never revoked.
-    assign mem_req_valid=enabled && memory_state && !mem_wait_q && !mac_failure;
+    // Read ahead while the MAC accumulates. If it fails, an already advertised
+    // scratch read must still handshake and drain, even under backpressure.
+    // The fault branch freezes its address and prevents all later requests.
+    assign mem_req_valid=enabled && memory_state && !mem_wait_q;
     assign mem_req_control={3'd0,memory_write,memory_region,9'd0,memory_offset,done_tag};
     assign mem_req_data=memory_write?{144'd0,write_q}:272'd0;
     assign mem_rsp_ready=enabled && mem_wait_q && (memory_state || state==DRAIN);
@@ -155,14 +156,16 @@ module bonsai2_vector_service (
     integer row;
     always @(posedge clk)begin
         if(!rst_n || clear)begin
-            state<=IDLE;op_q<=0;regions_q<=0;offsets_q<=0;role_q<=0;beat_q<=0;group_q<=0;head_lane_q<=0;term_q<=0;channels_q<=0;channel_q<=0;mem_wait_q<=0;
+            state<=IDLE;op_q<=0;regions_q<=0;offsets_q<=0;role_q<=0;beat_q<=0;group_q<=0;head_lane_q<=0;term_q<=0;channels_q<=0;channel_q<=0;mem_wait_q<=0;mac_fault_q<=0;
             history_q<=0;current_q<=0;input_q<=0;weight_q<=0;write_q<=0;kernel_q<=0;gate_inputs_q<=0;results_q<=0;done_tag<=0;done_status<=OK;
         end else begin
             if(mem_req_valid && mem_req_ready)mem_wait_q<=1;
             if(memory_complete)mem_wait_q<=0;
-            if(mac_failure && state!=IDLE && state!=DONE && state!=DRAIN)begin
-                done_status<=mac_tag==done_tag?mac_status:BAD_FRAME;
-                state<=mem_wait_q && !memory_complete?DRAIN:DONE;
+            if((mac_failure || mac_fault_q) && state!=IDLE && state!=DONE && state!=DRAIN)begin
+                if(!mac_fault_q)done_status<=mac_tag==done_tag?mac_status:BAD_FRAME;
+                mac_fault_q<=1;
+                if(memory_complete || !memory_state)state<=DONE;
+                else if(mem_wait_q || (mem_req_valid && mem_req_ready))state<=DRAIN;
             end else if(memory_complete)begin
                 if(state==DRAIN)state<=DONE;
                 else if(memory_bad)begin done_status<=MEMORY_ERROR;state<=DONE;end
@@ -198,14 +201,14 @@ module bonsai2_vector_service (
             end else case(state)
                 IDLE:if(cfg_valid && cfg_ready)begin
                     done_tag<=cfg_tag;done_status<=descriptor_status;op_q<=cfg_op;regions_q<=cfg_regions;offsets_q<=cfg_offsets;
-                    role_q<=0;beat_q<=0;group_q<=0;head_lane_q<=0;term_q<=0;channels_q<=cfg_channels;channel_q<=0;mem_wait_q<=0;
+                    role_q<=0;beat_q<=0;group_q<=0;head_lane_q<=0;term_q<=0;channels_q<=cfg_channels;channel_q<=0;mem_wait_q<=0;mac_fault_q<=0;
                     state<=descriptor_status!=OK?DONE:cfg_op==GEMV4?MAC_START:LOAD;
                 end
                 MAC_START:if(mac_ready)state<=op_q==CONV4?MAC_SEND:INPUT_READ;
                 MAC_SEND:if(mac_input_ready)begin
                     if(mac_last)state<=MAC_FINISH;else begin term_q<=term_q+1'b1;state<=MAC_NEXT;end
                 end
-                MAC_NEXT:if(mac_input_ready)state<=op_q==CONV4?MAC_SEND:term_q[1:0]==0?INPUT_READ:WEIGHT_READ;
+                MAC_NEXT:state<=op_q==CONV4?MAC_SEND:term_q[1:0]==0?INPUT_READ:WEIGHT_READ;
                 MAC_FINISH:if(mac_done)begin
                     if(mac_tag!=done_tag || mac_status!=0)begin done_status<=BAD_FRAME;state<=DONE;end
                     else begin
