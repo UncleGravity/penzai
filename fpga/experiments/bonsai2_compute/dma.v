@@ -8,6 +8,58 @@
 // Errors drain owned scratch and AXI transactions before completion. Earlier
 // writes are not rolled back; the owning recipe must poison/reset its state.
 module bonsai2_dma #(
+    parameter integer ADDR_W = 40, parameter LOCAL_STREAM = 0
+) (
+    input wire clk, rst_n, clear,
+    input wire cfg_valid, output wire cfg_ready,
+    input wire [31:0] cfg_tag,
+    input wire cfg_store,
+    input wire [1:0] cfg_region,
+    input wire [63:0] cfg_external_address,
+    input wire [16:0] cfg_scratch_offset, cfg_byte_count,
+    output wire busy,
+    output wire done_valid, input wire done_ready,
+    output wire [31:0] done_tag, output wire [7:0] done_status,
+    output wire mem_req_valid, input wire mem_req_ready,
+    output wire [63:0] mem_req_control, output wire [271:0] mem_req_data,
+    input wire mem_rsp_valid, output wire mem_rsp_ready,
+    input wire [31:0] mem_rsp_tag, input wire [7:0] mem_rsp_status,
+    input wire [271:0] mem_rsp_data,
+    output wire [ADDR_W-1:0] m_axi_araddr,
+    output wire [7:0] m_axi_arlen, output wire [2:0] m_axi_arsize,
+    output wire [1:0] m_axi_arburst,
+    output wire m_axi_arvalid, input wire m_axi_arready,
+    input wire [127:0] m_axi_rdata, input wire [1:0] m_axi_rresp,
+    input wire m_axi_rlast, m_axi_rvalid, output wire m_axi_rready,
+    output wire [ADDR_W-1:0] m_axi_awaddr,
+    output wire [7:0] m_axi_awlen, output wire [2:0] m_axi_awsize,
+    output wire [1:0] m_axi_awburst,
+    output wire m_axi_awvalid, input wire m_axi_awready,
+    output wire [127:0] m_axi_wdata, output wire [15:0] m_axi_wstrb,
+    output wire m_axi_wlast, m_axi_wvalid, input wire m_axi_wready,
+    input wire [1:0] m_axi_bresp, input wire m_axi_bvalid,
+    output wire m_axi_bready,
+    output wire stream_cfg_valid,input wire stream_cfg_ready,
+    output wire stream_cfg_write,output wire [1:0] stream_cfg_region,
+    output wire [16:0] stream_cfg_offset,stream_cfg_bytes,output wire [31:0] stream_cfg_tag,
+    output wire stream_abort,
+    output wire stream_wvalid,stream_wlast,input wire stream_wready,output wire [127:0] stream_wdata,
+    input wire stream_rvalid,stream_rlast,output wire stream_rready,input wire [127:0] stream_rdata,
+    input wire stream_done_valid,output wire stream_done_ready,input wire [31:0] stream_done_tag,
+    input wire [7:0] stream_done_status,input wire [16:0] stream_done_bytes,input wire stream_busy
+);
+    generate if(LOCAL_STREAM)begin:streaming
+        bonsai2_dma_stream #(.ADDR_W(ADDR_W)) dma(.*);
+        assign mem_req_valid=0;assign mem_req_control=0;assign mem_req_data=0;assign mem_rsp_ready=0;
+    end else begin:legacy
+        bonsai2_dma_legacy #(.ADDR_W(ADDR_W)) dma(.*);
+        assign stream_cfg_valid=0;assign stream_cfg_write=0;assign stream_cfg_region=0;
+        assign stream_cfg_offset=0;assign stream_cfg_bytes=0;assign stream_cfg_tag=0;assign stream_abort=0;
+        assign stream_wvalid=0;assign stream_wlast=0;assign stream_wdata=0;assign stream_rready=0;assign stream_done_ready=0;
+    end endgenerate
+endmodule
+
+module bonsai2_dma_legacy #(
     parameter integer ADDR_W = 40
 ) (
     input wire clk, rst_n, clear,
