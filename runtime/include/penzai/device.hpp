@@ -49,10 +49,11 @@ private:
     std::unique_ptr<WireTransport> transport_;
 };
 
-// Tiled linear projection executor on Profile-2 Rev 2 with 4 KiB bursts & ping-pong overlap.
+// Tiled linear projection executor on Profile-2 Rev 2 with 4 KiB bursts, Bank-2 activation
+// caching, adaptive weight-stationary M-tiling, and concurrent !WBANK ping-pong overlap.
 class AsicTiler {
 public:
-    explicit AsicTiler(AsicClient& client, bool enable_ping_pong = true);
+    explicit AsicTiler(AsicClient& client, bool enable_ping_pong = true, bool collect_stats = true);
 
     [[nodiscard]] Result<ProjectionMetrics> execute_projection(
         const PackedProjection& proj,
@@ -62,6 +63,7 @@ public:
 private:
     AsicClient& client_;
     bool enable_ping_pong_ = true;
+    bool collect_stats_ = true;
 };
 
 // ==================== Built-in Transports & Drivers ====================

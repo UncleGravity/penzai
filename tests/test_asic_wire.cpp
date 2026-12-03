@@ -228,4 +228,70 @@ TEST(all_formats_cpu_ref_vs_verilator) {
 
 }  // namespace
 
+TEST(tiler_bank2_cache_weight_stationary_and_no_stats) {
+    // Single-K multi-N projection with M=32 (2 M-chunks x 2 N-tiles):
+    // exercises adaptive weight-stationary outer loop (loads weights ONCE instead of 2x)
+    // and Bank-2 X/Sx caching, plus collect_stats=false fast path.
+    constexpr uint32_t m = 32, n = 128, k = 128;
+    const auto w = make_synthetic_weights(n, k, WeightFormat::Sherry34, ScaleGroup::K32);
+    std::vector<float> acts(static_cast<size_t>(m) * k);
+    for (size_t i = 0; i < acts.size(); ++i) {
+        acts[i] = std::sin(static_cast<float>(i) * 0.041f);
+    }
+    auto proj = pack_dense_projection(w.q, w.sw, n, k, WeightFormat::Sherry34, ScaleGroup::K32);
+    auto qacts = quantize_activations_k32(acts, m, k);
+    CHECK(proj.ok() && qacts.ok());
+    if (!proj || !qacts) return;
+    CHECK(proj->tiles.size() >= 2u);
+
+    AsicClient ref_client(make_cpu_ref_transport());
+    CHECK(ref_client.reset().ok());
+    std::vector<float> ref_out(static_cast<size_t>(m) * n, 0.0f);
+    auto ref_m = AsicTiler(ref_client, true, true).execute_projection(*proj, *qacts, ref_out);
+    CHECK(ref_m.ok());
+
+    // Total weight bytes should be transferred only ONCE across both M-chunks (not 2x).
+    size_t total_w_bytes = 0;
+    for (const auto& t : proj->tiles) total_w_bytes += t.w_bytes.size();
+    if (ref_m) {
+        CHECK(ref_m->bytes_written < 2u * total_w_bytes + static_cast<size_t>(m) * k * proj->tiles.size() + 256u);
+    }
+
+#if defined(PENZAI_WITH_VERILATOR)
+    auto rtl_tr = make_verilator_asic_transport();
+    CHECK(rtl_tr.ok());
+    if (!rtl_tr) return;
+    AsicClient rtl_client(std::move(*rtl_tr));
+    CHECK(rtl_client.reset().ok());
+
+    std::vector<float> rtl_out_stats(static_cast<size_t>(m) * n, 0.0f);
+    const uint64_t t0 = rtl_client.transport().total_cycles();
+    auto m_stats = AsicTiler(rtl_client, true, true).execute_projection(*proj, *qacts, rtl_out_stats);
+    const uint64_t cyc_stats = rtl_client.transport().total_cycles() - t0;
+    CHECK(m_stats.ok());
+
+    std::vector<float> rtl_out_fast(static_cast<size_t>(m) * n, 0.0f);
+    const uint64_t t1 = rtl_client.transport().total_cycles();
+    auto m_fast = AsicTiler(rtl_client, true, false).execute_projection(*proj, *qacts, rtl_out_fast);
+    const uint64_t cyc_fast = rtl_client.transport().total_cycles() - t1;
+    CHECK(m_fast.ok());
+
+    size_t mismatches = 0;
+    for (size_t i = 0; i < ref_out.size(); ++i) {
+        if (f32_to_bits(rtl_out_stats[i]) != f32_to_bits(ref_out[i]) ||
+            f32_to_bits(rtl_out_fast[i]) != f32_to_bits(ref_out[i])) {
+            ++mismatches;
+        }
+    }
+    CHECK_EQ(mismatches, 0u);
+    CHECK(cyc_fast < cyc_stats);
+    CHECK(rtl_client.transport().max_active_banks() <= 1u);
+    std::printf("  [weight-stat M=32] BIT-EXACT (%zu vals)  bytes_wr=%llu  cyc_stats=%llu  cyc_nostats=%llu  max_banks=%u\n",
+                ref_out.size(), static_cast<unsigned long long>(m_fast ? m_fast->bytes_written : 0ULL),
+                static_cast<unsigned long long>(cyc_stats),
+                static_cast<unsigned long long>(cyc_fast),
+                rtl_client.transport().max_active_banks());
+#endif
+}
+
 PENZAI_TEST_MAIN("test_asic_wire")

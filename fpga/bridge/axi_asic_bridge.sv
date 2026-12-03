@@ -7,11 +7,14 @@
 // Register Map (32-bit word aligned):
 //   0x00 MAGIC      (RO) : 0x504E5A42 ("PNZB")
 //   0x04 CTRL       (WO) : bit 0 = soft reset pulse (clears FIFOs & asserts asic_soft_rst)
-//   0x08 STATUS     (RO) : bit 0 = tx_ready, bit 1 = rx_valid, bit 2 = asic_irq, bit 3 = link_up
+//   0x08 STATUS     (RO) : bit 0 = tx_ready, bit 1 = rx_valid, bit 2 = asic_irq, bit 3 = link_up,
+//                          bit 4 = rx_word_ready (>=4 bytes), [15:8] = rx_count (sat 255),
+//                          [23:16] = tx_free_slots
 //   0x0C TX_WORD    (WO) : push 32-bit H2C word into TX FIFO
 //   0x10 RX_BYTE    (RO) : pop 8-bit C2H byte from RX FIFO in bits [7:0]
 //   0x14 CYCLES_LO  (RO) : 64-bit bridge cycle counter low
 //   0x18 CYCLES_HI  (RO) : 64-bit bridge cycle counter high
+//   0x1C RX_WORD    (RO) : pop 4 little-endian C2H bytes as one 32-bit word (when rx_count >= 4)
 module axi_asic_bridge #(
     parameter integer TX_DEPTH_LOG2 = 6,   // 64 x 32-bit words
     parameter integer RX_DEPTH_LOG2 = 8    // 256 x 8-bit bytes
@@ -67,6 +70,10 @@ module axi_asic_bridge #(
     // TX FIFO (32-bit H2C)
     reg [31:0]              tx_mem [0:TX_DEPTH-1];
     reg [TX_DEPTH_LOG2:0]   tx_wptr, tx_rptr;
+    wire [TX_DEPTH_LOG2:0]  tx_used = tx_wptr - tx_rptr;
+    wire [TX_DEPTH_LOG2:0]  tx_free_raw = TX_DEPTH[TX_DEPTH_LOG2:0] - tx_used;
+    wire [31:0]             tx_free_ext = {{(31-TX_DEPTH_LOG2){1'b0}}, tx_free_raw};
+    wire [7:0]              tx_free_u8 = (tx_free_ext > 32'd255) ? 8'd255 : tx_free_ext[7:0];
     wire tx_empty = (tx_wptr == tx_rptr);
     wire tx_full  = (tx_wptr[TX_DEPTH_LOG2] != tx_rptr[TX_DEPTH_LOG2]) &&
                     (tx_wptr[TX_DEPTH_LOG2-1:0] == tx_rptr[TX_DEPTH_LOG2-1:0]);
@@ -76,10 +83,19 @@ module axi_asic_bridge #(
     // RX FIFO (8-bit C2H)
     reg [7:0]               rx_mem [0:RX_DEPTH-1];
     reg [RX_DEPTH_LOG2:0]   rx_wptr, rx_rptr;
-    wire rx_empty = (rx_wptr == rx_rptr);
-    wire rx_full  = (rx_wptr[RX_DEPTH_LOG2] != rx_rptr[RX_DEPTH_LOG2]) &&
-                    (rx_wptr[RX_DEPTH_LOG2-1:0] == rx_rptr[RX_DEPTH_LOG2-1:0]);
+    wire [RX_DEPTH_LOG2:0]  rx_used = rx_wptr - rx_rptr;
+    wire [31:0]             rx_used_ext = {{(31-RX_DEPTH_LOG2){1'b0}}, rx_used};
+    wire [7:0]              rx_used_u8 = (rx_used_ext > 32'd255) ? 8'd255 : rx_used_ext[7:0];
+    wire rx_empty      = (rx_wptr == rx_rptr);
+    wire rx_word_ready = (rx_used_ext >= 32'd4);
+    wire rx_full       = (rx_wptr[RX_DEPTH_LOG2] != rx_rptr[RX_DEPTH_LOG2]) &&
+                         (rx_wptr[RX_DEPTH_LOG2-1:0] == rx_rptr[RX_DEPTH_LOG2-1:0]);
     assign c2h_ready = !rx_full && !soft_rst_active;
+
+    wire [RX_DEPTH_LOG2-1:0] rx_r0 = rx_rptr[RX_DEPTH_LOG2-1:0];
+    wire [RX_DEPTH_LOG2-1:0] rx_r1 = rx_r0 + {{(RX_DEPTH_LOG2-1){1'b0}}, 1'b1};
+    wire [RX_DEPTH_LOG2-1:0] rx_r2 = rx_r0 + {{(RX_DEPTH_LOG2-2){1'b0}}, 2'd2};
+    wire [RX_DEPTH_LOG2-1:0] rx_r3 = rx_r0 + {{(RX_DEPTH_LOG2-2){1'b0}}, 2'd3};
 
     // AXI-Lite write channel (accept AW + W simultaneously when B is free)
     wire wr_fire = s_axi_awvalid && s_axi_wvalid && (!s_axi_bvalid || s_axi_bready);
@@ -93,10 +109,11 @@ module axi_asic_bridge #(
     wire [5:0] wr_reg = s_axi_awaddr[7:2];
     wire [5:0] rd_reg = s_axi_araddr[7:2];
 
-    wire tx_push = wr_fire && (wr_reg == 6'h03) && !tx_full && !soft_rst_active;
-    wire tx_pop  = h2c_valid && h2c_ready;
-    wire rx_push = c2h_valid && c2h_ready;
-    wire rx_pop  = rd_fire && (rd_reg == 6'h04) && !rx_empty && !soft_rst_active;
+    wire tx_push     = wr_fire && (wr_reg == 6'h03) && !tx_full && !soft_rst_active;
+    wire tx_pop      = h2c_valid && h2c_ready;
+    wire rx_push     = c2h_valid && c2h_ready;
+    wire rx_pop_byte = rd_fire && (rd_reg == 6'h04) && !rx_empty && !soft_rst_active;
+    wire rx_pop_word = rd_fire && (rd_reg == 6'h07) && rx_word_ready && !soft_rst_active;
 
     always @(posedge aclk) begin
         if (!aresetn) begin
@@ -141,7 +158,9 @@ module axi_asic_bridge #(
                     rx_mem[rx_wptr[RX_DEPTH_LOG2-1:0]] <= c2h_data;
                     rx_wptr <= rx_wptr + 1'b1;
                 end
-                if (rx_pop) begin
+                if (rx_pop_word) begin
+                    rx_rptr <= rx_rptr + {{(RX_DEPTH_LOG2-2){1'b0}}, 3'd4};
+                end else if (rx_pop_byte) begin
                     rx_rptr <= rx_rptr + 1'b1;
                 end
             end
@@ -160,10 +179,11 @@ module axi_asic_bridge #(
                 s_axi_rresp  <= 2'b00;
                 case (rd_reg)
                     6'h00: s_axi_rdata <= BRIDGE_MAGIC;
-                    6'h02: s_axi_rdata <= {28'd0, link_up, asic_irq, !rx_empty, !tx_full};
-                    6'h04: s_axi_rdata <= rx_empty ? 32'd0 : {24'd0, rx_mem[rx_rptr[RX_DEPTH_LOG2-1:0]]};
+                    6'h02: s_axi_rdata <= {8'd0, tx_free_u8, rx_used_u8, 3'd0, rx_word_ready, link_up, asic_irq, !rx_empty, !tx_full};
+                    6'h04: s_axi_rdata <= rx_empty ? 32'd0 : {24'd0, rx_mem[rx_r0]};
                     6'h05: s_axi_rdata <= cycle_cnt[31:0];
                     6'h06: s_axi_rdata <= cycle_cnt[63:32];
+                    6'h07: s_axi_rdata <= rx_word_ready ? {rx_mem[rx_r3], rx_mem[rx_r2], rx_mem[rx_r1], rx_mem[rx_r0]} : 32'd0;
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
