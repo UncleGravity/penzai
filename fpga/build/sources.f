@@ -16,6 +16,7 @@ projection/digit_accum.v
 projection/dot4.v
 projection/emit_stream.v
 projection/logits_sink.v
+projection/logits_dma_packer.v
 vector/cluster.v
 vector/vector_service.v
 projection/sink.v

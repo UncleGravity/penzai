@@ -324,6 +324,16 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
         tokens[i] = static_cast<uint32_t>(tok_i32[i]);
     }
 
+    std::vector<float> full_logits;
+    const bool use_full_logits =
+        ctx.dev_ctx->fpga_engine->has_logits_dma() &&
+        result_output != nullptr &&
+        result_output->data != nullptr &&
+        result_output->type == GGML_TYPE_F32;
+    if (use_full_logits) {
+        full_logits.resize(ctx.dev_ctx->fpga_engine->spec().vocab_size, 0.0f);
+    }
+
     EngineStepResult final_step{};
     uint32_t offset = 0;
     while (offset < n_tokens) {
@@ -333,7 +343,9 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
         auto step = ctx.dev_ctx->fpga_engine->execute_tokens(
             base_pos + offset,
             std::span<const uint32_t>(tokens.data() + offset, chunk),
-            emit_logits);
+            emit_logits,
+            /*capture_metrics=*/false,
+            (emit_logits && use_full_logits) ? std::span<float>(full_logits) : std::span<float>{});
         if (!step) {
             std::fprintf(stderr, "penzai(fpga): execute_tokens failed at pos=%u: %s\n",
                          base_pos + offset, step.error().message.c_str());
@@ -344,17 +356,18 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
     }
     ctx.fpga_kv_pos = base_pos + n_tokens;
 
-    // Materialize greedy FP32 logits in result_output (-INFINITY everywhere, winning_logit at winner)
-    // so stock unpatched llama.cpp greedy sampling (--temp 0) picks the exact hardware token!
     if (result_output != nullptr && result_output->data != nullptr && result_output->type == GGML_TYPE_F32) {
         const uint32_t vocab = static_cast<uint32_t>(result_output->ne[0]);
         const uint32_t n_rows = static_cast<uint32_t>(std::max<int64_t>(1, result_output->ne[1]));
         auto* out_f32 = static_cast<float*>(result_output->data);
         const float neg_inf = -std::numeric_limits<float>::infinity();
         const size_t total = static_cast<size_t>(vocab) * n_rows;
+        const size_t last_row = static_cast<size_t>(n_rows - 1u) * vocab;
         std::fill(out_f32, out_f32 + total, neg_inf);
-        if (final_step.token < vocab) {
-            const size_t last_row = static_cast<size_t>(n_rows - 1u) * vocab;
+        if (use_full_logits) {
+            const size_t copy_n = std::min<size_t>(vocab, full_logits.size());
+            std::memcpy(out_f32 + last_row, full_logits.data(), copy_n * sizeof(float));
+        } else if (final_step.token < vocab) {
             out_f32[last_row + final_step.token] = final_step.logit;
         }
     }

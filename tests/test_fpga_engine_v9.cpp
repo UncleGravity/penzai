@@ -287,21 +287,40 @@ TEST(load_seal_and_execute_tokens_end_to_end) {
     // Verify all mailboxes drained cleanly!
     CHECK_EQ(st.status & ((1U << 7) | (1U << 9) | (1U << 18)), 0U);
 
-    // 2. Decode 1 token (emit_logits=true)
+    // 2. Decode 1 token (emit_logits=true, full FP32 logits DMA on v10!)
+    CHECK(eng.has_logits_dma());
+    CHECK_EQ(eng.hw_version(), 0x0001000AU);
     const uint32_t dec[1] = {14};
-    auto r1 = eng.execute_tokens(4, dec, /*emit_logits=*/true);
+    std::vector<float> logits(backing.spec.vocab_size, -99.0f);
+    auto r1 = eng.execute_tokens(4, dec, /*emit_logits=*/true, /*capture_metrics=*/false, logits);
     CHECK(r1.ok());
     if (r1) {
         CHECK_EQ(r1->token, 12345u);
         CHECK_NEAR(r1->logit, 14.5f, 1e-5f);
         CHECK_EQ(r1->committed_kv_len, 5u);
     }
+    // Verify v10 set CMD_SHAPE[17] and a 64B-aligned non-zero CMD_LOGITS_BASE!
+    const uint32_t last_shape = st.regs[engine_regs::off::CMD_SHAPE / 4];
+    CHECK((last_shape & (1U << 17u)) != 0U);
+    const uint64_t lbase =
+        static_cast<uint64_t>(st.regs[engine_regs::off::CMD_LOGITS_BASE_LO / 4]) |
+        (static_cast<uint64_t>(st.regs[engine_regs::off::CMD_LOGITS_BASE_HI / 4]) << 32u);
+    CHECK(lbase != 0ULL);
+    CHECK_EQ(lbase & 63ULL, 0ULL);
     CHECK_EQ(st.exec_count, 2u);
 
     // 3. Reject out-of-range KV position
     auto bad_pos = eng.execute_tokens(64, dec, true);
     CHECK(!bad_pos.ok());
     CHECK_EQ(bad_pos.error().code, ErrorCode::OutOfRange);
+
+    // 4. Backward compatibility with live v9 (0x00010009) bitstreams (no logits DMA)
+    MockEngineV9State st_v9;
+    st_v9.regs[engine_regs::off::VERSION / 4] = 0x00010009U;
+    FpgaEngineV9 eng_v9(std::make_unique<MockEngineV9Window>(&st_v9), make_mock_ddr_heap(8 * 1024 * 1024));
+    CHECK(eng_v9.check_identity().ok());
+    CHECK(!eng_v9.has_logits_dma());
+    CHECK_EQ(eng_v9.hw_version(), 0x00010009U);
 }
 
 TEST(fault_injection_bad_tag_runtime_error_and_seal_reject) {

@@ -145,8 +145,24 @@ module model_spec_store (
         (begin_head_dim == 8'd128) &&
         (begin_context_limit == 17'd65536) &&
         (begin_vocab_rows == `MODEL_BONSAI_VOCAB_ROWS);
+    wire begin_model_spec_custom =
+        (begin_model_spec_id == `MODEL_CUSTOM) &&
+        (begin_layer_count >= 6'd1) &&
+        (begin_layer_count <= `ENGINE_MAX_LAYERS) &&
+        (begin_hidden_blocks >= 8'd4) &&
+        (begin_hidden_blocks <= `ENGINE_MAX_HIDDEN_BLOCKS) &&
+        (begin_hidden_blocks[1:0] == 2'd0) &&
+        (begin_ffn_blocks >= 10'd4) &&
+        (begin_ffn_blocks <= `ENGINE_MAX_FFN_BLOCKS) &&
+        (begin_ffn_blocks[1:0] == 2'd0) &&
+        ((begin_q_heads == 6'd16) || (begin_q_heads == 6'd32)) &&
+        (begin_kv_heads == 4'd8) &&
+        (begin_head_dim == 8'd128) &&
+        (begin_context_limit >= 17'd1) &&
+        (begin_context_limit <= `ENGINE_MAX_CONTEXT) &&
+        (begin_vocab_rows >= 18'd1);
     wire begin_model_spec_ok = begin_model_spec_1_7b || begin_model_spec_4b ||
-                            begin_model_spec_8b;
+                            begin_model_spec_8b || begin_model_spec_custom;
 
     wire begin_shape_ok =
         (begin_model_spec_hash != 64'd0) &&

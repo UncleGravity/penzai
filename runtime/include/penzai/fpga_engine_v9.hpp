@@ -193,13 +193,18 @@ public:
         uint32_t kv_capacity_tokens = 4096);
 
     // Executes a 1..8 token step starting at `first_position` with a single MMIO doorbell kick.
+    // When running on engine v10+ (`has_logits_dma() == true`) and `out_logits` is non-empty,
+    // streams all `vocab_size` FP32 logits directly to DDR and copies them into `out_logits`.
     [[nodiscard]] Result<EngineStepResult> execute_tokens(
         uint32_t first_position,
         std::span<const uint32_t> token_ids,
         bool emit_logits = true,
-        bool capture_metrics = false);
+        bool capture_metrics = false,
+        std::span<float> out_logits = {});
 
     [[nodiscard]] uint32_t clk_hz() const noexcept { return clk_hz_; }
+    [[nodiscard]] uint32_t hw_version() const noexcept { return hw_version_; }
+    [[nodiscard]] bool has_logits_dma() const noexcept { return has_logits_dma_; }
     [[nodiscard]] bool is_sealed() const noexcept { return sealed_; }
     [[nodiscard]] const EngineModelSpec& spec() const noexcept { return spec_; }
     [[nodiscard]] uint64_t ddr_bytes_used() const noexcept { return ddr_bytes_used_; }
@@ -214,11 +219,15 @@ private:
     std::unique_ptr<RegWindow> win_;
     std::unique_ptr<DdrHeap> heap_;
     uint32_t clk_hz_ = 0;
+    uint32_t hw_version_ = 0;
+    bool has_logits_dma_ = false;
     bool sealed_ = false;
     EngineModelSpec spec_{};
     uint64_t model_hash_ = 0;
     uint64_t kv_base_ = 0;
     uint32_t kv_capacity_ = 0;
+    uint64_t logits_base_ = 0;
+    size_t logits_alloc_bytes_ = 0;
     uint32_t next_tag_ = 1;
     uint64_t ddr_bytes_used_ = 0;
     std::vector<uint64_t> owned_allocs_;

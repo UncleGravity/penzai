@@ -3,7 +3,7 @@
 # Unlisted bits in read-only registers read zero. CTRL command bits are W1P.
 
 0x000 ID                      ro 0xB05A4000 accelerator identifier
-0x004 VERSION                 ro 0x00010009 exact engine interface version
+0x004 VERSION                 ro 0x0001000A exact engine interface version
 0x008 LAYOUT_HASH_LO          ro 0x2FC14A79 low half of canonical v5 layout hash
 0x00C LAYOUT_HASH_HI          ro 0xC255C7A5 high half of canonical v5 layout hash
 0x010 CTRL                    wo 0x00000000 bits 0..5 model_spec-clear/begin/layer/seal/execute/run-clear; bits 6..11 ACK events; bit 12 program-write
@@ -44,11 +44,13 @@
 0x09C MODEL_SPEC_LAYER_DATA_HI   rw 0x00000000 staged descriptor data high
 
 0x0B0 CMD_KV_CAPACITY         rw 0x00000000 staged allocated KV capacity in tokens
+0x0B4 CMD_LOGITS_BASE_LO      rw 0x00000000 staged optional FP32 logits DDR base low (64B aligned)
+0x0B8 CMD_LOGITS_BASE_HI      rw 0x00000000 staged optional FP32 logits DDR base high
 0x0C0 CMD_TAG                 rw 0x00000000 staged EXEC tag
 0x0C4 CMD_MODEL_SPEC_ID          rw 0x00000001 staged EXEC model_spec ID
 0x0C8 CMD_MODEL_SPEC_HASH_LO     rw 0x2FC14A79 staged EXEC model_spec hash low
 0x0CC CMD_MODEL_SPEC_HASH_HI     rw 0xC255C7A5 staged EXEC model_spec hash high
-0x0D0 CMD_SHAPE               rw 0x00000101 token count bits 3:0, lane mask bits 15:8, emit-logits bit 16
+0x0D0 CMD_SHAPE               rw 0x00000101 token count bits 3:0, lane mask bits 15:8, emit-logits bit 16, emit-full-logits bit 17
 0x0D4 CMD_POSITION_BASE       rw 0x00000000 staged first token position
 0x0D8 CMD_KV_BASE_LO          rw 0x00000000 staged KV arena base low
 0x0DC CMD_KV_BASE_HI          rw 0x00000000 staged KV arena base high

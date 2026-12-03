@@ -49,6 +49,8 @@ inline constexpr uint32_t MODEL_SPEC_LAYER_WORD = 0x094U;
 inline constexpr uint32_t MODEL_SPEC_LAYER_DATA_LO = 0x098U;
 inline constexpr uint32_t MODEL_SPEC_LAYER_DATA_HI = 0x09CU;
 inline constexpr uint32_t CMD_KV_CAPACITY = 0x0B0U;
+inline constexpr uint32_t CMD_LOGITS_BASE_LO = 0x0B4U;
+inline constexpr uint32_t CMD_LOGITS_BASE_HI = 0x0B8U;
 inline constexpr uint32_t CMD_TAG = 0x0C0U;
 inline constexpr uint32_t CMD_MODEL_SPEC_ID = 0x0C4U;
 inline constexpr uint32_t CMD_MODEL_SPEC_HASH_LO = 0x0C8U;
@@ -94,7 +96,7 @@ inline constexpr uint32_t MODEL_PROGRAM_DATA = 0x198U;
 
 namespace rst {
 inline constexpr uint32_t ID = 0xB05A4000U;
-inline constexpr uint32_t VERSION = 0x00010009U;
+inline constexpr uint32_t VERSION = 0x0001000AU;
 inline constexpr uint32_t LAYOUT_HASH_LO = 0x2FC14A79U;
 inline constexpr uint32_t LAYOUT_HASH_HI = 0xC255C7A5U;
 inline constexpr uint32_t CTRL = 0x00000000U;
@@ -133,6 +135,8 @@ inline constexpr uint32_t MODEL_SPEC_LAYER_WORD = 0x00000000U;
 inline constexpr uint32_t MODEL_SPEC_LAYER_DATA_LO = 0x00000000U;
 inline constexpr uint32_t MODEL_SPEC_LAYER_DATA_HI = 0x00000000U;
 inline constexpr uint32_t CMD_KV_CAPACITY = 0x00000000U;
+inline constexpr uint32_t CMD_LOGITS_BASE_LO = 0x00000000U;
+inline constexpr uint32_t CMD_LOGITS_BASE_HI = 0x00000000U;
 inline constexpr uint32_t CMD_TAG = 0x00000000U;
 inline constexpr uint32_t CMD_MODEL_SPEC_ID = 0x00000001U;
 inline constexpr uint32_t CMD_MODEL_SPEC_HASH_LO = 0x2FC14A79U;

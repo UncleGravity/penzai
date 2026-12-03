@@ -11,15 +11,17 @@
 `define ENGINE_MAX_VOCAB_ROWS      160000
 `define ENGINE_MAX_PROGRAM_WORDS   512
 
-`define ENGINE_INTERFACE_VERSION   32'h0001_0009
+`define ENGINE_INTERFACE_VERSION   32'h0001_000A
 // First 64 bits of SHA-256 over the canonical v5 model-spec/memory/attention contract.
 `define MODEL_LAYOUT_HASH   64'hc255_c7a5_2fc1_4a79
 
 // Canonical model identities. A model_spec ID is inseparable from the complete
-// geometry tuple checked by model_spec_store.
+// geometry tuple checked by model_spec_store; IDs >= MODEL_CUSTOM validate
+// arbitrary Qwen3/Llama-compatible geometries against architectural bounds.
 `define MODEL_BONSAI_1_7B       32'd1
 `define MODEL_BONSAI_4B         32'd2
 `define MODEL_BONSAI_8B         32'd3
+`define MODEL_CUSTOM            32'd4
 `define MODEL_BONSAI_VOCAB_ROWS 18'd151669
 
 // One sealed layer record. Every address is a 64-byte-aligned device address.

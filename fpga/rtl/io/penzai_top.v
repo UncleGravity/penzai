@@ -334,6 +334,8 @@ module penzai_top #(
     reg [31:0] cmd_position_stage_q;
     reg [31:0] cmd_kv_base_lo_stage_q;
     reg [31:0] cmd_kv_base_hi_stage_q;
+    reg [31:0] cmd_logits_base_lo_stage_q;
+    reg [31:0] cmd_logits_base_hi_stage_q;
     reg [31:0] cmd_token_stage_q [0:7];
 
     // Frozen command records presented to the core.
@@ -371,6 +373,8 @@ module penzai_top #(
     reg [63:0] exec_kv_base_q;
     reg [16:0] exec_kv_capacity_q;
     reg exec_emit_logits_q;
+    reg exec_emit_full_logits_q;
+    reg [63:0] exec_logits_base_q;
 
     reg run_clear_q;
     reg [6:0] metrics_index_q;
@@ -526,11 +530,16 @@ module penzai_top #(
                       model_spec_layer_data_lo_stage_q});
     wire execute_stage_reserved_ok =
         (cmd_kv_capacity_stage_q[31:17] == 15'd0) &&
-        (cmd_shape_stage_q[31:17] == 15'd0) &&
+        (cmd_shape_stage_q[31:18] == 14'd0) &&
+        (!cmd_shape_stage_q[17] || cmd_shape_stage_q[16]) &&
         (cmd_shape_stage_q[7:4] == 4'd0) &&
         (cmd_position_stage_q[31:17] == 15'd0);
     wire execute_stage_address_ok =
-        address_fits({cmd_kv_base_hi_stage_q, cmd_kv_base_lo_stage_q});
+        address_fits({cmd_kv_base_hi_stage_q, cmd_kv_base_lo_stage_q}) &&
+        (!cmd_shape_stage_q[17] ||
+         (address_fits({cmd_logits_base_hi_stage_q, cmd_logits_base_lo_stage_q}) &&
+          ({cmd_logits_base_hi_stage_q, cmd_logits_base_lo_stage_q} != 64'd0) &&
+          (cmd_logits_base_lo_stage_q[5:0] == 6'd0)));
 
     wire core_commit_fire = core_commit_valid && core_commit_ready;
     wire core_error_fire = core_error_valid && core_error_ready;
@@ -673,6 +682,8 @@ module penzai_top #(
             cmd_position_stage_q <= ENGINE_REG_RST_CMD_POSITION_BASE;
             cmd_kv_base_lo_stage_q <= ENGINE_REG_RST_CMD_KV_BASE_LO;
             cmd_kv_base_hi_stage_q <= ENGINE_REG_RST_CMD_KV_BASE_HI;
+            cmd_logits_base_lo_stage_q <= ENGINE_REG_RST_CMD_LOGITS_BASE_LO;
+            cmd_logits_base_hi_stage_q <= ENGINE_REG_RST_CMD_LOGITS_BASE_HI;
             for (token_index = 0; token_index < 8;
                  token_index = token_index + 1)
                 cmd_token_stage_q[token_index] <= 32'd0;
@@ -711,6 +722,8 @@ module penzai_top #(
             exec_kv_base_q <= 64'd0;
             exec_kv_capacity_q <= 17'd0;
             exec_emit_logits_q <= 1'b0;
+            exec_emit_full_logits_q <= 1'b0;
+            exec_logits_base_q <= 64'd0;
 
             run_clear_q <= 1'b0;
             metrics_index_q <= 7'd0;
@@ -899,6 +912,12 @@ module penzai_top #(
                     ENGINE_REG_OFF_CMD_KV_CAPACITY:
                         cmd_kv_capacity_stage_q <= merge_wstrb(
                             cmd_kv_capacity_stage_q, wdata_q, wstrb_q);
+                    ENGINE_REG_OFF_CMD_LOGITS_BASE_LO:
+                        cmd_logits_base_lo_stage_q <= merge_wstrb(
+                            cmd_logits_base_lo_stage_q, wdata_q, wstrb_q);
+                    ENGINE_REG_OFF_CMD_LOGITS_BASE_HI:
+                        cmd_logits_base_hi_stage_q <= merge_wstrb(
+                            cmd_logits_base_hi_stage_q, wdata_q, wstrb_q);
                     ENGINE_REG_OFF_CMD_TAG:
                         cmd_tag_stage_q <= merge_wstrb(
                             cmd_tag_stage_q, wdata_q, wstrb_q);
@@ -1000,9 +1019,10 @@ module penzai_top #(
                 exec_kv_base_q <= {cmd_kv_base_hi_stage_q,
                                    cmd_kv_base_lo_stage_q};
                 exec_kv_capacity_q <= cmd_kv_capacity_stage_q[16:0];
-                // This enables FINAL_NORM + LM greedy result. Full-logit
-                // publication remains independently disabled below.
                 exec_emit_logits_q <= cmd_shape_stage_q[16];
+                exec_emit_full_logits_q <= cmd_shape_stage_q[17];
+                exec_logits_base_q <= {cmd_logits_base_hi_stage_q,
+                                       cmd_logits_base_lo_stage_q};
             end
 
             if (ctrl_write) begin
@@ -1206,6 +1226,10 @@ module penzai_top #(
                         rdata_q <= model_spec_layer_data_hi_stage_q;
                     ENGINE_REG_OFF_CMD_KV_CAPACITY:
                         rdata_q <= cmd_kv_capacity_stage_q;
+                    ENGINE_REG_OFF_CMD_LOGITS_BASE_LO:
+                        rdata_q <= cmd_logits_base_lo_stage_q;
+                    ENGINE_REG_OFF_CMD_LOGITS_BASE_HI:
+                        rdata_q <= cmd_logits_base_hi_stage_q;
                     ENGINE_REG_OFF_CMD_TAG: rdata_q <= cmd_tag_stage_q;
                     ENGINE_REG_OFF_CMD_MODEL_SPEC_ID:
                         rdata_q <= cmd_model_spec_id_stage_q;
@@ -1375,6 +1399,8 @@ module penzai_top #(
         .cmd_kv_base(exec_kv_base_q),
         .cmd_kv_capacity(exec_kv_capacity_q),
         .cmd_emit_logits(exec_emit_logits_q),
+        .cmd_emit_full_logits(exec_emit_full_logits_q),
+        .cmd_logits_base(exec_logits_base_q),
 
         .commit_valid(core_commit_valid),
         .commit_ready(core_commit_ready),

@@ -861,7 +861,7 @@ module engine_core_tb;
     initial begin
         repeat (4) @(negedge clk);
         rst_n = 1'b1;
-        if ((interface_version != 32'h0001_0009) ||
+        if ((interface_version != 32'h0001_000A) ||
             (layer_layout_hash != `MODEL_LAYOUT_HASH))
             $fatal(1, "interface identity mismatch");
 
@@ -1111,6 +1111,20 @@ module engine_core_tb;
         model_spec_begin_q_heads = 6'd32;
         begin_model_spec_only();
         clear_model_spec();
+
+        // MODEL_CUSTOM accepts arbitrary architecturally valid Qwen3 geometries (e.g. 0.6B: D=1024, F=3072, V=151936)
+        // and rejects non-128-aligned hidden dimensions.
+        model_spec_begin_id = `MODEL_CUSTOM;
+        model_spec_begin_layer_count = 6'd28;
+        model_spec_begin_hidden_blocks = 8'd32;
+        model_spec_begin_ffn_blocks = 10'd96;
+        model_spec_begin_q_heads = 6'd16;
+        model_spec_begin_vocab_rows = 18'd151936;
+        begin_model_spec_only();
+        clear_model_spec();
+        model_spec_begin_hidden_blocks = 8'd33;
+        expect_bad_model_spec_header();
+        model_spec_begin_vocab_rows = `MODEL_BONSAI_VOCAB_ROWS;
 
         model_spec_begin_id = `MODEL_BONSAI_1_7B;
         model_spec_begin_layer_count = 6'd28;

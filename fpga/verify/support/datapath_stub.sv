@@ -55,6 +55,8 @@ module engine_datapath #(
     input wire [63:0] cmd_kv_base,
     input wire [16:0] cmd_kv_capacity,
     input wire cmd_emit_logits,
+    input wire cmd_emit_full_logits,
+    input wire [63:0] cmd_logits_base,
     output reg commit_valid, input wire commit_ready,
     output reg [31:0] commit_tag,
     output reg [31:0] commit_model_spec_id,
@@ -139,7 +141,7 @@ module engine_datapath #(
     reg [31:0] program_last_data_q;
     reg [8:0] program_last_index_q;
 
-    assign interface_version = 32'h0001_0009;
+    assign interface_version = 32'h0001_000A;
     assign layer_layout_hash = 64'hc255_c7a5_2fc1_4a79;
     assign clear_done = !run_clear || (clear_cycles_q == 3'd4);
     assign model_spec_clear_ready = !busy && !model_spec_cfg_error_valid;

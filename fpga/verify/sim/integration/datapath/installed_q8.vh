@@ -304,7 +304,7 @@ task automatic installed_load(input integer layout);
             send_program_word(word_index,installed_recipes[layout*227+word_index]);
         end
         seal_model_spec();
-        if (interface_version != 32'h0001_0009) $fatal(1,"installed ABI version mismatch");
+        if (interface_version != 32'h0001_000A) $fatal(1,"installed ABI version mismatch");
     end
 endtask
 

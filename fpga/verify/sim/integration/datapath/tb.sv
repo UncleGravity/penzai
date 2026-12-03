@@ -70,6 +70,8 @@ module engine_datapath_tb;
     logic [63:0] cmd_kv_base = 64'h1000_0000;
     logic [16:0] cmd_kv_capacity = 17'd8;
     logic cmd_emit_logits = 1'b0;
+    logic cmd_emit_full_logits = 1'b0;
+    logic [63:0] cmd_logits_base = 64'd0;
 
     wire commit_valid;
     logic commit_ready = 1'b1;

@@ -216,7 +216,7 @@ module penzai_top_tb;
         read_reg(12'h000, value);
         assert(value == 32'hb05a_4000);
         read_reg(12'h004, value);
-        assert(value == 32'h0001_0009);
+        assert(value == 32'h0001_000A);
         read_reg(12'h008, value);
         assert(value == 32'h2fc1_4a79);
         read_reg(12'h00c, value);

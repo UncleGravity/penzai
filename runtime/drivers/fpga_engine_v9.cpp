@@ -326,6 +326,8 @@ void FpgaEngineV9::release_allocations() {
     owned_allocs_.clear();
     kv_base_ = 0;
     kv_capacity_ = 0;
+    logits_base_ = 0;
+    logits_alloc_bytes_ = 0;
     ddr_bytes_used_ = 0;
     sealed_ = false;
 }
@@ -344,6 +346,8 @@ Result<std::unique_ptr<FpgaEngineV9>> FpgaEngineV9::open_kr260(
 }
 
 Status FpgaEngineV9::check_identity() {
+    constexpr uint32_t kVersionV9 = 0x00010009U;
+    constexpr uint32_t kVersionV10 = 0x0001000AU;
     const uint32_t id = win_->read32(engine_regs::off::ID);
     const uint32_t ver = win_->read32(engine_regs::off::VERSION);
     const uint64_t layout = win_->read64(engine_regs::off::LAYOUT_HASH_LO, engine_regs::off::LAYOUT_HASH_HI);
@@ -353,13 +357,15 @@ Status FpgaEngineV9::check_identity() {
     const uint32_t masters = win_->read32(engine_regs::off::AXI_MASTERS);
     const uint32_t hz = win_->read32(engine_regs::off::CLK_HZ);
 
-    if (id != engine_regs::rst::ID || ver != engine_regs::rst::VERSION) {
-        return Error{ErrorCode::HardwareIdentity, "KR260 engine v9 ID/VERSION mismatch"};
+    if (id != engine_regs::rst::ID || (ver != kVersionV9 && ver != kVersionV10)) {
+        return Error{ErrorCode::HardwareIdentity, "KR260 engine v9/v10 ID/VERSION mismatch"};
     }
     if (layout != expected_layout || masters != engine_regs::rst::AXI_MASTERS || hz == 0U) {
-        return Error{ErrorCode::HardwareIdentity, "KR260 engine v9 layout/masters/clock invalid"};
+        return Error{ErrorCode::HardwareIdentity, "KR260 engine v9/v10 layout/masters/clock invalid"};
     }
     clk_hz_ = hz;
+    hw_version_ = ver;
+    has_logits_dma_ = (ver >= kVersionV10);
     return Ok{};
 }
 
@@ -560,6 +566,21 @@ Status FpgaEngineV9::load_and_seal(const EngineModelTensors& tensors, uint32_t k
     model_hash_ = mhash;
     kv_base_ = kv_addr;
     kv_capacity_ = kv_capacity_tokens;
+
+    if (has_logits_dma_) {
+        const size_t logits_bytes = (static_cast<size_t>(spec.vocab_size) + 3u) / 4u * 16u;
+        const size_t aligned_bytes = (logits_bytes + 63u) & ~size_t{63u};
+        const uint64_t laddr = heap_->alloc(aligned_bytes, 64);
+        if (laddr == 0ULL) {
+            release_allocations();
+            return Error{ErrorCode::OutOfMemory, "DDR heap OOM allocating logits buffer"};
+        }
+        owned_allocs_.push_back(laddr);
+        ddr_bytes_used_ += aligned_bytes;
+        logits_base_ = laddr;
+        logits_alloc_bytes_ = aligned_bytes;
+    }
+
     sealed_ = true;
     return Ok{};
 }
@@ -568,13 +589,18 @@ Result<EngineStepResult> FpgaEngineV9::execute_tokens(
     uint32_t first_position,
     std::span<const uint32_t> token_ids,
     bool emit_logits,
-    bool capture_metrics) {
+    bool capture_metrics,
+    std::span<float> out_logits) {
     if (!sealed_) return Error{ErrorCode::InvalidArgument, "FpgaEngineV9 model not sealed"};
     if (token_ids.empty() || token_ids.size() > 8) {
         return Error{ErrorCode::InvalidArgument, "FpgaEngineV9 requires 1..8 tokens per tile"};
     }
     if (first_position + token_ids.size() > kv_capacity_) {
         return Error{ErrorCode::OutOfRange, "token position exceeds allocated KV cache capacity"};
+    }
+    const bool want_full_logits = emit_logits && has_logits_dma_ && !out_logits.empty() && logits_base_ != 0ULL;
+    if (want_full_logits && out_logits.size() < spec_.vocab_size) {
+        return Error{ErrorCode::InvalidArgument, "out_logits span smaller than model vocab_size"};
     }
 
     // Wait for CMD_READY.
@@ -595,7 +621,10 @@ Result<EngineStepResult> FpgaEngineV9::execute_tokens(
     if (next_tag_ == 0U) next_tag_ = 1U;
     const uint32_t n_tok = static_cast<uint32_t>(token_ids.size());
     const uint32_t lane_mask = (1U << n_tok) - 1U;
-    const uint32_t shape = (n_tok & 0xFU) | ((lane_mask & 0xFFU) << 8u) | (emit_logits ? (1U << 16u) : 0U);
+    const uint32_t shape = (n_tok & 0xFU) |
+                           ((lane_mask & 0xFFU) << 8u) |
+                           (emit_logits ? (1U << 16u) : 0U) |
+                           (want_full_logits ? (1U << 17u) : 0U);
 
     win_->write32(engine_regs::off::CMD_TAG, tag);
     win_->write32(engine_regs::off::CMD_MODEL_SPEC_ID, spec_.spec_id);
@@ -604,6 +633,10 @@ Result<EngineStepResult> FpgaEngineV9::execute_tokens(
     win_->write32(engine_regs::off::CMD_POSITION_BASE, first_position);
     win_->write64(engine_regs::off::CMD_KV_BASE_LO, engine_regs::off::CMD_KV_BASE_HI, kv_base_);
     win_->write32(engine_regs::off::CMD_KV_CAPACITY, kv_capacity_);
+    if (has_logits_dma_) {
+        win_->write64(engine_regs::off::CMD_LOGITS_BASE_LO, engine_regs::off::CMD_LOGITS_BASE_HI,
+                      want_full_logits ? logits_base_ : 0ULL);
+    }
     for (uint32_t i = 0; i < 8u; ++i) {
         win_->write32(engine_regs::off::CMD_TOKEN0 + i * 4u, (i < n_tok) ? token_ids[i] : 0U);
     }
@@ -671,6 +704,12 @@ Result<EngineStepResult> FpgaEngineV9::execute_tokens(
             const uint32_t ack = kCtrlAckCommit | (emit_logits ? kCtrlAckResult : 0U) | kCtrlAckMetrics;
             win_->write32(engine_regs::off::CTRL, ack);
             PENZAI_TRY_STATUS(wait_mailboxes_empty());
+            if (want_full_logits) {
+                const size_t nbytes = static_cast<size_t>(spec_.vocab_size) * sizeof(float);
+                PENZAI_TRY_STATUS(heap_->read(
+                    logits_base_,
+                    std::span<uint8_t>(reinterpret_cast<uint8_t*>(out_logits.data()), nbytes)));
+            }
             return out;
         }
     }

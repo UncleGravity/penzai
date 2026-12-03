@@ -70,6 +70,8 @@ module engine_datapath #(
     input  wire [63:0]   cmd_kv_base,
     input  wire [16:0]   cmd_kv_capacity,
     input  wire          cmd_emit_logits,
+    input  wire          cmd_emit_full_logits,
+    input  wire [63:0]   cmd_logits_base,
 
     output wire          commit_valid,
     input  wire          commit_ready,
@@ -552,25 +554,52 @@ module engine_datapath #(
     // keeps response routing fixed while a service drains under backpressure.
     reg gemm_owner_q;
     reg flash_owner_q;
+    reg exec_emit_full_logits_q;
+    reg [63:0] exec_logits_base_q;
+    reg logits_dma_owner_q;
     wire projection_cmd_ready;
     wire projection_done_valid;
     wire projection_done_ready;
     wire projection_done_error;
     wire [7:0] projection_done_status;
+    wire logits_dma_start_ready;
+    wire logits_dma_busy;
+    wire logits_dma_done_valid;
+    wire logits_dma_done_ready;
+    wire logits_dma_done_error;
+    wire [7:0] logits_dma_done_status;
     wire attention_cmd_ready;
     wire attention_done_valid;
     wire attention_done_ready;
     wire attention_done_error;
     wire [7:0] attention_done_status;
 
-    assign gemm_req_ready = !gemm_owner_q && projection_cmd_ready;
+    wire lm_head_full_logits = (gemm_req_op == `PROJECTION_OP_LM_HEAD) &&
+                               exec_emit_full_logits_q;
+    assign gemm_req_ready = !gemm_owner_q && projection_cmd_ready &&
+                            (!lm_head_full_logits || logits_dma_start_ready);
+    wire logits_dma_launch = gemm_req_valid && gemm_req_ready &&
+                             lm_head_full_logits;
+    wire logits_dma_abort = logits_dma_owner_q && projection_done_valid &&
+                            projection_done_error;
+    wire logits_dma_retired = !logits_dma_owner_q || logits_dma_done_valid ||
+                              (logits_dma_abort && !kv_writer_busy);
     // A reader failure can finish the projection service while its sink is
     // still draining an accepted arena read. Keep routing responses to that
-    // owner until the sink is idle, before retiring or reusing its scratch.
-    assign gemm_done_valid = gemm_owner_q && projection_done_valid && !sink_busy;
-    assign gemm_done_error = projection_done_error;
-    assign gemm_done_status = projection_done_status;
-    assign projection_done_ready = gemm_owner_q && gemm_done_ready && !sink_busy;
+    // owner until the sink (and any optional logits DMA) is idle.
+    assign gemm_done_valid = gemm_owner_q && projection_done_valid &&
+                             !sink_busy && logits_dma_retired;
+    assign gemm_done_error = projection_done_error ||
+                             (logits_dma_owner_q && logits_dma_done_valid &&
+                              logits_dma_done_error);
+    assign gemm_done_status = projection_done_error ? projection_done_status :
+                              (logits_dma_owner_q && logits_dma_done_valid &&
+                               logits_dma_done_error) ? logits_dma_done_status :
+                              projection_done_status;
+    assign projection_done_ready = gemm_owner_q && gemm_done_ready &&
+                                   !sink_busy && logits_dma_retired;
+    assign logits_dma_done_ready = logits_dma_owner_q && gemm_done_valid &&
+                                   gemm_done_ready;
 
     assign flash_req_ready = !flash_owner_q && attention_cmd_ready;
     assign flash_done_valid = flash_owner_q && attention_done_valid;
@@ -582,11 +611,21 @@ module engine_datapath #(
         if (!rst_n || clear_owner_q) begin
             gemm_owner_q <= 1'b0;
             flash_owner_q <= 1'b0;
+            exec_emit_full_logits_q <= 1'b0;
+            exec_logits_base_q <= 64'd0;
+            logits_dma_owner_q <= 1'b0;
         end else begin
-            if (gemm_req_valid && gemm_req_ready)
+            if (cmd_valid && cmd_ready) begin
+                exec_emit_full_logits_q <= cmd_emit_logits && cmd_emit_full_logits;
+                exec_logits_base_q <= cmd_logits_base;
+            end
+            if (gemm_req_valid && gemm_req_ready) begin
                 gemm_owner_q <= 1'b1;
-            else if (gemm_done_valid && gemm_done_ready)
+                logits_dma_owner_q <= lm_head_full_logits;
+            end else if (gemm_done_valid && gemm_done_ready) begin
                 gemm_owner_q <= 1'b0;
+                logits_dma_owner_q <= 1'b0;
+            end
 
             if (flash_req_valid && flash_req_ready)
                 flash_owner_q <= 1'b1;
@@ -985,10 +1024,24 @@ module engine_datapath #(
     wire [31:0] projection_weight_beats;
     wire [31:0] projection_wave_issues;
 
+    wire proj_logits_valid;
+    wire proj_logits_ready;
+    wire [17:0] proj_logits_row;
+    wire [31:0] proj_logits_data;
+    wire proj_logits_last;
+    wire logits_dma_in_ready;
+
+    assign logits_valid = !logits_dma_owner_q && proj_logits_valid;
+    assign logits_row = proj_logits_row;
+    assign logits_data = proj_logits_data;
+    assign logits_last = proj_logits_last;
+    assign proj_logits_ready = logits_dma_owner_q ? logits_dma_in_ready : logits_ready;
+
      projection_service u_projection (
         .clk(clk), .rst_n(rst_n), .clear(clear_projection_q),
         .abort_run(1'b0),
-        .cmd_valid(gemm_req_valid && !gemm_owner_q),
+        .cmd_valid(gemm_req_valid && !gemm_owner_q &&
+                   (!lm_head_full_logits || logits_dma_start_ready)),
         .cmd_ready(projection_cmd_ready), .cmd_op(gemm_req_op),
         .cmd_token_count(gemm_req_token_count),
         .cmd_q8_source_base(gemm_req_q8_source_base),
@@ -1005,7 +1058,7 @@ module engine_datapath #(
         .cmd_epsilon(gemm_req_epsilon),
         .cmd_vocab_rows(gemm_req_vocab_rows),
         .cmd_weight_fmt(gemm_req_weight_fmt),
-        .cmd_emit_full_logits(EMIT_FULL_LOGITS != 0),
+        .cmd_emit_full_logits((EMIT_FULL_LOGITS != 0) || lm_head_full_logits),
         .read_cmd_valid(proj_read_cmd_valid),
         .read_cmd_ready(proj_read_cmd_ready),
         .read_cmd_base_addr(proj_read_cmd_base_addr),
@@ -1050,9 +1103,9 @@ module engine_datapath #(
         .sink_done_ready(sink_done_ready),
         .sink_done_error(sink_done_error),
         .sink_done_status(sink_done_status),
-        .logits_valid(logits_valid), .logits_ready(logits_ready),
-        .logits_row(logits_row), .logits_data(logits_data),
-        .logits_last(logits_last), .result_valid(result_valid),
+        .logits_valid(proj_logits_valid), .logits_ready(proj_logits_ready),
+        .logits_row(proj_logits_row), .logits_data(proj_logits_data),
+        .logits_last(proj_logits_last), .result_valid(result_valid),
         .result_ready(result_ready), .result_token(result_token),
         .result_logit(result_logit), .result_error(result_error),
         .result_status(result_status), .busy(projection_busy),
@@ -1094,6 +1147,62 @@ module engine_datapath #(
     wire [7:0] kv_writer_done_status;
     wire append_busy;
 
+    wire logits_wr_cmd_valid;
+    wire logits_wr_cmd_ready;
+    wire [63:0] logits_wr_cmd_addr;
+    wire [31:0] logits_wr_cmd_segment_beats;
+    wire [31:0] logits_wr_cmd_stride_bytes;
+    wire [16:0] logits_wr_cmd_repeats;
+    wire [127:0] logits_wr_data;
+    wire logits_wr_valid;
+    wire logits_wr_ready;
+    wire logits_wr_last;
+    wire logits_wr_error;
+    wire logits_wr_done_valid;
+    wire logits_wr_done_ready;
+
+    wire kv_writer_cmd_ready;
+    wire kv_writer_in_ready;
+    assign append_wr_cmd_ready = !logits_dma_owner_q && kv_writer_cmd_ready;
+    assign logits_wr_cmd_ready = logits_dma_owner_q && kv_writer_cmd_ready;
+    assign append_wr_ready = !logits_dma_owner_q && kv_writer_in_ready;
+    assign logits_wr_ready = logits_dma_owner_q && kv_writer_in_ready;
+    wire append_wr_done_valid = !logits_dma_owner_q && kv_writer_done_valid;
+    assign logits_wr_done_valid = logits_dma_owner_q && kv_writer_done_valid;
+    wire kv_writer_done_ready_mux = logits_dma_owner_q ?
+                                    logits_wr_done_ready : kv_writer_done_ready;
+
+     logits_dma_packer u_logits_dma (
+        .clk(clk), .rst_n(rst_n),
+        .clear(clear_kv_writer_q || (logits_dma_abort && !kv_writer_busy)),
+        .start_valid(logits_dma_launch),
+        .start_ready(logits_dma_start_ready),
+        .base_addr(exec_logits_base_q),
+        .vocab_rows(gemm_req_vocab_rows),
+        .in_valid(logits_dma_owner_q && proj_logits_valid),
+        .in_ready(logits_dma_in_ready),
+        .in_data(proj_logits_data),
+        .in_last(proj_logits_last),
+        .wr_cmd_valid(logits_wr_cmd_valid),
+        .wr_cmd_ready(logits_wr_cmd_ready),
+        .wr_cmd_addr(logits_wr_cmd_addr),
+        .wr_cmd_segment_beats(logits_wr_cmd_segment_beats),
+        .wr_cmd_stride_bytes(logits_wr_cmd_stride_bytes),
+        .wr_cmd_repeats(logits_wr_cmd_repeats),
+        .wr_data(logits_wr_data), .wr_valid(logits_wr_valid),
+        .wr_ready(logits_wr_ready), .wr_last(logits_wr_last),
+        .wr_error(logits_wr_error), .wr_busy(kv_writer_busy),
+        .wr_done_valid(logits_wr_done_valid),
+        .wr_done_ready(logits_wr_done_ready),
+        .wr_done_error(kv_writer_done_error),
+        .wr_done_status(kv_writer_done_status),
+        .busy(logits_dma_busy),
+        .done_valid(logits_dma_done_valid),
+        .done_ready(logits_dma_done_ready),
+        .done_error(logits_dma_done_error),
+        .done_status(logits_dma_done_status)
+    );
+
      kv_append8 u_append (
         .clk(clk), .rst_n(rst_n), .clear(clear_append_q),
         .abort_run(clear_append_q), .cmd_valid(append_cmd_valid),
@@ -1119,7 +1228,7 @@ module engine_datapath #(
         .wr_data(append_wr_data), .wr_valid(append_wr_valid),
         .wr_ready(append_wr_ready), .wr_last(append_wr_last),
         .wr_error(append_wr_error), .wr_busy(kv_writer_busy),
-        .wr_done_valid(kv_writer_done_valid),
+        .wr_done_valid(append_wr_done_valid),
         .wr_done_ready(kv_writer_done_ready),
         .wr_done_error(kv_writer_done_error),
         .wr_done_status(kv_writer_done_status), .busy(append_busy),
@@ -1129,15 +1238,20 @@ module engine_datapath #(
 
      axi_write128 #(.ADDR_W(ADDR_W)) u_kv_writer (
         .clk(clk), .rst_n(rst_n), .clear(clear_kv_writer_q),
-        .abort_run(clear_kv_writer_q), .cmd_valid(append_wr_cmd_valid),
-        .cmd_ready(append_wr_cmd_ready), .cmd_addr(append_wr_cmd_addr),
-        .cmd_segment_beats(append_wr_cmd_segment_beats),
-        .cmd_stride_bytes(append_wr_cmd_stride_bytes),
-        .cmd_repeats(append_wr_cmd_repeats), .in_data(append_wr_data),
-        .in_valid(append_wr_valid), .in_ready(append_wr_ready),
-        .in_last(append_wr_last), .in_error(append_wr_error),
+        .abort_run(clear_kv_writer_q || logits_dma_abort),
+        .cmd_valid(logits_dma_owner_q ? logits_wr_cmd_valid : append_wr_cmd_valid),
+        .cmd_ready(kv_writer_cmd_ready),
+        .cmd_addr(logits_dma_owner_q ? logits_wr_cmd_addr : append_wr_cmd_addr),
+        .cmd_segment_beats(logits_dma_owner_q ? logits_wr_cmd_segment_beats : append_wr_cmd_segment_beats),
+        .cmd_stride_bytes(logits_dma_owner_q ? logits_wr_cmd_stride_bytes : append_wr_cmd_stride_bytes),
+        .cmd_repeats(logits_dma_owner_q ? logits_wr_cmd_repeats : append_wr_cmd_repeats),
+        .in_data(logits_dma_owner_q ? logits_wr_data : append_wr_data),
+        .in_valid(logits_dma_owner_q ? logits_wr_valid : append_wr_valid),
+        .in_ready(kv_writer_in_ready),
+        .in_last(logits_dma_owner_q ? logits_wr_last : append_wr_last),
+        .in_error(logits_dma_owner_q ? logits_wr_error : append_wr_error),
         .busy(kv_writer_busy), .done_valid(kv_writer_done_valid),
-        .done_ready(kv_writer_done_ready),
+        .done_ready(kv_writer_done_ready_mux),
         .done_error(kv_writer_done_error),
         .done_status(kv_writer_done_status),
         .m_axi_awaddr(kv_axi_awaddr), .m_axi_awlen(kv_axi_awlen),
@@ -1684,10 +1798,10 @@ module engine_datapath #(
     // completion fail-closed.
     wire runtime_all_idle = !busy && !gemm_owner_q && !flash_owner_q &&
                             !vector_dispatch_busy && !embed_busy &&
-                            !projection_busy && !attention_busy &&
-                            !append_busy && !cluster_busy && !rope_busy &&
-                            !quad_busy && !hist_k_busy && !hist_v_busy &&
-                            !kv_writer_busy;
+                            !projection_busy && !logits_dma_busy &&
+                            !attention_busy && !append_busy && !cluster_busy &&
+                            !rope_busy && !quad_busy && !hist_k_busy &&
+                            !hist_v_busy && !kv_writer_busy;
     always @(posedge clk) begin
         if (!rst_n) begin
             runtime_quiescent_q <= 1'b0;
