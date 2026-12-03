@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Zero-patch ggml_backend_reg_t dynamic plugin for upstream llama.cpp v1.1.0+.
 // Exports ONLY `ggml_backend_init` and `ggml_backend_score` with C linkage and -fvisibility=hidden.
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -13,7 +17,7 @@
 #include "ggml.h"
 #include "ggml_buffer.hpp"
 #include "penzai/device.hpp"
-#include "penzai/fpga_lower.hpp"
+#include "penzai/fpga_engine_v9.hpp"
 #include "penzai/packing.hpp"
 #include "penzai/types.hpp"
 
@@ -73,7 +77,6 @@ bool map_ggml_weight_type(ggml_type t, WeightFormat& out_fmt, uint32_t& out_k_al
 struct PenzaiBackendContext {
     PenzaiDeviceContext* dev_ctx = nullptr;
     std::unique_ptr<AsicClient> asic_client;
-    std::unique_ptr<FpgaGraphLowerer> fpga_lowerer;
 };
 
 const char* penzai_backend_get_name(ggml_backend_t backend) {
@@ -95,9 +98,11 @@ void penzai_backend_free(ggml_backend_t backend) {
     delete backend;
 }
 
+// ==================== ASIC Co-Processor MUL_MAT Path ====================
+
 enum ggml_status run_asic_mul_mat(PenzaiBackendContext& ctx, ggml_tensor* dst) {
-    const ggml_tensor* src0 = dst->src[0];  // Weights [K, N_out] (ggml ne[0]=K, ne[1]=N_out)
-    const ggml_tensor* src1 = dst->src[1];  // Activations [K, M] (ggml ne[0]=K, ne[1]=M)
+    const ggml_tensor* src0 = dst->src[0];
+    const ggml_tensor* src1 = dst->src[1];
     if (src0 == nullptr || src1 == nullptr || src0->data == nullptr || src1->data == nullptr ||
         dst->data == nullptr) {
         return GGML_STATUS_FAILED;
@@ -116,7 +121,6 @@ enum ggml_status run_asic_mul_mat(PenzaiBackendContext& ctx, ggml_tensor* dst) {
         return GGML_STATUS_FAILED;
     }
 
-    // Look up or lazily repack GGUF weights once per tensor pointer.
     std::shared_ptr<PackedProjection> proj;
     {
         std::lock_guard<std::mutex> lk(ctx.dev_ctx->pack_cache_mu);
@@ -139,7 +143,6 @@ enum ggml_status run_asic_mul_mat(PenzaiBackendContext& ctx, ggml_tensor* dst) {
         ctx.dev_ctx->pack_cache[src0->data] = proj;
     }
 
-    // Quantize FP32 activations X[M, K] into K32 INT8 + FP16 scales.
     const auto* act_ptr = static_cast<const float*>(src1->data);
     auto qacts = quantize_activations_k32(std::span<const float>(act_ptr, static_cast<size_t>(m) * k_in), m, k_in);
     if (!qacts) {
@@ -157,42 +160,193 @@ enum ggml_status run_asic_mul_mat(PenzaiBackendContext& ctx, ggml_tensor* dst) {
     return GGML_STATUS_SUCCESS;
 }
 
-enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph) {
-    if (ctx.fpga_lowerer == nullptr || cgraph == nullptr) return GGML_STATUS_FAILED;
+// ==================== KR260 Resident FPGA Engine v9 Whole-Graph Path ====================
+
+bool seal_fpga_engine_from_cgraph(PenzaiDeviceContext& dev_ctx, ggml_cgraph* cgraph) {
+    // Capture any tensor pointers reachable from cgraph in case llama.cpp mmap'd or set them directly.
     const int n_nodes = ggml_graph_n_nodes(cgraph);
-    std::vector<GraphNodeDesc> nodes;
-    nodes.reserve(static_cast<size_t>(n_nodes));
-
     for (int i = 0; i < n_nodes; ++i) {
-        ggml_tensor* t = ggml_graph_node(cgraph, i);
-        if (t == nullptr) continue;
-        GraphNodeDesc d{};
-        d.op_code = static_cast<uint32_t>(t->op);
-        d.op_name = ggml_op_name(t->op);
-        d.tensor_name = ggml_get_name(t);
-        d.dst_ddr_addr = tensor_fpga_ddr_addr(t);
-        d.src0_ddr_addr = (t->src[0] != nullptr) ? tensor_fpga_ddr_addr(t->src[0]) : 0ULL;
-        d.src1_ddr_addr = (t->src[1] != nullptr) ? tensor_fpga_ddr_addr(t->src[1]) : 0ULL;
-        d.ne0 = static_cast<uint32_t>(t->ne[0]);
-        d.ne1 = static_cast<uint32_t>(t->ne[1]);
-        d.ne2 = static_cast<uint32_t>(t->ne[2]);
-        d.ne3 = static_cast<uint32_t>(t->ne[3]);
-        d.dtype = static_cast<uint32_t>(t->type);
-        d.resident_on_fpga = (d.dst_ddr_addr != 0ULL);
-        nodes.push_back(std::move(d));
+        ggml_tensor* node = ggml_graph_node(cgraph, i);
+        if (node == nullptr) continue;
+        dev_ctx.record_tensor(node);
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (node->src[s] != nullptr) dev_ctx.record_tensor(node->src[s]);
+        }
     }
 
-    auto plan = ctx.fpga_lowerer->compile_or_get(nodes);
-    if (!plan) {
-        std::fprintf(stderr, "penzai(fpga): %s\n", plan.error().message.c_str());
+    std::lock_guard<std::mutex> lk(dev_ctx.tensor_mu);
+    auto lookup = [&](const std::string& name) -> Result<std::span<const uint8_t>> {
+        auto it = dev_ctx.model_tensors.find(name);
+        if (it == dev_ctx.model_tensors.end() || it->second.data == nullptr) {
+            return Error{ErrorCode::InvalidArgument, "missing tensor for FPGA seal: " + name};
+        }
+        return std::span<const uint8_t>(static_cast<const uint8_t*>(it->second.data), it->second.nbytes);
+    };
+
+    auto emb_it = dev_ctx.model_tensors.find("token_embd.weight");
+    if (emb_it == dev_ctx.model_tensors.end()) {
+        std::fprintf(stderr, "penzai(fpga): token_embd.weight not found in model tensors\n");
+        return false;
+    }
+
+    EngineModelSpec spec = (emb_it->second.ne0 == 2560) ? EngineModelSpec::bonsai_4b()
+                                                        : EngineModelSpec::bonsai_1_7b();
+    const EngineWeightFormat fmt = (emb_it->second.type == static_cast<uint32_t>(GGML_TYPE_Q2_0))
+                                       ? EngineWeightFormat::Q2_0
+                                       : EngineWeightFormat::Q1_0;
+
+    EngineModelTensors mt{};
+    mt.spec = spec;
+    mt.format = fmt;
+    auto emb = lookup("token_embd.weight");
+    auto onorm = lookup("output_norm.weight");
+    if (!emb || !onorm) {
+        std::fprintf(stderr, "penzai(fpga): missing global tensors\n");
+        return false;
+    }
+    mt.embedding = *emb;
+    mt.lm_head = spec.tied_embeddings ? *emb : *lookup("output.weight");
+    mt.output_norm = *onorm;
+    mt.layers.resize(spec.layers);
+
+    for (uint16_t l = 0; l < spec.layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        auto wq = lookup(p + "attn_q.weight");
+        auto wk = lookup(p + "attn_k.weight");
+        auto wv = lookup(p + "attn_v.weight");
+        auto wo = lookup(p + "attn_output.weight");
+        auto wg = lookup(p + "ffn_gate.weight");
+        auto wu = lookup(p + "ffn_up.weight");
+        auto wd = lookup(p + "ffn_down.weight");
+        auto an = lookup(p + "attn_norm.weight");
+        auto qn = lookup(p + "attn_q_norm.weight");
+        auto kn = lookup(p + "attn_k_norm.weight");
+        auto fn = lookup(p + "ffn_norm.weight");
+        if (!wq || !wk || !wv || !wo || !wg || !wu || !wd || !an || !qn || !kn || !fn) {
+            std::fprintf(stderr, "penzai(fpga): missing layer %u tensors\n", l);
+            return false;
+        }
+        mt.layers[l] = {*wq, *wk, *wv, *wo, *wg, *wu, *wd, *an, *qn, *kn, *fn};
+    }
+
+    uint32_t kv_cap = 4096u;
+    if (const char* env_kv = std::getenv("PENZAI_KV_CAPACITY"); env_kv != nullptr && env_kv[0] != '\0') {
+        kv_cap = static_cast<uint32_t>(std::strtoul(env_kv, nullptr, 0));
+    }
+
+    if (auto st = dev_ctx.fpga_engine->load_and_seal(mt, kv_cap); !st) {
+        std::fprintf(stderr, "penzai(fpga): load_and_seal failed: %s\n", st.error().message.c_str());
+        return false;
+    }
+    std::fprintf(stderr, "penzai(fpga): sealed engine v9 (%.2f MHz, %.1f MiB DDR, kv=%u)\n",
+                 static_cast<double>(dev_ctx.fpga_engine->clk_hz()) / 1e6,
+                 static_cast<double>(dev_ctx.fpga_engine->ddr_bytes_used()) / (1024.0 * 1024.0),
+                 kv_cap);
+    return true;
+}
+
+const ggml_tensor* find_tensor_by_name(ggml_cgraph* cgraph, const char* wanted) noexcept {
+    if (const ggml_tensor* t = ggml_graph_get_tensor(cgraph, wanted); t != nullptr) {
+        return t;
+    }
+    const int n_nodes = ggml_graph_n_nodes(cgraph);
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* node = ggml_graph_node(cgraph, i);
+        if (node == nullptr) continue;
+        if (std::string_view(ggml_get_name(node)) == wanted) return node;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (node->src[s] != nullptr && std::string_view(ggml_get_name(node->src[s])) == wanted) {
+                return node->src[s];
+            }
+        }
+    }
+    return nullptr;
+}
+
+enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph) {
+    if (ctx.dev_ctx == nullptr || ctx.dev_ctx->fpga_engine == nullptr || cgraph == nullptr) {
+        return GGML_STATUS_FAILED;
+    }
+    if (!ctx.dev_ctx->fpga_engine->is_sealed()) {
+        if (!seal_fpga_engine_from_cgraph(*ctx.dev_ctx, cgraph)) {
+            return GGML_STATUS_FAILED;
+        }
+    }
+
+    const ggml_tensor* inp_tokens = find_tensor_by_name(cgraph, "inp_tokens");
+    const ggml_tensor* inp_pos = find_tensor_by_name(cgraph, "inp_pos");
+    ggml_tensor* result_output = const_cast<ggml_tensor*>(find_tensor_by_name(cgraph, "result_output"));
+
+    // Fallback: locate the final F32 output node with ne[0] == vocab_size if not named "result_output".
+    if (result_output == nullptr) {
+        const int n_nodes = ggml_graph_n_nodes(cgraph);
+        for (int i = n_nodes - 1; i >= 0; --i) {
+            ggml_tensor* n = ggml_graph_node(cgraph, i);
+            if (n != nullptr && n->type == GGML_TYPE_F32 &&
+                static_cast<uint32_t>(n->ne[0]) == ctx.dev_ctx->fpga_engine->spec().vocab_size) {
+                result_output = n;
+                break;
+            }
+        }
+    }
+
+    if (inp_tokens == nullptr || inp_tokens->data == nullptr || inp_pos == nullptr || inp_pos->data == nullptr) {
+        std::fprintf(stderr, "penzai(fpga): fail-closed — inp_tokens/inp_pos missing from cgraph\n");
         return GGML_STATUS_FAILED;
     }
 
-    const uint32_t tok_ids[1] = {0u};
-    auto comp = ctx.fpga_lowerer->run(**plan, /*position=*/0u, tok_ids);
-    if (!comp) {
-        std::fprintf(stderr, "penzai(fpga): execute_plan failed: %s\n", comp.error().message.c_str());
+    const uint32_t n_tokens = static_cast<uint32_t>(inp_tokens->ne[0]);
+    const auto* tok_i32 = static_cast<const int32_t*>(inp_tokens->data);
+    const auto* pos_i32 = static_cast<const int32_t*>(inp_pos->data);
+    if (n_tokens == 0 || pos_i32[0] < 0) {
         return GGML_STATUS_FAILED;
+    }
+
+    const uint32_t base_pos = static_cast<uint32_t>(pos_i32[0]);
+    if (base_pos == 0u) {
+        if (auto st = ctx.dev_ctx->fpga_engine->clear_run(); !st) {
+            std::fprintf(stderr, "penzai(fpga): clear_run failed: %s\n", st.error().message.c_str());
+            return GGML_STATUS_FAILED;
+        }
+    }
+
+    std::vector<uint32_t> tokens(n_tokens);
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        tokens[i] = static_cast<uint32_t>(tok_i32[i]);
+    }
+
+    EngineStepResult final_step{};
+    uint32_t offset = 0;
+    while (offset < n_tokens) {
+        const uint32_t chunk = std::min<uint32_t>(8u, n_tokens - offset);
+        const bool is_last = (offset + chunk == n_tokens);
+        const bool emit_logits = is_last && (result_output != nullptr);
+        auto step = ctx.dev_ctx->fpga_engine->execute_tokens(
+            base_pos + offset,
+            std::span<const uint32_t>(tokens.data() + offset, chunk),
+            emit_logits);
+        if (!step) {
+            std::fprintf(stderr, "penzai(fpga): execute_tokens failed at pos=%u: %s\n",
+                         base_pos + offset, step.error().message.c_str());
+            return GGML_STATUS_FAILED;
+        }
+        if (is_last) final_step = *step;
+        offset += chunk;
+    }
+
+    // Materialize greedy FP32 logits in result_output (-INFINITY everywhere, winning_logit at winner)
+    // so stock unpatched llama.cpp greedy sampling (--temp 0) picks the exact hardware token!
+    if (result_output != nullptr && result_output->data != nullptr && result_output->type == GGML_TYPE_F32) {
+        const uint32_t vocab = static_cast<uint32_t>(result_output->ne[0]);
+        const uint32_t n_rows = static_cast<uint32_t>(std::max<int64_t>(1, result_output->ne[1]));
+        auto* out_f32 = static_cast<float*>(result_output->data);
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        const size_t total = static_cast<size_t>(vocab) * n_rows;
+        std::fill(out_f32, out_f32 + total, neg_inf);
+        if (final_step.token < vocab) {
+            const size_t last_row = static_cast<size_t>(n_rows - 1u) * vocab;
+            out_f32[last_row + final_step.token] = final_step.logit;
+        }
     }
     return GGML_STATUS_SUCCESS;
 }
@@ -236,7 +390,7 @@ const char* penzai_dev_get_description(ggml_backend_dev_t dev) {
         case BackendMode::CpuRef: return "Penzai GF180 Profile-2 Rev 2 (CPU Reference Emulator)";
         case BackendMode::AsicSim: return "Penzai GF180 Profile-2 Rev 2 (Verilator RTL Co-Sim)";
         case BackendMode::AsicKr260: return "Penzai GF180 Profile-2 Rev 2 (KR260 ASIC Bridge)";
-        case BackendMode::FpgaPlan: return "Penzai KR260 Resident Command-Plan FPGA Accelerator";
+        case BackendMode::FpgaPlan: return "Penzai KR260 Resident Engine v9 FPGA Accelerator";
     }
     return "Penzai Accelerator";
 }
@@ -244,8 +398,8 @@ const char* penzai_dev_get_description(ggml_backend_dev_t dev) {
 void penzai_dev_get_memory(ggml_backend_dev_t dev, size_t* free_bytes, size_t* total_bytes) {
     auto* ctx = static_cast<PenzaiDeviceContext*>(dev->context);
     if (ctx != nullptr && ctx->mode == BackendMode::FpgaPlan) {
-        *free_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-        *total_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        *free_bytes = 1500ULL * 1024ULL * 1024ULL;
+        *total_bytes = 1500ULL * 1024ULL * 1024ULL;
     } else {
         *free_bytes = 512ULL * 1024ULL * 1024ULL;
         *total_bytes = 512ULL * 1024ULL * 1024ULL;
@@ -255,9 +409,9 @@ void penzai_dev_get_memory(ggml_backend_dev_t dev, size_t* free_bytes, size_t* t
 enum ggml_backend_dev_type penzai_dev_get_type(ggml_backend_dev_t dev) {
     auto* ctx = static_cast<PenzaiDeviceContext*>(dev->context);
     if (ctx != nullptr && ctx->mode == BackendMode::FpgaPlan) {
-        return GGML_BACKEND_DEVICE_TYPE_GPU;  // Whole-graph offload target
+        return GGML_BACKEND_DEVICE_TYPE_GPU;
     }
-    return GGML_BACKEND_DEVICE_TYPE_ACCEL;  // Co-processor claiming MUL_MAT
+    return GGML_BACKEND_DEVICE_TYPE_ACCEL;
 }
 
 void penzai_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* props) {
@@ -281,17 +435,15 @@ ggml_backend_t penzai_dev_init_backend(ggml_backend_dev_t dev, const char*) {
     bctx->dev_ctx = dev_ctx;
 
     if (dev_ctx->mode == BackendMode::FpgaPlan) {
-        if (dev_ctx->fpga_device == nullptr) {
-            auto fpga = open_kr260_fpga_device(dev_ctx->mmio_base != 0ULL ? dev_ctx->mmio_base : 0xA0000000ULL);
-            if (!fpga) {
-                std::fprintf(stderr, "penzai(fpga): open_kr260_fpga_device failed: %s\n",
-                             fpga.error().message.c_str());
+        if (dev_ctx->fpga_engine == nullptr) {
+            auto eng = FpgaEngineV9::open_kr260(dev_ctx->mmio_base != 0ULL ? dev_ctx->mmio_base : 0xA0000000ULL);
+            if (!eng) {
+                std::fprintf(stderr, "penzai(fpga): open_kr260 failed: %s\n", eng.error().message.c_str());
                 delete bctx;
                 return nullptr;
             }
-            dev_ctx->fpga_device = std::move(*fpga);
+            dev_ctx->fpga_engine = std::move(*eng);
         }
-        bctx->fpga_lowerer = std::make_unique<FpgaGraphLowerer>(*dev_ctx->fpga_device, /*fail_closed=*/true);
     } else {
         std::unique_ptr<WireTransport> tr;
         if (dev_ctx->mode == BackendMode::CpuRef) {
@@ -344,33 +496,11 @@ bool penzai_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
     if (ctx == nullptr || op == nullptr) return false;
 
     if (ctx->mode == BackendMode::FpgaPlan) {
-        switch (op->op) {
-            case GGML_OP_NONE:
-            case GGML_OP_DUP:
-            case GGML_OP_ADD:
-            case GGML_OP_MUL:
-            case GGML_OP_RMS_NORM:
-            case GGML_OP_MUL_MAT:
-            case GGML_OP_CPY:
-            case GGML_OP_CONT:
-            case GGML_OP_RESHAPE:
-            case GGML_OP_VIEW:
-            case GGML_OP_PERMUTE:
-            case GGML_OP_TRANSPOSE:
-            case GGML_OP_GET_ROWS:
-            case GGML_OP_SET_ROWS:
-            case GGML_OP_SOFT_MAX:
-            case GGML_OP_ROPE:
-            case GGML_OP_FLASH_ATTN_EXT:
-            case GGML_OP_UNARY:
-            case GGML_OP_GLU:
-                return true;
-            default:
-                return false;
-        }
+        // Claim the entire Qwen3/Bonsai transformer graph so ggml_backend_sched
+        // hands one unsplit cgraph to run_fpga_cgraph().
+        return true;
     }
 
-    // ASIC modes: claim 2D GGML_OP_MUL_MAT for Q1_0 / Q2_0 / Q4_0 / Q8_0 weights -> F32 output.
     if (op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32) return false;
     const ggml_tensor* src0 = op->src[0];
     const ggml_tensor* src1 = op->src[1];
@@ -388,11 +518,7 @@ bool penzai_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
 
 bool penzai_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     if (buft == get_penzai_buffer_type(dev)) return true;
-    auto* ctx = static_cast<PenzaiDeviceContext*>(dev->context);
-    if (ctx != nullptr && ctx->mode != BackendMode::FpgaPlan) {
-        return ggml_backend_buft_is_host(buft);
-    }
-    return false;
+    return ggml_backend_buft_is_host(buft);
 }
 
 bool penzai_dev_offload_op(ggml_backend_dev_t dev, const ggml_tensor* op) {

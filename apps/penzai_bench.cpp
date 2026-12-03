@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "penzai/device.hpp"
+#include "penzai/fpga_engine_v9.hpp"
 #include "penzai/packing.hpp"
 #include "penzai/types.hpp"
 
@@ -21,8 +22,9 @@ namespace {
 
 void print_usage(const char* argv0) {
     std::fprintf(stderr,
-                 "Usage: %s [--backend cpu-ref|asic-sim|asic] [--mmio 0xA0010000] "
-                 "[--format q1|q2|sherry|q4|q8] [--m 4] [--n 128] [--k 512]\n",
+                 "Usage: %s [--backend cpu-ref|asic-sim|asic|fpga] [--mmio 0xA0010000] "
+                 "[--format q1|q2|sherry|q4|q8] [--m 4] [--n 128] [--k 512] "
+                 "[--model <path.gguf>] [--tokens 64] [--prefill 8] [--kv 4096]\n",
                  argv0);
 }
 
@@ -60,13 +62,123 @@ const char* format_name(WeightFormat fmt) {
 
 }  // namespace
 
+int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t decode_tokens,
+                   uint32_t prefill_tokens, uint32_t kv_cap, std::string_view fmt_str) {
+    if (model_path.empty()) {
+        std::fprintf(stderr, "ERROR: --backend fpga requires --model <path.gguf>\n");
+        return 2;
+    }
+    const auto t_load0 = std::chrono::steady_clock::now();
+    auto gguf = GgufFile::load(model_path);
+    if (!gguf) {
+        std::fprintf(stderr, "ERROR: GGUF load failed: %s\n", gguf.error().message.c_str());
+        return 1;
+    }
+    const auto* emb = gguf->find_tensor("token_embd.weight");
+    const EngineWeightFormat wfmt = (fmt_str == "q2" || fmt_str == "q2_0" || (emb != nullptr && emb->type == 42u))
+                                        ? EngineWeightFormat::Q2_0
+                                        : EngineWeightFormat::Q1_0;
+    const auto spec = EngineModelSpec::bonsai_1_7b();
+    auto model = gguf->bind_bonsai_model(spec, wfmt);
+    if (!model) {
+        std::fprintf(stderr, "ERROR: bind_bonsai_model failed: %s\n", model.error().message.c_str());
+        return 1;
+    }
+
+    auto eng = FpgaEngineV9::open_kr260(mmio_base == 0xA0010000ULL ? 0xA0000000ULL : mmio_base);
+    if (!eng) {
+        std::fprintf(stderr, "ERROR: open_kr260 failed: %s\n", eng.error().message.c_str());
+        return 1;
+    }
+    if (auto st = (*eng)->load_and_seal(*model, kv_cap); !st) {
+        std::fprintf(stderr, "ERROR: load_and_seal failed: %s\n", st.error().message.c_str());
+        return 1;
+    }
+    const auto t_load1 = std::chrono::steady_clock::now();
+    const double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
+    const double clk_mhz = static_cast<double>((*eng)->clk_hz()) / 1e6;
+    std::printf("Penzai FPGA v9  clk=%.2f MHz  fmt=%s  ddr_used=%.1f MiB  load+seal=%.2f s\n",
+                clk_mhz, wfmt == EngineWeightFormat::Q1_0 ? "Q1_0" : "Q2_0",
+                static_cast<double>((*eng)->ddr_bytes_used()) / (1024.0 * 1024.0), load_s);
+
+    // 1. Prefill prompt tokens (up to 8 tokens per MMIO kick).
+    // Default prompt tokens for Qwen3/Bonsai ("Hello"): [9707, ...]
+    std::vector<uint32_t> prompt(std::max<uint32_t>(1u, prefill_tokens), 9707u);
+    for (size_t i = 1; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>(220u + i);
+
+    uint32_t pos = 0;
+    uint32_t next_tok = 9707u;
+    uint64_t prefill_cycles = 0;
+    const auto tp0 = std::chrono::steady_clock::now();
+    while (pos < prompt.size()) {
+        const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(8u, prompt.size() - pos));
+        const bool last = (pos + chunk == prompt.size());
+        auto res = (*eng)->execute_tokens(pos, std::span<const uint32_t>(prompt.data() + pos, chunk), last);
+        if (!res) {
+            std::fprintf(stderr, "ERROR: prefill failed at pos=%u: %s\n", pos, res.error().message.c_str());
+            return 1;
+        }
+        prefill_cycles += res->cycles;
+        if (last) next_tok = res->token;
+        pos += chunk;
+    }
+    const auto tp1 = std::chrono::steady_clock::now();
+    const double prefill_s = std::chrono::duration<double>(tp1 - tp0).count();
+    const double prefill_hw_s = static_cast<double>(prefill_cycles) / static_cast<double>((*eng)->clk_hz());
+    std::printf("Prefill (%u tok)  wall=%.2f ms (%.2f tok/s)  hw=%.2f ms (%.2f tok/s)  first_tok=%u\n",
+                static_cast<uint32_t>(prompt.size()),
+                prefill_s * 1e3, static_cast<double>(prompt.size()) / prefill_s,
+                prefill_hw_s * 1e3, static_cast<double>(prompt.size()) / prefill_hw_s,
+                next_tok);
+
+    // 2. Autoregressive decode benchmark (1 token per MMIO doorbell kick).
+    std::vector<uint32_t> generated;
+    generated.reserve(decode_tokens);
+    generated.push_back(next_tok);
+    uint64_t decode_cycles = 0;
+    const auto td0 = std::chrono::steady_clock::now();
+    for (uint32_t step = 0; step < decode_tokens; ++step) {
+        const uint32_t tok_arr[1] = {next_tok};
+        auto res = (*eng)->execute_tokens(pos, tok_arr, /*emit_logits=*/true);
+        if (!res) {
+            std::fprintf(stderr, "ERROR: decode failed at step=%u pos=%u: %s\n",
+                         step, pos, res.error().message.c_str());
+            return 1;
+        }
+        decode_cycles += res->cycles;
+        next_tok = res->token;
+        generated.push_back(next_tok);
+        ++pos;
+    }
+    const auto td1 = std::chrono::steady_clock::now();
+    const double decode_s = std::chrono::duration<double>(td1 - td0).count();
+    const double decode_hw_s = static_cast<double>(decode_cycles) / static_cast<double>((*eng)->clk_hz());
+    const double avg_cyc = static_cast<double>(decode_cycles) / static_cast<double>(decode_tokens);
+
+    std::printf("Decode  (%u tok)  wall=%.2f ms (%.2f tok/s)  hw=%.2f ms (%.2f tok/s)  avg=%.0f cyc/tok (%.2f ms/tok)\n",
+                decode_tokens,
+                decode_s * 1e3, static_cast<double>(decode_tokens) / decode_s,
+                decode_hw_s * 1e3, static_cast<double>(decode_tokens) / decode_hw_s,
+                avg_cyc, (decode_s * 1e3) / static_cast<double>(decode_tokens));
+    std::printf("Generated token IDs:");
+    for (size_t i = 0; i < std::min<size_t>(generated.size(), 24u); ++i) {
+        std::printf(" %u", generated[i]);
+    }
+    std::printf("\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     std::string backend = "asic-sim";
     std::string fmt_str = "q4";
+    std::string model_path;
     uint64_t mmio_base = 0xA0010000ULL;
     uint32_t m = 4;
     uint32_t n = 128;
     uint32_t k = 512;
+    uint32_t decode_tokens = 64;
+    uint32_t prefill_tokens = 8;
+    uint32_t kv_cap = 4096;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -79,6 +191,14 @@ int main(int argc, char** argv) {
             fmt_str = argv[++i];
         } else if (arg == "--mmio" && i + 1 < argc) {
             mmio_base = std::strtoull(argv[++i], nullptr, 0);
+        } else if (arg == "--model" && i + 1 < argc) {
+            model_path = argv[++i];
+        } else if (arg == "--tokens" && i + 1 < argc) {
+            decode_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (arg == "--prefill" && i + 1 < argc) {
+            prefill_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (arg == "--kv" && i + 1 < argc) {
+            kv_cap = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         } else if (arg == "--m" && i + 1 < argc) {
             m = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         } else if (arg == "--n" && i + 1 < argc) {
@@ -89,6 +209,10 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 2;
         }
+    }
+
+    if (backend == "fpga") {
+        return run_fpga_bench(model_path, mmio_base, decode_tokens, prefill_tokens, kv_cap, fmt_str);
     }
 
     std::unique_ptr<WireTransport> tr;

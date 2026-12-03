@@ -109,6 +109,7 @@ set(PENZAI_RUNTIME_SOURCES
     runtime/drivers/cpu_ref.cpp
     runtime/drivers/xrt_mmio.cpp
     runtime/drivers/fpga_plan.cpp
+    runtime/drivers/fpga_engine_v9.cpp
     runtime/drivers/asic_kr260.cpp
     runtime/drivers/asic_verilator.cpp
 )
@@ -165,7 +166,7 @@ if(PENZAI_WITH_GGML AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/ggml/ggml_pe
         else()
             target_link_options(ggml-penzai PRIVATE
                 "-Wl,-rpath,$ORIGIN"
-                "-Wl,--exclude-libs,ALL"
+                "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/runtime/ggml/exports.map"
             )
         endif()
     elseif(APPLE)

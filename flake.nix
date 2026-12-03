@@ -129,33 +129,11 @@
 
           deploy-kr260 = pkgs.writeShellApplication {
             name = "deploy-kr260";
-            runtimeInputs = [ pkgs.openssh pkgs.rsync ];
+            runtimeInputs = [ pkgs.cmake pkgs.ninja pkgs.openssh pkgs.rsync ];
             text = ''
               set -euo pipefail
-              BOARD="''${BOARD:-ubuntu@kria}"
-              REMOTE_DIR="''${PENZAI_REMOTE_DIR:-/opt/penzai}"
-              SSH_ARGS=(-o BatchMode=yes -o ConnectTimeout=10)
-              if [ -n "''${PENZAI_SSH_IDENTITY:-}" ]; then
-                SSH_ARGS+=(-o IdentityAgent=none -o IdentitiesOnly=yes -i "$PENZAI_SSH_IDENTITY")
-              fi
-              echo "== syncing Penzai v2 C++20 sources -> $BOARD:$REMOTE_DIR/src =="
-              ssh "''${SSH_ARGS[@]}" "$BOARD" "sudo mkdir -p '$REMOTE_DIR/src' '$REMOTE_DIR/models' && sudo chown -R \$(id -un):\$(id -gn) '$REMOTE_DIR'"
-              rsync -avz --delete -e "ssh ''${SSH_ARGS[*]}" \
-                CMakeLists.txt runtime apps tests \
-                "$BOARD:$REMOTE_DIR/src/"
-              echo "== building Penzai v2 on $BOARD (parallel Ninja) =="
-              ssh "''${SSH_ARGS[@]}" "$BOARD" "
-                set -euo pipefail
-                cd '$REMOTE_DIR/src'
-                EXTRA_FLAGS=()
-                if [ -d '$REMOTE_DIR/llama.cpp' ]; then
-                  EXTRA_FLAGS+=(-DPENZAI_WITH_GGML=ON -DPENZAI_LLAMA_SRC_DIR='$REMOTE_DIR/llama.cpp' -DPENZAI_GGML_LIB_DIR='$REMOTE_DIR/llama.cpp/build/bin')
-                fi
-                cmake -B '$REMOTE_DIR/build' -G Ninja -DCMAKE_BUILD_TYPE=Release -DPENZAI_SANITIZERS=OFF -DPENZAI_WITH_VERILATOR=OFF \"''${EXTRA_FLAGS[@]}\"
-                cmake --build '$REMOTE_DIR/build' -j
-                ctest --test-dir '$REMOTE_DIR/build' --output-on-failure -j
-              "
-              echo "== deployed Penzai v2 to $BOARD:$REMOTE_DIR/build =="
+              export LLAMA_CPP_SRC="${llama-cpp-src}"
+              exec ./scripts/build-kr260.sh --deploy "$@"
             '';
           };
 
@@ -164,7 +142,7 @@
             runtimeInputs = [ pkgs.openssh pkgs.rsync ];
             text = ''
               set -euo pipefail
-              BOARD="''${BOARD:-ubuntu@kria}"
+              BOARD="''${BOARD:-ubuntu@192.168.1.50}"
               REMOTE_DIR="''${PENZAI_REMOTE_DIR:-/opt/penzai/models}"
               SRC="''${1:-./models}"
               echo "== syncing $SRC -> $BOARD:$REMOTE_DIR =="
@@ -177,15 +155,15 @@
             runtimeInputs = [ pkgs.openssh ];
             text = ''
               set -euo pipefail
-              BOARD="''${BOARD:-ubuntu@kria}"
+              BOARD="''${BOARD:-ubuntu@192.168.1.50}"
               REMOTE_DIR="''${PENZAI_REMOTE_DIR:-/opt/penzai}"
               PORT="''${PENZAI_PORT:-8080}"
               BACKEND="''${PENZAI_BACKEND:-fpga}"
               echo "== forwarding http://127.0.0.1:$PORT -> $BOARD (PENZAI_BACKEND=$BACKEND) =="
               exec ssh -o ServerAliveInterval=15 -L "127.0.0.1:$PORT:127.0.0.1:$PORT" "$BOARD" \
-                "sudo PENZAI_BACKEND='$BACKEND' GGML_BACKEND_PATH='$REMOTE_DIR/build/libggml-penzai.so' \
-                 LD_LIBRARY_PATH='$REMOTE_DIR/llama.cpp/build/bin:$REMOTE_DIR/build' \
-                 '$REMOTE_DIR/llama.cpp/build/bin/llama-server' --host 127.0.0.1 --port '$PORT' $*"
+                "sudo PENZAI_BACKEND='$BACKEND' GGML_BACKEND_PATH='$REMOTE_DIR/bin/libggml-penzai.so' \
+                 '$REMOTE_DIR/bin/llama-server' --device PenzaiFPGA0 -ngl 999 --temp 0 --no-warmup \
+                 --host 127.0.0.1 --port '$PORT' $*"
             '';
           };
 
@@ -194,9 +172,9 @@
             runtimeInputs = [ pkgs.openssh ];
             text = ''
               set -euo pipefail
-              BOARD="''${BOARD:-ubuntu@kria}"
+              BOARD="''${BOARD:-ubuntu@192.168.1.50}"
               REMOTE_DIR="''${PENZAI_REMOTE_DIR:-/opt/penzai}"
-              exec ssh "$BOARD" "sudo '$REMOTE_DIR/build/penzai_bench' --backend asic $*"
+              exec ssh "$BOARD" "sudo '$REMOTE_DIR/bin/penzai_bench' $*"
             '';
           };
 

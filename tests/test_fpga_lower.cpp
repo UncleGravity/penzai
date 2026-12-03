@@ -7,6 +7,8 @@
 #include <vector>
 
 #include "penzai/device.hpp"
+#include "penzai/engine_regs.hpp"
+#include "penzai/fpga_engine_v9.hpp"
 #include "penzai/fpga_lower.hpp"
 #include "penzai/xrt_mmio.hpp"
 
@@ -147,13 +149,40 @@ void test_fail_closed_split_guard() {
     CHECK(r2.error().code == ErrorCode::GraphSplitRejected);
 }
 
+void test_engine_v9_packing_and_program() {
+    const auto spec = EngineModelSpec::bonsai_1_7b();
+    const auto prog = engine_v9_build_qwen3_program(spec);
+    CHECK(prog.size() == static_cast<size_t>(spec.layers) * 8u + 3u);
+    CHECK((prog.front() & 0x1Fu) == 0u);  // embed
+    CHECK((prog.back() & 0x1Fu) == 14u);  // lm_head
+
+    // Verify Q1_0 4-port packing size and non-zero layout.
+    std::vector<uint8_t> q1_src(32 * (256 / 128) * 18, 0x5Au);
+    auto packed_q1 = engine_v9_pack_matrix(EngineWeightFormat::Q1_0, 32, 256, q1_src);
+    CHECK(packed_q1.ok());
+    if (packed_q1) CHECK(packed_q1->size() == engine_v9_packed_bytes(EngineWeightFormat::Q1_0, 32, 256));
+
+    // Verify Q2_0 4-port packing size.
+    std::vector<uint8_t> q2_src(16 * (128 / 64) * 18, 0x55u);
+    auto packed_q2 = engine_v9_pack_matrix(EngineWeightFormat::Q2_0, 16, 128, q2_src);
+    CHECK(packed_q2.ok());
+    if (packed_q2) CHECK(packed_q2->size() == engine_v9_packed_bytes(EngineWeightFormat::Q2_0, 16, 128));
+
+    // Verify RoPE table generation (small synthetic spec).
+    EngineModelSpec small = spec;
+    small.context_length = 4;
+    const auto rope = engine_v9_generate_rope_table(small);
+    CHECK(rope.size() == small.rope_table_bytes());
+}
+
 }  // namespace
 
 int main() {
     test_plan_cache_and_execution();
     test_fail_closed_split_guard();
+    test_engine_v9_packing_and_program();
     if (g_failures == 0) {
-        std::printf("PASS test_fpga_lower (plan cache, single-kick execution, fail-closed split guard)\n");
+        std::printf("PASS test_fpga_lower (plan cache, single-kick execution, fail-closed split guard, engine v9 packer)\n");
         return 0;
     }
     std::fprintf(stderr, "FAIL test_fpga_lower: %d failures\n", g_failures);
