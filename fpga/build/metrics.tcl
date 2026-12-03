@@ -4,7 +4,7 @@ namespace eval ::penzai_analysis {
     variable output_dir ""
     variable manifest [dict create]
     variable metrics [dict create]
-    variable expected_dsp48e2 695
+    variable expected_dsp48e2 735
     variable expected_uram288 8
 }
 
