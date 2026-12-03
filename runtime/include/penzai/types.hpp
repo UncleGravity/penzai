@@ -39,16 +39,22 @@ inline constexpr uint32_t kCapQ4_0 = 0x040u;
 inline constexpr uint32_t kCapQ8_0 = 0x080u;
 inline constexpr uint32_t kCapPingPongOverlap = 0x100u;
 inline constexpr uint32_t kCapTelemetryStats = 0x200u;
+inline constexpr uint32_t kCapKExt256 = 0x400u;
+inline constexpr uint32_t kCapEpilogueActRequant = 0x800u;
 inline constexpr uint32_t kProfile2Capabilities =
     kCapSherry34 | kCapBlockScaleFp32 | kCapQ1_0 | kCapQ4_0 | kCapQ8_0 |
     kCapPingPongOverlap | kCapTelemetryStats;
+inline constexpr uint32_t kProfile2Rev3Capabilities =
+    kProfile2Capabilities | kCapKExt256 | kCapEpilogueActRequant;
 
 inline constexpr uint32_t kProfile2Capacity = 16384u;
 inline constexpr uint32_t kProfile2MaxTransfer = 4096u;
 inline constexpr uint32_t kProfile2Layout = 2u;
 inline constexpr uint32_t kProfile2Rev = 2u;
+inline constexpr uint32_t kProfile2Rev3 = 3u;
 inline constexpr uint32_t kProfile2Lanes = 16u;
 inline constexpr uint32_t kProfile2MaxDims = 16u | (64u << 8u) | (128u << 16u);
+inline constexpr uint32_t kProfile2Rev3MaxDims = 16u | (64u << 8u) | (256u << 16u);
 
 inline constexpr uint32_t kBank0Base = 0x0000u;
 inline constexpr uint32_t kBank1Base = 0x1000u;
@@ -71,6 +77,12 @@ enum class ScaleGroup : uint8_t {
     K32 = 2,
 };
 
+enum class ActMode : uint8_t {
+    None = 0,
+    Relu = 1,
+    Silu = 2,
+};
+
 struct TileDesc {
     uint8_t m = 1;
     uint8_t n = 1;
@@ -79,18 +91,23 @@ struct TileDesc {
     WeightFormat wformat = WeightFormat::Q2_0;
     ScaleGroup wscale_group = ScaleGroup::K64;
     uint8_t wbank = 0;
+    ActMode act_mode = ActMode::None;
+    bool requant_to_bank2 = false;
 
     [[nodiscard]] bool valid() const noexcept {
         if (m < 1 || m > 16 || n < 1 || n > 64) return false;
-        if (k < 32 || k > 128 || (k % 32u) != 0u) return false;
+        if (k < 32 || k > 256 || (k % 32u) != 0u) return false;
         if (static_cast<uint8_t>(wformat) > 4u) return false;
         if (static_cast<uint8_t>(wscale_group) > 2u) return false;
         if (wbank > 1u) return false;
-        if (wformat == WeightFormat::Q8_0) {
-            const uint32_t panels = (static_cast<uint32_t>(n) + 15u) / 16u;
-            const uint32_t blocks = static_cast<uint32_t>(k) / 32u;
-            if (panels * blocks > 8u) return false;
-        }
+        if (static_cast<uint8_t>(act_mode) > 2u) return false;
+        const uint32_t panels = (static_cast<uint32_t>(n) + 15u) / 16u;
+        const uint32_t blocks = static_cast<uint32_t>(k) / 32u;
+        if (wformat == WeightFormat::Q4_0 && panels * blocks > 16u) return false;
+        if (wformat == WeightFormat::Q8_0 && panels * blocks > 8u) return false;
+        if (static_cast<uint32_t>(m) * blocks > 64u) return false;
+        if (wscale_group == ScaleGroup::K32 && blocks * static_cast<uint32_t>(n) > 256u) return false;
+        if (requant_to_bank2 && (n % 32u) != 0u) return false;
         return true;
     }
 
@@ -100,7 +117,9 @@ struct TileDesc {
             (first ? (1u << 8u) : 0u) |
             ((static_cast<uint32_t>(wformat) & 7u) << 9u) |
             ((static_cast<uint32_t>(wscale_group) & 3u) << 12u) |
-            ((static_cast<uint32_t>(wbank) & 1u) << 14u);
+            ((static_cast<uint32_t>(wbank) & 1u) << 14u) |
+            ((static_cast<uint32_t>(act_mode) & 3u) << 15u) |
+            (requant_to_bank2 ? (1u << 17u) : 0u);
         const uint32_t dims =
             static_cast<uint32_t>(m) |
             (static_cast<uint32_t>(n) << 8u) |
@@ -219,15 +238,17 @@ inline constexpr auto kCrc32cTable = make_crc32c_table();
 [[nodiscard]] uint16_t f32_to_f16_bits(float value) noexcept;
 [[nodiscard]] float f16_bits_to_f32(uint16_t bits) noexcept;
 
-// Exact Profile-2 Rev 2 deterministic FP32 arithmetic (matches fp32_block_scaler.sv)
+// Exact Profile-2 Rev 2/3 deterministic FP32 arithmetic (matches fp32_block_scaler.sv & fp32_epilogue.sv)
 [[nodiscard]] bool scale_dot_to_fp32_bits(int32_t dot, uint16_t sx_bits, uint16_t sw_bits, uint32_t& out_bits) noexcept;
 [[nodiscard]] uint32_t penzai_fadd_bits(uint32_t a_bits, uint32_t b_bits) noexcept;
+[[nodiscard]] uint32_t apply_act_bits(uint32_t x_bits, ActMode act) noexcept;
+void requant_k32_block(std::span<const uint32_t, 32> y_bits, uint16_t& out_sx, std::span<int8_t, 32> out_q8) noexcept;
 
 [[nodiscard]] constexpr uint32_t wscale_rows(uint16_t k, ScaleGroup grp) noexcept {
     switch (grp) {
         case ScaleGroup::K32: return static_cast<uint32_t>(k) / 32u;
         case ScaleGroup::K64: return (static_cast<uint32_t>(k) + 63u) / 64u;
-        case ScaleGroup::K128: return 1u;
+        case ScaleGroup::K128: return (static_cast<uint32_t>(k) + 127u) / 128u;
     }
     return 1u;
 }

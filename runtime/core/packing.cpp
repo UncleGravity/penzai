@@ -169,6 +169,107 @@ uint32_t penzai_fadd_bits(uint32_t a_bits, uint32_t b_bits) noexcept {
     return (res_sign << 31u) | (static_cast<uint32_t>(exp_signed) << 23u) | (mant_norm & 0x7FFFFFu);
 }
 
+// ==================== Exact Profile-2 Rev 3 Streaming Epilogue ====================
+
+uint32_t apply_act_bits(uint32_t x_bits, ActMode act) noexcept {
+    if (act == ActMode::None) return x_bits;
+    const uint32_t sx = (x_bits >> 31u) & 1u;
+    const uint32_t ex = (x_bits >> 23u) & 0xFFu;
+    const uint32_t mx = x_bits & 0x7FFFFFu;
+    if (act == ActMode::Relu) return sx ? 0u : x_bits;
+    if (ex == 0u) return 0u;
+    if (ex >= 130u) return sx ? 0u : x_bits;
+
+    static constexpr std::array<uint16_t, 32> kSiluBase = {
+        1024, 1151, 1275, 1391, 1497, 1592, 1674, 1745,
+        1804, 1853, 1893, 1925, 1951, 1972, 1988, 2001,
+        2011, 2019, 2025, 2030, 2034, 2037, 2040, 2042,
+        2043, 2044, 2045, 2046, 2046, 2047, 2047, 2047,
+    };
+    static constexpr std::array<uint8_t, 32> kSiluDiff = {
+        127, 124, 116, 106, 95, 82, 71, 59,
+        49, 40, 32, 26, 21, 16, 13, 10,
+        8, 6, 5, 4, 3, 3, 2, 1,
+        1, 1, 1, 0, 1, 0, 0, 0,
+    };
+
+    const uint32_t u_shift = 129u - ex;
+    const uint32_t u10 = (u_shift >= 10u) ? 0u : (((1u << 9u) | (mx >> 14u)) >> u_shift);
+    const uint32_t seg = (u10 >> 5u) & 0x1Fu;
+    const uint32_t frac = u10 & 0x1Fu;
+    const uint32_t sig_pos = static_cast<uint32_t>(kSiluBase[seg]) +
+                             ((static_cast<uint32_t>(kSiluDiff[seg]) * frac) >> 5u);
+    const uint32_t sig_val = sx ? (2048u - sig_pos) : sig_pos;
+    const uint32_t mant16 = (1u << 15u) | (mx >> 8u);
+    const uint32_t prod = mant16 * sig_val;
+    const uint32_t lead = static_cast<uint32_t>(31 - std::countl_zero(prod));
+    const int32_t exp_out = static_cast<int32_t>(ex) + static_cast<int32_t>(lead) - 26;
+    if (exp_out <= 0) return sx << 31u;
+    const uint32_t norm = (lead >= 23u) ? (prod >> (lead - 23u)) : (prod << (23u - lead));
+    return (sx << 31u) | (static_cast<uint32_t>(exp_out) << 23u) | (norm & 0x7FFFFFu);
+}
+
+void requant_k32_block(
+    std::span<const uint32_t, 32> y_bits,
+    uint16_t& out_sx,
+    std::span<int8_t, 32> out_q8) noexcept {
+    static constexpr std::array<uint16_t, 16> kRqSxMant = {
+        73, 138, 202, 267, 331, 396, 460, 525, 589, 654, 718, 783, 847, 912, 976, 9,
+    };
+    static constexpr std::array<uint16_t, 16> kRqRecip = {
+        1911, 1804, 1710, 1624, 1547, 1476, 1413, 1353, 1300, 1249, 1203, 1160, 1120, 1083, 1048, 1015,
+    };
+
+    uint32_t max_abs = 0u;
+    for (uint32_t u : y_bits) {
+        const uint32_t mag = u & 0x7FFFFFFFu;
+        if (mag > max_abs) max_abs = mag;
+    }
+    const uint32_t max_exp = (max_abs >> 23u) & 0xFFu;
+    const uint32_t bin = (max_abs >> 19u) & 0xFu;
+    const int32_t bump = (bin == 15u) ? 1 : 0;
+    const int32_t sx_exp_s = static_cast<int32_t>(max_exp) - 119 + bump;
+
+    if (max_exp == 0u || sx_exp_s <= 0) {
+        out_sx = 0u;
+        for (size_t i = 0; i < 32u; ++i) out_q8[i] = 0;
+        return;
+    }
+
+    uint32_t max_exp_eff = max_exp;
+    uint32_t recip = kRqRecip[bin];
+    if (sx_exp_s >= 31) {
+        out_sx = 0x7BFFu;
+        max_exp_eff = 149u;
+        recip = 1015u;
+    } else {
+        out_sx = static_cast<uint16_t>((static_cast<uint32_t>(sx_exp_s) << 10u) | kRqSxMant[bin]);
+    }
+
+    for (size_t i = 0; i < 32u; ++i) {
+        const uint32_t u = y_bits[i];
+        const bool sign = ((u >> 31u) & 1u) != 0u;
+        const uint32_t ey = (u >> 23u) & 0xFFu;
+        const uint32_t my = (1u << 7u) | ((u >> 16u) & 0x7Fu);
+        uint32_t qm = 0u;
+        if (ey == 0u) {
+            qm = 0u;
+        } else if (ey > max_exp_eff) {
+            qm = 127u;
+        } else {
+            const uint32_t dexp = max_exp_eff - ey;
+            if (dexp < 8u) {
+                const uint32_t sh = 11u + dexp;
+                const uint32_t prod = my * recip;
+                const uint32_t qr = (prod + (1u << (sh - 1u))) >> sh;
+                qm = (qr > 127u) ? 127u : qr;
+            }
+        }
+        out_q8[i] = (sign && qm != 0u) ? static_cast<int8_t>(-static_cast<int32_t>(qm))
+                                       : static_cast<int8_t>(qm);
+    }
+}
+
 // ==================== 5-Format 16-Lane Tile Packing ====================
 
 namespace {
@@ -216,7 +317,7 @@ Result<std::vector<uint8_t>> pack_weights_tile(
     uint8_t n,
     uint16_t k,
     WeightFormat wformat) {
-    if (n < 1 || n > 64 || k < 32 || k > 128 || (k % 32u) != 0u) {
+    if (n < 1 || n > 64 || k < 32 || k > 256 || (k % 32u) != 0u) {
         return make_error(ErrorCode::InvalidArgument, "Invalid tile (n, k) dimensions");
     }
     if (weights_kn.size() != static_cast<size_t>(k) * static_cast<size_t>(n)) {
@@ -224,7 +325,11 @@ Result<std::vector<uint8_t>> pack_weights_tile(
     }
 
     const uint32_t panels = (static_cast<uint32_t>(n) + 15u) / 16u;
-    if (wformat == WeightFormat::Q8_0 && panels * (static_cast<uint32_t>(k) / 32u) > 8u) {
+    const uint32_t blocks = static_cast<uint32_t>(k) / 32u;
+    if (wformat == WeightFormat::Q4_0 && panels * blocks > 16u) {
+        return make_error(ErrorCode::InvalidArgument, "Q4_0 tile exceeds 4 KiB weight bank");
+    }
+    if (wformat == WeightFormat::Q8_0 && panels * blocks > 8u) {
         return make_error(ErrorCode::InvalidArgument, "Q8_0 tile exceeds 4 KiB weight bank");
     }
 
@@ -354,7 +459,7 @@ Result<std::vector<int8_t>> unpack_weights_tile(
     uint8_t n,
     uint16_t k,
     WeightFormat wformat) {
-    if (n < 1 || n > 64 || k < 32 || k > 128 || (k % 32u) != 0u) {
+    if (n < 1 || n > 64 || k < 32 || k > 256 || (k % 32u) != 0u) {
         return make_error(ErrorCode::InvalidArgument, "Invalid tile (n, k) dimensions");
     }
     const uint32_t panels = (static_cast<uint32_t>(n) + 15u) / 16u;
@@ -523,9 +628,13 @@ Result<PackedProjection> pack_dense_projection(
     uint32_t n_out,
     uint32_t k_in,
     WeightFormat wformat,
-    ScaleGroup wscale_group) {
+    ScaleGroup wscale_group,
+    uint16_t max_tile_k) {
     if (n_out == 0 || k_in == 0 || (k_in % 32u) != 0u) {
         return make_error(ErrorCode::InvalidArgument, "Projection requires N >= 1 and K multiple of 32");
+    }
+    if (max_tile_k < 32u || max_tile_k > 256u || (max_tile_k % 32u) != 0u) {
+        return make_error(ErrorCode::InvalidArgument, "max_tile_k must be a multiple of 32 in [32, 256]");
     }
     const uint32_t grp_size =
         (wscale_group == ScaleGroup::K32) ? 32u :
@@ -544,8 +653,20 @@ Result<PackedProjection> pack_dense_projection(
     proj.k_in = k_in;
     proj.wformat = wformat;
     proj.wscale_group = wscale_group;
-    proj.tile_n = (wformat == WeightFormat::Q8_0) ? 32u : 64u;
-    proj.tile_k = 128u;
+    proj.tile_k = max_tile_k;
+    // Clamp tile_n so each tile fits Bank 0/1 (4 KiB W) and Bank 2 Sw (256 FP16 scales).
+    uint8_t tile_n = 64u;
+    const uint32_t max_k_blocks = static_cast<uint32_t>(proj.tile_k) / 32u;
+    if (wformat == WeightFormat::Q8_0) {
+        tile_n = static_cast<uint8_t>(std::min<uint32_t>(64u, (8u / max_k_blocks) * 16u));
+    } else if (wformat == WeightFormat::Q4_0) {
+        tile_n = static_cast<uint8_t>(std::min<uint32_t>(64u, (16u / max_k_blocks) * 16u));
+    }
+    if (wscale_group == ScaleGroup::K32 && max_k_blocks * tile_n > 256u) {
+        tile_n = static_cast<uint8_t>((256u / max_k_blocks) & ~uint32_t{15u});
+    }
+    if (tile_n < 16u) tile_n = 16u;
+    proj.tile_n = tile_n;
 
     for (uint32_t n0 = 0; n0 < n_out; n0 += proj.tile_n) {
         const uint8_t tn = static_cast<uint8_t>(std::min<uint32_t>(proj.tile_n, n_out - n0));

@@ -29,7 +29,8 @@ AsicTiler::AsicTiler(AsicClient& client, bool enable_ping_pong, bool collect_sta
 Result<ProjectionMetrics> AsicTiler::execute_projection(
     const PackedProjection& proj,
     const QuantizedActivations& acts,
-    std::span<float> out_mn) {
+    std::span<float> out_mn,
+    ActMode act_mode) {
     if (acts.k != proj.k_in) {
         return make_error(ErrorCode::InvalidArgument, "Activation K does not match projection K");
     }
@@ -101,19 +102,19 @@ Result<ProjectionMetrics> AsicTiler::execute_projection(
         return Ok{};
     };
 
-    // Detect single-K-tile projections where each weight tile spans the entire K dimension.
-    // When M > 16 (e.g., multi-frame audio), a weight-stationary outer loop loads each weight
-    // tile ONCE into Bank 0/1 and reuses it across every 16-row M chunk (up to ceil(M/16)x
-    // less off-chip weight traffic) while still ping-ponging the next tile on the last M chunk!
+    // Detect single-K-tile projections where each weight tile spans the entire K dimension,
+    // and compute the maximum M rows per tile that fit Bank 2's 2 KiB activation buffer (M * K <= 2048).
     bool single_k = true;
+    uint16_t max_tile_k = 32u;
     for (const auto& t : proj.tiles) {
+        if (t.k > max_tile_k) max_tile_k = t.k;
         if (t.k0 != 0u || t.k != proj.k_in) {
             single_k = false;
-            break;
         }
     }
+    const uint32_t max_m = std::max<uint32_t>(1u, std::min<uint32_t>(16u, 2048u / max_tile_k));
 
-    if (single_k && acts.m > 16u) {
+    if (single_k && acts.m > max_m) {
         if (enable_ping_pong_) {
             PENZAI_TRY_VOID(client_.write_sram(kBank0Base, proj.tiles[0].w_bytes));
             metrics.bytes_written += proj.tiles[0].w_bytes.size();
@@ -131,8 +132,8 @@ Result<ProjectionMetrics> AsicTiler::execute_projection(
             PENZAI_TRY_VOID(client_.write_sram(kSwBase, tile.sw_bytes));
             metrics.bytes_written += tile.sw_bytes.size();
 
-            for (uint32_t m0 = 0; m0 < acts.m; m0 += 16u) {
-                const uint8_t tm = static_cast<uint8_t>(std::min<uint32_t>(16u, acts.m - m0));
+            for (uint32_t m0 = 0; m0 < acts.m; m0 += max_m) {
+                const uint8_t tm = static_cast<uint8_t>(std::min<uint32_t>(max_m, acts.m - m0));
                 const bool last_m = (m0 + tm >= acts.m);
 
                 PENZAI_TRY_VOID(upload_activations_if_needed(m0, tm, tile.k0, tile.k));
@@ -145,6 +146,7 @@ Result<ProjectionMetrics> AsicTiler::execute_projection(
                     .wformat = proj.wformat,
                     .wscale_group = proj.wscale_group,
                     .wbank = wbank,
+                    .act_mode = act_mode,
                 };
                 PENZAI_TRY_VOID(client_.launch_tile(desc));
 
@@ -164,8 +166,8 @@ Result<ProjectionMetrics> AsicTiler::execute_projection(
 
     // Standard K-accumulation-stationary loop (keeps Bank-3 FP32 accumulators resident across K tiles,
     // caches Bank-2 X/Sx across N tiles with matching (m0, k0, tile.k), and ping-pongs !wbank).
-    for (uint32_t m0 = 0; m0 < acts.m; m0 += 16u) {
-        const uint8_t tm = static_cast<uint8_t>(std::min<uint32_t>(16u, acts.m - m0));
+    for (uint32_t m0 = 0; m0 < acts.m; m0 += max_m) {
+        const uint8_t tm = static_cast<uint8_t>(std::min<uint32_t>(max_m, acts.m - m0));
 
         if (enable_ping_pong_) {
             PENZAI_TRY_VOID(client_.write_sram(kBank0Base, proj.tiles[0].w_bytes));
@@ -186,6 +188,7 @@ Result<ProjectionMetrics> AsicTiler::execute_projection(
             PENZAI_TRY_VOID(client_.write_sram(kSwBase, tile.sw_bytes));
             metrics.bytes_written += tile.sw_bytes.size();
 
+            const bool last_k_in_panel = (tile.k0 + tile.k >= proj.k_in);
             const TileDesc desc{
                 .m = tm,
                 .n = tile.n,
@@ -194,6 +197,7 @@ Result<ProjectionMetrics> AsicTiler::execute_projection(
                 .wformat = proj.wformat,
                 .wscale_group = proj.wscale_group,
                 .wbank = wbank,
+                .act_mode = last_k_in_panel ? act_mode : ActMode::None,
             };
             PENZAI_TRY_VOID(client_.launch_tile(desc));
 
@@ -206,7 +210,6 @@ Result<ProjectionMetrics> AsicTiler::execute_projection(
                 metrics.bytes_written += next_w.size();
             }
 
-            const bool last_k_in_panel = (tile.k0 + tile.k >= proj.k_in);
             PENZAI_TRY_VOID(finish_tile_and_maybe_read_y(m0, tm, tile, last_k_in_panel));
         }
     }

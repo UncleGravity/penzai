@@ -23,8 +23,12 @@ void verify_info_and_4k_burst(AsicClient& client, const char* label) {
         CHECK(info->max_transfer_bytes == kProfile2MaxTransfer);
         CHECK(info->lanes == kProfile2Lanes);
         CHECK(info->layout_profile == kProfile2Layout);
-        CHECK(info->revision == kProfile2Rev);
+        CHECK(info->revision == kProfile2Rev || info->revision == kProfile2Rev3);
         CHECK((info->capabilities & kProfile2Capabilities) == kProfile2Capabilities);
+        if (info->revision >= kProfile2Rev3) {
+            CHECK((info->capabilities & kProfile2Rev3Capabilities) == kProfile2Rev3Capabilities);
+            CHECK(info->max_dims == kProfile2Rev3MaxDims);
+        }
     }
 
     // Full 4 KiB burst write + readback across Bank 0.
@@ -107,7 +111,7 @@ TEST(all_formats_cpu_ref_vs_verilator) {
     CHECK(rtl_tr.ok());
     if (!rtl_tr) return;
     AsicClient rtl_client(std::move(*rtl_tr));
-    verify_info_and_4k_burst(rtl_client, "verilator-rev2");
+    verify_info_and_4k_burst(rtl_client, "verilator-rtl");
 #endif
 
     struct Case {
@@ -290,6 +294,109 @@ TEST(tiler_bank2_cache_weight_stationary_and_no_stats) {
                 ref_out.size(), static_cast<unsigned long long>(m_fast ? m_fast->bytes_written : 0ULL),
                 static_cast<unsigned long long>(cyc_stats),
                 static_cast<unsigned long long>(cyc_fast),
+                rtl_client.transport().max_active_banks());
+#endif
+}
+
+TEST(rev3_k192_silu_and_onchip_ffn_chain) {
+    // End-to-end Profile-2 Rev 3 test:
+    //   1. AsicTiler single-K-tile K=192 SHERRY34 + on-chip SiLU across M=16 (auto 10+6 M-split!)
+    //   2. Chained 2-layer on-chip FFN (Layer 1: 6x64x192 SHERRY34 + SiLU + requant_to_bank2 ->
+    //      Layer 2: 6x32x64 Q4_0 + ReLU reading Bank 2 X/Sx directly with ZERO host activation upload!)
+    AsicClient ref_client(make_cpu_ref_transport());
+    CHECK(ref_client.reset().ok());
+
+    constexpr uint32_t m_big = 16, n_big = 64, k192 = 192;
+    const auto w192 = make_synthetic_weights(n_big, k192, WeightFormat::Sherry34, ScaleGroup::K64);
+    std::vector<float> x192(static_cast<size_t>(m_big) * k192);
+    for (size_t i = 0; i < x192.size(); ++i) {
+        x192[i] = std::sin(static_cast<float>(i) * 0.053f) * 2.0f;
+    }
+    auto proj192 = pack_dense_projection(w192.q, w192.sw, n_big, k192, WeightFormat::Sherry34, ScaleGroup::K64, 192u);
+    auto qacts192 = quantize_activations_k32(x192, m_big, k192);
+    CHECK(proj192.ok() && qacts192.ok());
+    if (!proj192 || !qacts192) return;
+    CHECK_EQ(proj192->tiles.size(), 1u);
+
+    std::vector<float> ref_y192(static_cast<size_t>(m_big) * n_big, 0.0f);
+    CHECK(AsicTiler(ref_client, true, false).execute_projection(*proj192, *qacts192, ref_y192, ActMode::Silu).ok());
+
+    // Chained 2-layer FFN helper on any Rev 3 client
+    constexpr uint8_t fm = 6, fn1 = 64, fn2 = 32;
+    const auto w_l2 = make_synthetic_weights(fn2, fn1, WeightFormat::Q4_0, ScaleGroup::K32);
+    auto proj_l2 = pack_dense_projection(w_l2.q, w_l2.sw, fn2, fn1, WeightFormat::Q4_0, ScaleGroup::K32, 64u);
+    CHECK(proj_l2.ok());
+    if (!proj_l2) return;
+
+    auto run_ffn_chain = [&](AsicClient& cli, std::vector<uint8_t>& out_y2, std::vector<uint8_t>& out_b2_x) {
+        std::vector<uint8_t> x_in(static_cast<size_t>(fm) * k192);
+        for (size_t i = 0; i < x_in.size(); ++i) x_in[i] = static_cast<uint8_t>(qacts192->q8[i]);
+        std::vector<uint8_t> sx_in(static_cast<size_t>(fm) * (k192 / 32u) * 2u);
+        for (size_t i = 0; i < static_cast<size_t>(fm) * (k192 / 32u); ++i) {
+            write_u16_le(sx_in, i * 2u, qacts192->sx[i]);
+        }
+        CHECK(cli.write_sram(kBank0Base, proj192->tiles[0].w_bytes).ok());
+        CHECK(cli.write_sram(kSwBase, proj192->tiles[0].sw_bytes).ok());
+        CHECK(cli.write_sram(kXBase, x_in).ok());
+        CHECK(cli.write_sram(kSxBase, sx_in).ok());
+
+        const TileDesc d1{
+            .m = fm, .n = fn1, .k = k192, .first = true,
+            .wformat = WeightFormat::Sherry34, .wscale_group = ScaleGroup::K64, .wbank = 0,
+            .act_mode = ActMode::Silu, .requant_to_bank2 = true,
+        };
+        CHECK(cli.launch_tile(d1).ok());
+        // Ping-pong overlap Layer 2 weights into Bank 1 while Layer 1 computes + SiLU + Requant!
+        CHECK(cli.write_sram(kBank1Base, proj_l2->tiles[0].w_bytes).ok());
+        CHECK(cli.wait_done().ok());
+
+        auto b2_x = cli.read_sram(kXBase, static_cast<uint32_t>(fm) * fn1);
+        CHECK(b2_x.ok());
+        if (b2_x) out_b2_x = std::move(*b2_x);
+
+        // Launch Layer 2 immediately using Bank 2 X/Sx written on-chip by Layer 1!
+        CHECK(cli.write_sram(kSwBase, proj_l2->tiles[0].sw_bytes).ok());
+        const TileDesc d2{
+            .m = fm, .n = fn2, .k = fn1, .first = true,
+            .wformat = WeightFormat::Q4_0, .wscale_group = ScaleGroup::K32, .wbank = 1,
+            .act_mode = ActMode::Relu, .requant_to_bank2 = false,
+        };
+        CHECK(cli.launch_tile(d2).ok());
+        CHECK(cli.wait_done().ok());
+
+        auto y2 = cli.read_sram(kYBase, static_cast<uint32_t>(fm) * fn2 * 4u);
+        CHECK(y2.ok());
+        if (y2) out_y2 = std::move(*y2);
+    };
+
+    std::vector<uint8_t> ref_y2, ref_b2_x;
+    run_ffn_chain(ref_client, ref_y2, ref_b2_x);
+
+#if defined(PENZAI_WITH_VERILATOR)
+    auto rtl_tr = make_verilator_asic_transport();
+    CHECK(rtl_tr.ok());
+    if (!rtl_tr) return;
+    AsicClient rtl_client(std::move(*rtl_tr));
+    CHECK(rtl_client.reset().ok());
+    auto rtl_info = rtl_client.info();
+    CHECK(rtl_info.ok());
+    if (!rtl_info || rtl_info->revision < kProfile2Rev3) return;
+
+    std::vector<float> rtl_y192(static_cast<size_t>(m_big) * n_big, 0.0f);
+    CHECK(AsicTiler(rtl_client, true, false).execute_projection(*proj192, *qacts192, rtl_y192, ActMode::Silu).ok());
+    size_t mis192 = 0;
+    for (size_t i = 0; i < ref_y192.size(); ++i) {
+        if (f32_to_bits(ref_y192[i]) != f32_to_bits(rtl_y192[i])) ++mis192;
+    }
+    CHECK_EQ(mis192, 0u);
+
+    std::vector<uint8_t> rtl_y2, rtl_b2_x;
+    run_ffn_chain(rtl_client, rtl_y2, rtl_b2_x);
+    CHECK(rtl_b2_x == ref_b2_x);
+    CHECK(rtl_y2 == ref_y2);
+    CHECK(rtl_client.transport().max_active_banks() <= 1u);
+    std::printf("  [rev3 K=192 + SiLU + on-chip FFN chain] BIT-EXACT (Y192=%zu, B2X=%zuB, Y2=%zuB)  max_banks=%u\n",
+                rtl_y192.size(), rtl_b2_x.size(), rtl_y2.size(),
                 rtl_client.transport().max_active_banks());
 #endif
 }

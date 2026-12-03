@@ -61,13 +61,15 @@ struct PackedProjection {
 };
 
 // Repack full dense W[N_out, K_in] + FP16 scales Sw[N_out, K_in / group] into Profile-2 tiles.
+// max_tile_k defaults to 128 (Rev 2 compatible); set to 192 or 256 for Profile-2 Rev 3 single-K tiles.
 [[nodiscard]] Result<PackedProjection> pack_dense_projection(
     std::span<const int8_t> weights_nk,   // [N_out * K_in], row-major by output channel
     std::span<const uint16_t> scales_ng,  // [N_out * groups_per_row] FP16 bits
     uint32_t n_out,
     uint32_t k_in,
     WeightFormat wformat,
-    ScaleGroup wscale_group);
+    ScaleGroup wscale_group,
+    uint16_t max_tile_k = 128u);
 
 // Direct zero-intermediate GGUF repacking from raw GGUF tensor bytes:
 //   - Q1_0 (GGUF type: 128 weights = 2B FP16 + 16B bits = 18 B / 128)

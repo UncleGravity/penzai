@@ -133,7 +133,7 @@ TEST(kr260_axi_bridge_to_gf180_asic_end_to_end) {
         CHECK_EQ(info->capacity_bytes, kProfile2Capacity);
         CHECK_EQ(info->max_transfer_bytes, kProfile2MaxTransfer);
         CHECK_EQ(info->lanes, kProfile2Lanes);
-        CHECK_EQ(info->revision, kProfile2Rev);
+        CHECK(info->revision == kProfile2Rev || info->revision == kProfile2Rev3);
     }
 
     // 2. Full 4 KiB SRAM burst round-trip through TX/RX FIFOs
@@ -172,7 +172,33 @@ TEST(kr260_axi_bridge_to_gf180_asic_end_to_end) {
     CHECK(win_ptr->max_active_banks() <= 1u);
     CHECK(bridge_client.transport().total_cycles() > 0ULL);
 
-    std::printf("    [AXI4-Lite -> axi_asic_bridge.sv -> GF180 RTL] 4 KiB burst + Q4_0 BIT-EXACT  cycles=%llu  max_banks=%u\n",
+    // 4. If Rev 3 silicon is attached, verify K=192 + on-chip SiLU through the full AXI bridge!
+    if (info && info->revision >= kProfile2Rev3) {
+        constexpr uint32_t m3 = 4, n3 = 32, k3 = 192;
+        std::vector<int8_t> w3(n3 * k3);
+        for (size_t i = 0; i < w3.size(); ++i) w3[i] = ((i % 2u) == 0u) ? int8_t{1} : int8_t{-1};
+        std::vector<uint16_t> sw3(n3 * (k3 / 64u), f32_to_f16_bits(0.25f));
+        std::vector<float> x3(m3 * k3);
+        for (size_t i = 0; i < x3.size(); ++i) x3[i] = std::sin(static_cast<float>(i) * 0.07f);
+
+        auto proj3 = pack_dense_projection(w3, sw3, n3, k3, WeightFormat::Q2_0, ScaleGroup::K64, 192u);
+        auto qacts3 = quantize_activations_k32(x3, m3, k3);
+        CHECK(proj3.ok() && qacts3.ok());
+        if (proj3 && qacts3) {
+            std::vector<float> ref3(m3 * n3, 0.0f), hw3(m3 * n3, 0.0f);
+            CHECK(AsicTiler(ref_client, true, false).execute_projection(*proj3, *qacts3, ref3, ActMode::Silu).ok());
+            CHECK(AsicTiler(bridge_client, true, false).execute_projection(*proj3, *qacts3, hw3, ActMode::Silu).ok());
+            size_t mis3 = 0;
+            for (size_t i = 0; i < ref3.size(); ++i) {
+                if (f32_to_bits(ref3[i]) != f32_to_bits(hw3[i])) ++mis3;
+            }
+            CHECK_EQ(mis3, 0u);
+        }
+        CHECK(win_ptr->max_active_banks() <= 1u);
+    }
+
+    std::printf("    [AXI4-Lite -> axi_asic_bridge.sv -> GF180 Rev %u RTL] 4 KiB burst + Q4_0 + Rev3 BIT-EXACT  cycles=%llu  max_banks=%u\n",
+                info ? info->revision : 0u,
                 static_cast<unsigned long long>(bridge_client.transport().total_cycles()),
                 win_ptr->max_active_banks());
 }

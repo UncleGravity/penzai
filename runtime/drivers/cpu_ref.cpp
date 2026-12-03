@@ -137,12 +137,12 @@ private:
             std::array<uint8_t, 32> info{};
             write_u32_le(info, 0u, kProfile2Capacity);
             write_u32_le(info, 4u, kProfile2MaxTransfer);
-            write_u32_le(info, 8u, kProfile2Capabilities);
+            write_u32_le(info, 8u, kProfile2Rev3Capabilities);
             write_u32_le(info, 12u, 8u);
             write_u32_le(info, 16u, kProfile2Layout);
-            write_u32_le(info, 20u, kProfile2MaxDims);
+            write_u32_le(info, 20u, kProfile2Rev3MaxDims);
             write_u32_le(info, 24u, kProfile2Lanes);
-            write_u32_le(info, 28u, kProfile2Rev);
+            write_u32_le(info, 28u, kProfile2Rev3);
             push_data(info);
             return;
         }
@@ -203,7 +203,7 @@ private:
         }
         const uint32_t ctrl = dw[0];
         const uint32_t dims = dw[1];
-        if ((ctrl & 0xFFu) != kMatmulOpBlockScaleFp32 || (ctrl & ~0x7FFFu) != 0u) {
+        if ((ctrl & 0xFFu) != kMatmulOpBlockScaleFp32 || (ctrl & ~0x3FFFFu) != 0u) {
             push_status(kStatusBadArgument);
             return;
         }
@@ -215,6 +215,8 @@ private:
             .wformat = static_cast<WeightFormat>((ctrl >> 9u) & 7u),
             .wscale_group = static_cast<ScaleGroup>((ctrl >> 12u) & 3u),
             .wbank = static_cast<uint8_t>((ctrl >> 14u) & 1u),
+            .act_mode = static_cast<ActMode>((ctrl >> 15u) & 3u),
+            .requant_to_bank2 = ((ctrl >> 17u) & 1u) != 0u,
         };
         if (!d.valid()) { push_status(kStatusBadArgument); return; }
 
@@ -258,7 +260,7 @@ private:
                     const uint16_t sx = read_u16_le(sram_, kSxBase + (row * num_blocks + b) * 2u);
                     const uint32_t gw =
                         (d.wscale_group == ScaleGroup::K32) ? b :
-                        (d.wscale_group == ScaleGroup::K64) ? (b >> 1u) : 0u;
+                        (d.wscale_group == ScaleGroup::K64) ? (b >> 1u) : (b >> 2u);
                     const uint16_t sw = read_u16_le(sram_, kSwBase + (gw * d.n + col) * 2u);
                     uint32_t term = 0u;
                     if (!scale_dot_to_fp32_bits(dot, sx, sw, term)) {
@@ -267,7 +269,7 @@ private:
                     }
                     acc = penzai_fadd_bits(acc, term);
                 }
-                results[static_cast<size_t>(row) * d.n + col] = acc;
+                results[static_cast<size_t>(row) * d.n + col] = apply_act_bits(acc, d.act_mode);
             }
         }
 
@@ -279,6 +281,24 @@ private:
         }
         for (size_t i = 0; i < results.size(); ++i) {
             write_u32_le(sram_, kYBase + i * 4u, results[i]);
+        }
+        if (d.requant_to_bank2) {
+            const uint32_t out_blocks = static_cast<uint32_t>(d.n) / 32u;
+            uint32_t sx_idx = 0u;
+            for (uint32_t row = 0; row < d.m; ++row) {
+                for (uint32_t b = 0; b < out_blocks; ++b) {
+                    const size_t y_off = static_cast<size_t>(row) * d.n + static_cast<size_t>(b) * 32u;
+                    uint16_t sx_bits = 0u;
+                    std::array<int8_t, 32> q8{};
+                    requant_k32_block(std::span<const uint32_t, 32>(results.data() + y_off, 32u), sx_bits, q8);
+                    write_u16_le(sram_, kSxBase + static_cast<size_t>(sx_idx) * 2u, sx_bits);
+                    const size_t x_off = kXBase + static_cast<size_t>(row) * d.n + static_cast<size_t>(b) * 32u;
+                    for (size_t j = 0; j < 32u; ++j) {
+                        sram_[x_off + j] = static_cast<uint8_t>(q8[j]);
+                    }
+                    ++sx_idx;
+                }
+            }
         }
         const uint32_t panels = (static_cast<uint32_t>(d.n) + 15u) / 16u;
         const uint32_t slices_per_k =

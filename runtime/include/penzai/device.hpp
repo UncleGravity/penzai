@@ -58,7 +58,8 @@ public:
     [[nodiscard]] Result<ProjectionMetrics> execute_projection(
         const PackedProjection& proj,
         const QuantizedActivations& acts,
-        std::span<float> out_mn);  // [M * N_out] row-major FP32
+        std::span<float> out_mn,  // [M * N_out] row-major FP32
+        ActMode act_mode = ActMode::None);
 
 private:
     AsicClient& client_;

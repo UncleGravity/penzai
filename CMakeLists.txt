@@ -68,6 +68,9 @@ if(PENZAI_WITH_VERILATOR)
                 "${WAFERSPACE_ACCEL_DIR}/platform/matmul_scratchpad.sv"
                 "${WAFERSPACE_ACCEL_DIR}/platform/fp32_matmul_endpoint.sv"
             )
+            if(EXISTS "${WAFERSPACE_ACCEL_DIR}/core/fp32_epilogue.sv")
+                list(INSERT RTL_SOURCES 2 "${WAFERSPACE_ACCEL_DIR}/core/fp32_epilogue.sv")
+            endif()
             find_package(verilator REQUIRED HINTS "${VERILATOR_ROOT}")
             add_library(penzai_asic_rtl STATIC)
             set_target_properties(penzai_asic_rtl PROPERTIES
