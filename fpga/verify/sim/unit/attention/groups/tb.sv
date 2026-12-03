@@ -105,7 +105,8 @@ module tb;
                         address = (token * 8 + head) * TEST_HEAD_BEATS + beat;
                         seq_index = (head * TEST_HEAD_BEATS + beat) *
                                     cmd_token_count + token;
-                        if (dut.u_flash.q_buf[address][31:0] !==
+                        if ((beat[0] ? dut.u_flash.q_buf_o[address >> 1][31:0]
+                                     : dut.u_flash.q_buf_e[address >> 1][31:0]) !==
                             (32'h3f000000 + seq_index))
                             $fatal(1, "four-lane Q load order mismatch addr=%0d", address);
                     end

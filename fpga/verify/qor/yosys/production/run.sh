@@ -22,7 +22,7 @@ yosys -q -l "$out/yosys.log" -p "
   hierarchy -check -top penzai_top;
   synth_xilinx -family xcup -top penzai_top -noiopad;
   flatten;
-  select -assert-count 695 t:DSP48E2;
+  select -assert-count 735 t:DSP48E2;
   select -assert-count 8 t:URAM288;
   tee -o $out/stat.txt stat;
   check;

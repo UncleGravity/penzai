@@ -80,12 +80,17 @@ module flash_kernel #(
 );
     `include "fmt.vh"
     localparam integer MAXB  = HEAD_DIM_MAX / LANES;         // 16 max Q/K/V beats per head
+    localparam integer MAXBP = (MAXB > 1) ? (MAXB / 2) : 1;  // 8 beat pairs (even/odd banks)
     localparam integer LSH   = $clog2(LANES);                // 3
-    localparam integer LMAXB = $clog2(MAXB);                 // 4 (beat occupies the low bits)
+    localparam integer LMAXB = (MAXB > 1) ? $clog2(MAXB) : 1; // 4 (beat occupies the low bits)
+    localparam integer LMAXBP = (MAXBP > 1) ? $clog2(MAXBP) : 1; // 3 (pair index)
     localparam integer TW    = $clog2(MAX_TOKENS);           // query-index width (2)
     localparam integer SW    = $clog2(MAX_SLOTS);            // adaptive (query,head) slot width (6)
-    localparam integer AW    = $clog2(MAX_SLOTS*MAXB);       // acc/q_buf addr width (10)
-    localparam integer KW    = $clog2(MAX_HEAD_KV * MAXB);   // k_buf/v_buf addr width (7)
+    localparam integer AW    = $clog2(MAX_SLOTS*MAXB);       // acc/q_buf logical addr width (10)
+    localparam integer AWP   = (MAXBP > 1) ? (SW + LMAXBP) : SW;
+    localparam integer KW    = $clog2(MAX_HEAD_KV * MAXB);   // k_buf/v_buf logical addr width (7)
+    localparam integer KWP   = (MAXBP > 1) ? ($clog2(MAX_HEAD_KV) + LMAXBP) : $clog2(MAX_HEAD_KV);
+    localparam integer KPWP  = 1 + KWP;                      // ping-pong k_buf bank addr width (7)
     localparam integer NSLOTS = MAX_SLOTS;
     localparam [31:0]  NEG_INF = 32'hFF800000;
     localparam [15:0]  F16_NEG_INF = 16'hFC00;
@@ -99,22 +104,30 @@ module flash_kernel #(
     reg        wide_heads_r;
     wire [15:0] qbeats = head_dim_q_r >> LSH;
     wire [15:0] vbeats = head_dim_v_r >> LSH;
+    wire        dual_q = (FOLD_QK_REDUCTION32 == 0) && !qbeats[0] && (qbeats >= 16'd2);
+    wire        dual_v = !vbeats[0] && (vbeats >= 16'd2);
+    wire [15:0] q_step = dual_q ? 16'd2 : 16'd1;
+    wire [15:0] v_step = dual_v ? 16'd2 : 16'd1;
     wire start_shape_supported = (FOLD_QK_REDUCTION32 == 0) ||
         (head_dim_q == 16'd256 && head_dim_v == 16'd256);
 
-    // ---- resident / pooled storage (indexed [head*MAXB + beat], MAXB a power of 2) ----
-    // Lever 2: q/k/v/acc are forced to block RAM (synchronous read below) so they stop
-    // burning LUTs as distributed RAM. ram_style=block makes the intent explicit.
-    (* ram_style = "block" *) reg [255:0] q_buf [0:MAX_SLOTS*MAXB-1]; // resident query tile
-    (* ram_style = "block" *) reg [127:0] k_buf [0:MAX_HEAD_KV*MAXB-1]; // K for the current kv, 8 f16/beat
-    (* ram_style = "block" *) reg [127:0] v_buf [0:MAX_HEAD_KV*MAXB-1]; // V for the current kv, 8 f16/beat
-    (* ram_style = "block" *) reg [255:0] acc   [0:MAX_SLOTS*MAXB-1]; // per-(query,head) accumulator
+    // ---- resident / pooled storage split into even/odd beat BRAM halves ----
+    // Even/odd split keeps total BRAM bits identical for q_buf, v_buf, acc while
+    // serving 2 beats/cycle into dual fp_dot / fp_axpy8 pipes. k_buf adds a 2-bank
+    // ping-pong bit so K[kv+1] preloads during S_PAIR with zero S_KLOAD stalls.
+    (* ram_style = "block" *) reg [255:0] q_buf_e [0:MAX_SLOTS*MAXBP-1];
+    (* ram_style = "block" *) reg [255:0] q_buf_o [0:MAX_SLOTS*MAXBP-1];
+    (* ram_style = "block" *) reg [127:0] k_buf_e [0:2*MAX_HEAD_KV*MAXBP-1];
+    (* ram_style = "block" *) reg [127:0] k_buf_o [0:2*MAX_HEAD_KV*MAXBP-1];
+    (* ram_style = "block" *) reg [127:0] v_buf_e [0:MAX_HEAD_KV*MAXBP-1];
+    (* ram_style = "block" *) reg [127:0] v_buf_o [0:MAX_HEAD_KV*MAXBP-1];
+    (* ram_style = "block" *) reg [255:0] acc_e   [0:MAX_SLOTS*MAXBP-1];
+    (* ram_style = "block" *) reg [255:0] acc_o   [0:MAX_SLOTS*MAXBP-1];
     // First-stage synchronous BRAM outputs plus a true fabric register boundary.
-    // The second stage isolates the numeric engines from BRAM placement and routing.
-    reg [255:0] q_rd, q_rd_q;
-    reg [127:0] k_rd, k_rd_q;
-    reg [127:0] v_rd, v_rd_q;
-    reg [255:0] acc_rd, acc_rd_q;
+    reg [255:0] q_rd, q_rd_q, q_rd1, q_rd1_q;
+    reg [127:0] k_rd, k_rd_q, k_rd1, k_rd1_q;
+    reg [127:0] v_rd, v_rd_q, v_rd1, v_rd1_q;
+    reg [255:0] acc_rd, acc_rd_q, acc_rd1, acc_rd1_q;
     reg [31:0] mpool [0:NSLOTS-1]; // running max per (query,head)
     reg [31:0] lpool [0:NSLOTS-1]; // running denom per (query,head)
     reg [31:0] ppool [0:NSLOTS-1]; // this-kv softmax weight
@@ -127,13 +140,16 @@ module flash_kernel #(
     reg [15:0] tok_i, head_i;
     reg [16:0] kv_i;
     reg [15:0] ld_tok, ld_a, ld_b;
+    reg [15:0] k_ld_a, k_ld_b;
+    reg        kv_bank_q, k_cur_loaded_q, k_next_loaded_q;
+    reg [MAX_HEAD_KV-1:0] v_head_ready;
     reg [15:0] dot_req_tok, dot_req_head, dot_req_kvh, dot_req_ratio, dot_req_beat;
     reg [15:0] dot_cap_tok, dot_cap_head, dot_cap_beat;
     reg [15:0] score_add_tok, score_add_head, score_tok, score_head;
     reg [15:0] soft_req_tok, soft_req_head, soft_wb_tok, soft_wb_head;
     reg [15:0] ax_req_tok, ax_req_head, ax_req_kvh, ax_req_ratio, ax_req_beat;
     reg [15:0] ax_wb_tok, ax_wb_head, ax_wb_beat;
-    reg        dot_req_done, tree_pending, v_load_done, ax_req_done;
+    reg        dot_req_done, tree_pending, v_load_done, ax_req_done, ax_wb_done;
     reg [NSLOTS-1:0] score_ready, pc_ready;
     reg [15:0] bi;             // emit beat index
     reg [31:0] inv_l_q;
@@ -196,6 +212,9 @@ module flash_kernel #(
         end
     endfunction
 
+    wire [MAX_TOKENS-1:0] mask_next_finite =
+        mask_finite | ({{(MAX_TOKENS-1){1'b0}}, (mask_tdata != F16_NEG_INF)} << ld_tok[TW-1:0]);
+    wire [15:0] mask_next_first_tok = firstValidToken(mask_next_finite, n_tokens_r);
     wire [15:0] first_valid_tok = firstValidToken(mask_finite, n_tokens_r);
     wire [15:0] dot_req_next_tok = nextValidToken(dot_req_tok, mask_finite, n_tokens_r);
     wire [15:0] dot_cap_next_tok = nextValidToken(dot_cap_tok, mask_finite, n_tokens_r);
@@ -216,15 +235,34 @@ module flash_kernel #(
     wire [SW-1:0] dot_req_slot  = slotIndex(dot_req_tok, dot_req_head);
     wire [SW-1:0] load_slot     = slotIndex(ld_tok, ld_a);
 
-    // Slot/beat fields concatenate because both capacities are powers of two.
-    wire [AW-1:0] q_dot_addr = {dot_req_slot, dot_req_beat[LMAXB-1:0]};
-    wire [KW-1:0] k_dot_addr = {dot_req_kvh[KW-LMAXB-1:0],  dot_req_beat[LMAXB-1:0]};
-    wire [AW-1:0] q_ld_addr  = {load_slot, ld_b[LMAXB-1:0]};
-    wire [KW-1:0] kv_ld_addr = {ld_a[KW-LMAXB-1:0],   ld_b[LMAXB-1:0]};
-    wire [AW-1:0] acc_ax_rd  = {ax_req_slot, ax_req_beat[LMAXB-1:0]};
-    wire [AW-1:0] acc_ax_wr  = {ax_wb_slot, ax_wb_beat[LMAXB-1:0]};
-    wire [AW-1:0] acc_em_rd  = {emit_slot, bi[LMAXB-1:0]};
-    wire [KW-1:0] v_ax_addr  = {ax_req_kvh[KW-LMAXB-1:0], ax_req_beat[LMAXB-1:0]};
+    // Slot/pair fields concatenate because both capacities are powers of two.
+    wire            k_wr_bank = (state == S_KLOAD) ? kv_bank_q : !kv_bank_q;
+    wire [AWP-1:0]  q_dot_addr, q_ld_addr, acc_ax_rd, acc_ax_wr, acc_em_rd;
+    wire [KPWP-1:0] k_dot_addr, k_ld_addr;
+    wire [KWP-1:0]  v_ld_addr, v_ax_addr;
+    generate
+        if (MAXBP > 1) begin : g_pair_addr
+            assign q_dot_addr = {dot_req_slot, dot_req_beat[LMAXB-1:1]};
+            assign k_dot_addr = {kv_bank_q, dot_req_kvh[KW-LMAXB-1:0], dot_req_beat[LMAXB-1:1]};
+            assign q_ld_addr  = {load_slot, ld_b[LMAXB-1:1]};
+            assign k_ld_addr  = {k_wr_bank, k_ld_a[KW-LMAXB-1:0], k_ld_b[LMAXB-1:1]};
+            assign v_ld_addr  = {ld_a[KW-LMAXB-1:0], ld_b[LMAXB-1:1]};
+            assign acc_ax_rd  = {ax_req_slot, ax_req_beat[LMAXB-1:1]};
+            assign acc_ax_wr  = {ax_wb_slot, ax_wb_beat[LMAXB-1:1]};
+            assign acc_em_rd  = {emit_slot, bi[LMAXB-1:1]};
+            assign v_ax_addr  = {ax_req_kvh[KW-LMAXB-1:0], ax_req_beat[LMAXB-1:1]};
+        end else begin : g_single_pair_addr
+            assign q_dot_addr = dot_req_slot;
+            assign k_dot_addr = {kv_bank_q, dot_req_kvh[$clog2(MAX_HEAD_KV)-1:0]};
+            assign q_ld_addr  = load_slot;
+            assign k_ld_addr  = {k_wr_bank, k_ld_a[$clog2(MAX_HEAD_KV)-1:0]};
+            assign v_ld_addr  = ld_a[$clog2(MAX_HEAD_KV)-1:0];
+            assign acc_ax_rd  = ax_req_slot;
+            assign acc_ax_wr  = ax_wb_slot;
+            assign acc_em_rd  = emit_slot;
+            assign v_ax_addr  = ax_req_kvh[$clog2(MAX_HEAD_KV)-1:0];
+        end
+    endgenerate
 
     // ---- fire pulses + last-beat flags ----
     wire dot_fire  = (state == S_PAIR) && !dot_req_done;
@@ -233,25 +271,26 @@ module flash_kernel #(
     wire sadd_fire = smul_v;
     reg  soft_fire;
     wire rec_fire  = (state == S_FRECF) && (lpool[emit_slot] != 32'd0);
-    wire axpy_fire = (state == S_PAIR) && v_load_done && !ax_req_done &&
-                     pc_ready[ax_req_slot];
+    wire axpy_fire = (state == S_PAIR) && v_head_ready[ax_req_kvh[$clog2(MAX_HEAD_KV)-1:0]] &&
+                     !ax_req_done && pc_ready[ax_req_slot];
     wire emit_fire = (state == S_FEMITF);
 
     wire last_head = (head_i + 16'd1 == n_heads_r);
     wire last_kv   = (kv_i + 17'd1 == n_kv_r);
     wire last_tok  = (tok_i + 16'd1 == n_tokens_r);
 
-    // ---- fp_dot: one beat's Q·K (feed-forward, latency 16). q_buf/k_buf are
-    // synchronous-read BRAMs followed by a fabric register, so issue is delayed two
-    // cycles to match. The ordered capture cursor makes this latency transparent. ----
+    // ---- Dual fp_dot: processes even & odd beat pair in parallel (2 beats/cycle when dual_q) ----
     reg dot_fire_q, dot_fire_qq;
     always @(posedge clk) begin
         if (!rst_n) begin dot_fire_q <= 1'b0; dot_fire_qq <= 1'b0; end
         else begin dot_fire_q <= dot_fire; dot_fire_qq <= dot_fire_q; end
     end
-    wire        dot_v;  wire [31:0] dot_beat;
+    wire        dot_v, dot_v1;
+    wire [31:0] dot_beat, dot_beat1;
     fp_dot u_dot (.clk(clk), .rst_n(rst_n), .valid_in(dot_fire_qq),
         .q(q_rd_q), .k(k_rd_q), .valid_out(dot_v), .sum(dot_beat));
+    fp_dot u_dot_odd (.clk(clk), .rst_n(rst_n), .valid_in(dot_fire_qq && dual_q),
+        .q(q_rd1_q), .k(k_rd1_q), .valid_out(dot_v1), .sum(dot_beat1));
 
     // ---- reduction tree: zero-padded per-beat partials; width follows MAXB. ----
     wire [MAXB*32-1:0] tree_in;
@@ -322,63 +361,82 @@ module flash_kernel #(
     recip u_recip (.clk(clk), .rst_n(rst_n), .valid_in(rec_fire),
         .l(lpool[emit_slot]), .valid_out(rec_v), .y(rec_out));
 
-    // ---- shared 8-wide axpy: acc*corr + p·V (accumulate) OR acc*inv_l (emit) ----
-    // acc and V use the same BRAM-output plus fabric-register boundary as Q/K. Valid,
-    // mode, and scalar operands take two stages to remain cycle-aligned with the data.
+    // ---- Dual 8-wide axpy: 16 FP32 lanes/cycle during S_PAIR (even+odd beats) OR 8-wide emit ----
     wire [31:0]  ax_s1 = emit_fire ? inv_l_q : cpool[ax_req_slot];
     wire [31:0]  ax_p  = emit_fire ? 32'd0   : ppool[ax_req_slot];
     wire ax_fire = axpy_fire | emit_fire;
     reg        ax_fire_q, ax_fire_qq, ax_axpy_q, ax_axpy_qq;
+    reg        emit_odd_q, emit_odd_qq;
     reg [31:0] ax_s1_q, ax_s1_qq, ax_p_q, ax_p_qq;
     always @(posedge clk) begin
         if (!rst_n) begin
             ax_fire_q <= 1'b0; ax_fire_qq <= 1'b0;
             ax_axpy_q <= 1'b0; ax_axpy_qq <= 1'b0;
+            emit_odd_q <= 1'b0; emit_odd_qq <= 1'b0;
         end else begin
             ax_fire_q <= ax_fire; ax_fire_qq <= ax_fire_q;
             ax_axpy_q <= axpy_fire; ax_axpy_qq <= ax_axpy_q;
+            emit_odd_q <= bi[0]; emit_odd_qq <= emit_odd_q;
         end
         ax_s1_q <= ax_s1;
         ax_s1_qq <= ax_s1_q;
         ax_p_q  <= ax_p;
         ax_p_qq <= ax_p_q;
     end
-    wire [127:0] ax_v_eff = ax_axpy_qq ? v_rd_q : 128'd0;
-    wire ax_v;  wire [255:0] ax_out;
+    wire [255:0] ax_acc_e_eff = (!ax_axpy_qq && emit_odd_qq) ? acc_rd1_q : acc_rd_q;
+    wire [127:0] ax_v_eff  = ax_axpy_qq ? v_rd_q  : 128'd0;
+    wire [127:0] ax_v1_eff = ax_axpy_qq ? v_rd1_q : 128'd0;
+    wire ax_v, ax_v1;
+    wire [255:0] ax_out, ax_out1;
     fp_axpy8 u_axpy (.clk(clk), .rst_n(rst_n), .valid_in(ax_fire_qq),
-        .acc(acc_rd_q), .v(ax_v_eff), .s1(ax_s1_qq), .p(ax_p_qq), .valid_out(ax_v), .out(ax_out));
+        .acc(ax_acc_e_eff), .v(ax_v_eff), .s1(ax_s1_qq), .p(ax_p_qq),
+        .valid_out(ax_v), .out(ax_out));
+    fp_axpy8 u_axpy_odd (.clk(clk), .rst_n(rst_n), .valid_in(ax_axpy_qq && dual_v),
+        .acc(acc_rd1_q), .v(ax_v1_eff), .s1(ax_s1_qq), .p(ax_p_qq),
+        .valid_out(ax_v1), .out(ax_out1));
 
-    // ---- block-RAM storage: each array gets one write port + one synchronous read
-    // port — the template Vivado maps to BRAM instead of LUTRAM. ----
-    // q_buf: written while loading Q; read by the head-streamed dot sequencer.
+    // ---- block-RAM storage (even/odd beat halves, synchronous read + fabric reg) ----
+    wire k_preload_ready = ((state == S_PAIR) || (state == S_VSKIP)) &&
+                           !last_kv && !k_next_loaded_q;
+    wire k_accept = k_tvalid && k_tready;
+
     always @(posedge clk) begin
-        if ((state == S_QLOAD) && q_tvalid) q_buf[q_ld_addr] <= q_tdata;
-        q_rd <= q_buf[q_dot_addr];
+        if ((state == S_QLOAD) && q_tvalid && !ld_b[0]) q_buf_e[q_ld_addr] <= q_tdata;
+        if ((state == S_QLOAD) && q_tvalid &&  ld_b[0]) q_buf_o[q_ld_addr] <= q_tdata;
+        q_rd <= q_buf_e[q_dot_addr];
         q_rd_q <= q_rd;
+        q_rd1 <= q_buf_o[q_dot_addr];
+        q_rd1_q <= q_rd1;
     end
-    // k_buf: written while loading K (S_KLOAD); read during the dot pass.
     always @(posedge clk) begin
-        if ((state == S_KLOAD) && k_tvalid) k_buf[kv_ld_addr] <= k_tdata;
-        k_rd <= k_buf[k_dot_addr];
+        if (k_accept && !k_ld_b[0]) k_buf_e[k_ld_addr] <= k_tdata;
+        if (k_accept &&  k_ld_b[0]) k_buf_o[k_ld_addr] <= k_tdata;
+        k_rd <= k_buf_e[k_dot_addr];
         k_rd_q <= k_rd;
+        k_rd1 <= k_buf_o[k_dot_addr];
+        k_rd1_q <= k_rd1;
     end
-    // v_buf: filled beside the score pipeline, then read by the AXPY sequencer.
     always @(posedge clk) begin
-        if ((state == S_PAIR) && v_tvalid && v_tready) v_buf[kv_ld_addr] <= v_tdata;
-        v_rd <= v_buf[v_ax_addr];
+        if ((state == S_PAIR) && v_tvalid && v_tready && !ld_b[0]) v_buf_e[v_ld_addr] <= v_tdata;
+        if ((state == S_PAIR) && v_tvalid && v_tready &&  ld_b[0]) v_buf_o[v_ld_addr] <= v_tdata;
+        v_rd <= v_buf_e[v_ax_addr];
         v_rd_q <= v_rd;
+        v_rd1 <= v_buf_o[v_ax_addr];
+        v_rd1_q <= v_rd1;
     end
-    // acc: write port muxes the per-token zero-init (S_TINIT) and the axpy writeback
-    // (S_AXPY, on ax_v); read port muxes the axpy and emit addresses. Issue leads
-    // writeback by the axpy latency, so a beat's read and its write never share a cycle.
-    wire          acc_we    = (state == S_TINIT) || ((state == S_PAIR) && ax_v);
-    wire [AW-1:0] acc_waddr = (state == S_TINIT) ? q_ld_addr : acc_ax_wr;
-    wire [255:0]  acc_wdata = (state == S_TINIT) ? 256'd0    : ax_out;
-    wire [AW-1:0] acc_raddr = emit_fire ? acc_em_rd : acc_ax_rd;
+    wire           acc_we_e   = (state == S_TINIT) || ((state == S_PAIR) && ax_v);
+    wire           acc_we_o   = (state == S_TINIT) || ((state == S_PAIR) && ax_v && dual_v);
+    wire [AWP-1:0] acc_waddr  = (state == S_TINIT) ? q_ld_addr : acc_ax_wr;
+    wire [255:0]   acc_wdata_e = (state == S_TINIT) ? 256'd0 : ax_out;
+    wire [255:0]   acc_wdata_o = (state == S_TINIT) ? 256'd0 : ax_out1;
+    wire [AWP-1:0] acc_raddr  = emit_fire ? acc_em_rd : acc_ax_rd;
     always @(posedge clk) begin
-        if (acc_we) acc[acc_waddr] <= acc_wdata;
-        acc_rd <= acc[acc_raddr];
+        if (acc_we_e) acc_e[acc_waddr] <= acc_wdata_e;
+        if (acc_we_o) acc_o[acc_waddr] <= acc_wdata_o;
+        acc_rd <= acc_e[acc_raddr];
         acc_rd_q <= acc_rd;
+        acc_rd1 <= acc_o[acc_raddr];
+        acc_rd1_q <= acc_rd1;
     end
 
     wire [31:0] mask_f32_w;
@@ -390,7 +448,7 @@ module flash_kernel #(
     assign o_tkeep  = 32'hFFFFFFFF;
     assign o_tlast  = (state == S_FEMITE) && (bi + 16'd1 == vbeats) && last_head && last_tok;
     assign q_tready    = (state == S_QLOAD);
-    assign k_tready    = (state == S_KLOAD);
+    assign k_tready    = (state == S_KLOAD) || k_preload_ready;
     assign v_tready    = ((state == S_PAIR) && !v_load_done) || (state == S_VSKIP);
     assign mask_tready = (state == S_MASK);
 
@@ -398,13 +456,26 @@ module flash_kernel #(
         if (!rst_n) begin
             state <= S_IDLE; busy <= 1'b0; done <= 1'b0;
             dot_req_done <= 1'b0; tree_pending <= 1'b0;
-            v_load_done <= 1'b0; ax_req_done <= 1'b0;
+            v_load_done <= 1'b0; ax_req_done <= 1'b0; ax_wb_done <= 1'b0;
             soft_fire <= 1'b0; mask_finite <= 0;
             score_ready <= 0; pc_ready <= 0;
+            kv_bank_q <= 1'b0; k_cur_loaded_q <= 1'b0; k_next_loaded_q <= 1'b0;
+            k_ld_a <= 16'd0; k_ld_b <= 16'd0;
+            v_head_ready <= 0;
         end else begin
             done <= 1'b0;
             soft_fire <= 1'b0;
             tree_pending <= 1'b0;
+            // Background ping-pong preload of K[kv_i + 1] during S_PAIR / S_VSKIP.
+            if (k_preload_ready && k_tvalid) begin
+                if (k_ld_b + 16'd1 == qbeats) begin
+                    k_ld_b <= 0;
+                    if (k_ld_a + 16'd1 == n_head_kv_r) begin
+                        k_ld_a <= 0;
+                        k_next_loaded_q <= 1'b1;
+                    end else k_ld_a <= k_ld_a + 16'd1;
+                end else k_ld_b <= k_ld_b + 16'd1;
+            end
             case (state)
                 S_IDLE: if (start && start_shape_supported) begin
                     head_dim_q_r <= head_dim_q;
@@ -448,21 +519,24 @@ module flash_kernel #(
                     end
                 end
 
-                // Initialize every (query,head) state and accumulator beat.
+                // Initialize every (query,head) state and accumulator beat pair.
                 S_TINIT: begin
                     if (ld_b == 0) begin
                         mpool[init_slot] <= NEG_INF;
                         lpool[init_slot] <= 32'd0;
                     end
-                    if (ld_b + 16'd1 == vbeats) begin
+                    if (ld_b + v_step >= vbeats) begin
                         ld_b <= 0;
                         if (ld_a + 16'd1 == n_heads_r) begin
                             ld_a <= 0;
                             if (ld_tok + 16'd1 == n_tokens_r) begin
-                                ld_tok <= 0; kv_i <= 0; mask_finite <= 0; state <= S_MASK;
+                                ld_tok <= 0; kv_i <= 0; mask_finite <= 0;
+                                kv_bank_q <= 1'b0; k_cur_loaded_q <= 1'b0; k_next_loaded_q <= 1'b0;
+                                k_ld_a <= 0; k_ld_b <= 0;
+                                state <= S_MASK;
                             end else ld_tok <= ld_tok + 16'd1;
                         end else ld_a <= ld_a + 16'd1;
-                    end else ld_b <= ld_b + 16'd1;
+                    end else ld_b <= ld_b + v_step;
                 end
 
                 // Mask stream order is KV outer, query inner. Keep every finite bias;
@@ -471,19 +545,43 @@ module flash_kernel #(
                     mask_f32_pool[ld_tok[TW-1:0]] <= mask_f32_w;
                     mask_finite[ld_tok[TW-1:0]] <= (mask_tdata != F16_NEG_INF);
                     if (ld_tok + 16'd1 == n_tokens_r) begin
-                        ld_tok <= 0; ld_a <= 0; ld_b <= 0; state <= S_KLOAD;
+                        ld_tok <= 0; ld_a <= 0; ld_b <= 0;
+                        if (k_cur_loaded_q) begin
+                            // K[kv_i] already preloaded in k_buf[kv_bank_q] during previous S_PAIR!
+                            if (mask_next_first_tok == n_tokens_r) begin
+                                state <= S_VSKIP;
+                            end else begin
+                                dot_req_tok <= mask_next_first_tok;
+                                dot_req_head <= 0; dot_req_kvh <= 0; dot_req_ratio <= 0; dot_req_beat <= 0;
+                                dot_cap_tok <= mask_next_first_tok; dot_cap_head <= 0; dot_cap_beat <= 0;
+                                score_add_tok <= mask_next_first_tok; score_add_head <= 0;
+                                score_tok <= mask_next_first_tok; score_head <= 0;
+                                soft_req_tok <= mask_next_first_tok; soft_req_head <= 0;
+                                soft_wb_tok <= mask_next_first_tok; soft_wb_head <= 0;
+                                ax_req_tok <= mask_next_first_tok;
+                                ax_req_head <= 0; ax_req_kvh <= 0; ax_req_ratio <= 0; ax_req_beat <= 0;
+                                ax_wb_tok <= mask_next_first_tok; ax_wb_head <= 0; ax_wb_beat <= 0;
+                                dot_req_done <= 1'b0; tree_pending <= 1'b0;
+                                score_ready <= 0; pc_ready <= 0;
+                                v_load_done <= 1'b0; v_head_ready <= 0;
+                                ax_req_done <= 1'b0; ax_wb_done <= 1'b0;
+                                state <= S_PAIR;
+                            end
+                        end else begin
+                            state <= S_KLOAD;
+                        end
                     end else ld_tok <= ld_tok + 16'd1;
                 end
 
                 // K is consumed once per KV regardless of query count or mask density.
+                // Resumes from (k_ld_a, k_ld_b) if K[kv_i] was partially preloaded.
                 S_KLOAD: if (k_tvalid) begin
-                    if (ld_b + 16'd1 == qbeats) begin
-                        ld_b <= 0;
-                        if (ld_a + 16'd1 == n_head_kv_r) begin
+                    if (k_ld_b + 16'd1 == qbeats) begin
+                        k_ld_b <= 0;
+                        if (k_ld_a + 16'd1 == n_head_kv_r) begin
+                            k_ld_a <= 0; k_cur_loaded_q <= 1'b1;
                             ld_a <= 0; ld_b <= 0;
                             if (first_valid_tok == n_tokens_r) begin
-                                // Still consume V once so the four DMA streams retain a
-                                // shape-only contract even when all queries are masked.
                                 state <= S_VSKIP;
                             end else begin
                                 dot_req_tok <= first_valid_tok; dot_req_head <= 0;
@@ -498,17 +596,18 @@ module flash_kernel #(
                                 ax_wb_tok <= first_valid_tok; ax_wb_head <= 0; ax_wb_beat <= 0;
                                 dot_req_done <= 1'b0; tree_pending <= 1'b0;
                                 score_ready <= 0; pc_ready <= 0;
-                                v_load_done <= 1'b0; ax_req_done <= 1'b0;
+                                v_load_done <= 1'b0; v_head_ready <= 0;
+                                ax_req_done <= 1'b0; ax_wb_done <= 1'b0;
                                 state <= S_PAIR;
                             end
-                        end else ld_a <= ld_a + 16'd1;
-                    end else ld_b <= ld_b + 16'd1;
+                        end else k_ld_a <= k_ld_a + 16'd1;
+                    end else k_ld_b <= k_ld_b + 16'd1;
                 end
 
                 S_PAIR: begin
-                    // Ordered request tags: query-major, then GQA-mapped head, then beat.
+                    // Ordered request tags: query-major, then GQA-mapped head, then beat pair.
                     if (dot_fire) begin
-                        if (dot_req_beat + 16'd1 == qbeats) begin
+                        if (dot_req_beat + q_step >= qbeats) begin
                             dot_req_beat <= 0;
                             if (dot_req_head + 16'd1 == n_heads_r) begin
                                 if (dot_req_next_tok == n_tokens_r) begin
@@ -523,19 +622,21 @@ module flash_kernel #(
                                     dot_req_ratio <= 0; dot_req_kvh <= dot_req_kvh + 16'd1;
                                 end else dot_req_ratio <= dot_req_ratio + 16'd1;
                             end
-                        end else dot_req_beat <= dot_req_beat + 16'd1;
+                        end else dot_req_beat <= dot_req_beat + q_step;
                     end
 
                     if (dot_v) begin
                         dot_parts[dot_cap_beat[LMAXB-1:0]] <= dot_beat;
-                        if (dot_cap_beat + 16'd1 == qbeats) begin
+                        if (dual_q)
+                            dot_parts[dot_cap_beat[LMAXB-1:0] | {{(LMAXB-1){1'b0}}, 1'b1}] <= dot_beat1;
+                        if (dot_cap_beat + q_step >= qbeats) begin
                             dot_cap_beat <= 0; tree_pending <= 1'b1;
                             if (dot_cap_head + 16'd1 == n_heads_r) begin
                                 if (dot_cap_next_tok != n_tokens_r) begin
                                     dot_cap_tok <= dot_cap_next_tok; dot_cap_head <= 0;
                                 end
                             end else dot_cap_head <= dot_cap_head + 16'd1;
-                        end else dot_cap_beat <= dot_cap_beat + 16'd1;
+                        end else dot_cap_beat <= dot_cap_beat + q_step;
                     end
 
                     // Tree, score multiply, and add are ordered fixed-latency pipes;
@@ -586,6 +687,7 @@ module flash_kernel #(
                     if (v_tvalid && v_tready) begin
                         if (ld_b + 16'd1 == vbeats) begin
                             ld_b <= 0;
+                            v_head_ready[ld_a[$clog2(MAX_HEAD_KV)-1:0]] <= 1'b1;
                             if (ld_a + 16'd1 == n_head_kv_r) begin
                                 ld_a <= 0; v_load_done <= 1'b1;
                             end else ld_a <= ld_a + 16'd1;
@@ -593,7 +695,7 @@ module flash_kernel #(
                     end
 
                     if (axpy_fire) begin
-                        if (ax_req_beat + 16'd1 == vbeats) begin
+                        if (ax_req_beat + v_step >= vbeats) begin
                             ax_req_beat <= 0;
                             if (ax_req_head + 16'd1 == n_heads_r) begin
                                 if (ax_req_next_tok == n_tokens_r) begin
@@ -608,22 +710,24 @@ module flash_kernel #(
                                     ax_req_ratio <= 0; ax_req_kvh <= ax_req_kvh + 16'd1;
                                 end else ax_req_ratio <= ax_req_ratio + 16'd1;
                             end
-                        end else ax_req_beat <= ax_req_beat + 16'd1;
+                        end else ax_req_beat <= ax_req_beat + v_step;
                     end
 
                     if (ax_v) begin
-                        if (ax_wb_beat + 16'd1 == vbeats) begin
+                        if (ax_wb_beat + v_step >= vbeats) begin
                             ax_wb_beat <= 0;
                             if (ax_wb_head + 16'd1 == n_heads_r) begin
                                 if (ax_wb_next_tok == n_tokens_r) begin
-                                    // Final registered accumulator write occurs on this
-                                    // edge; only the next state may request another mask.
-                                    state <= S_KVNEXT;
+                                    ax_wb_done <= 1'b1;
+                                    if (v_load_done)
+                                        state <= S_KVNEXT;
                                 end else begin
                                     ax_wb_tok <= ax_wb_next_tok; ax_wb_head <= 0;
                                 end
                             end else ax_wb_head <= ax_wb_head + 16'd1;
-                        end else ax_wb_beat <= ax_wb_beat + 16'd1;
+                        end else ax_wb_beat <= ax_wb_beat + v_step;
+                    end else if (ax_wb_done && v_load_done) begin
+                        state <= S_KVNEXT;
                     end
                 end
 
@@ -639,7 +743,11 @@ module flash_kernel #(
                 S_KVNEXT: if (last_kv) begin
                     tok_i <= 0; head_i <= 0; bi <= 0; state <= S_FRECF;
                 end else begin
-                    kv_i <= kv_i + 17'd1; ld_tok <= 0; mask_finite <= 0; state <= S_MASK;
+                    kv_i <= kv_i + 17'd1; ld_tok <= 0; mask_finite <= 0;
+                    kv_bank_q <= !kv_bank_q;
+                    k_cur_loaded_q <= k_next_loaded_q;
+                    k_next_loaded_q <= 1'b0;
+                    state <= S_MASK;
                 end
 
                 // l==0 is the all-masked query contract: emit exact zero and never
@@ -673,7 +781,7 @@ module flash_kernel #(
         end
     end
 
-    wire _unused = &{1'b0, soft_grew, dot_v, smul_v, sadd_v, tree_v, tree_ready,
+    wire _unused = &{1'b0, soft_grew, dot_v, dot_v1, ax_v1, smul_v, sadd_v, tree_v, tree_ready,
         q_tlast, k_tlast, v_tlast, mask_tlast, q_tkeep, k_tkeep, v_tkeep, mask_tkeep};
 
 `ifdef FORMAL
