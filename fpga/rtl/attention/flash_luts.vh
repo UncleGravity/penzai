@@ -1,4 +1,4 @@
-// Generated from fpga/build/generators/flash_luts.zig - do not edit.
+// Generated from fpga/scripts/gen_rtl_tables.py - do not edit.
 localparam integer FLASH_LUT_BITS = 8;
 localparam [8223:0] FLASH_EXP_LUT = {
     32'h3F000000, // 256

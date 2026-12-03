@@ -5,14 +5,14 @@
 # Vivado, and fetches the .bit/.bit.bin under .zig-cache/fpga-build. Run after
 # `cp config.env.example config.env`.
 #
-#   ./build.sh                              # clean build; uses VARIANT from config.env
-#   ./build.sh f225                         # clean build at an explicit clock
+#   ./build.sh                              # clean engine build; uses VARIANT from config.env
+#   ./build.sh --target asic-bridge f100    # minimal GF180 ASIC bridge bitstream
+#   ./build.sh f225                         # clean engine build at an explicit clock
 #   ./build.sh --incremental                # reuse the last timing-clean checkpoint
-#   ./build.sh f225 --incremental           # explicit clock + checkpoint reuse
 #   ./build.sh f225 --route-only            # reports + checkpoint; no bitstream
 #
-# Regenerate the generated inputs first if the regmaps changed:
-#   (cd ../.. && zig build regmap)
+# Regenerate register/LUT tables first if the regmap changed:
+#   python3 fpga/scripts/gen_rtl_tables.py
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -65,7 +65,8 @@ VM_DIR="${PENZAI_FPGA_VM_DIR:-${VM_DIR:-}}"
   echo "ERROR: VM_DIR contains unsupported characters: $VM_DIR" >&2
   exit 1
 }
-VARIANT="${VARIANT:-f225}"
+TARGET="${TARGET:-engine}"
+VARIANT="${VARIANT:-}"
 INCREMENTAL="${INCREMENTAL:-0}"
 BUILD_INTENT=bitstream
 QUALIFIED_VARIANT=f225
@@ -78,14 +79,40 @@ if [[ -n "${PENZAI_SSH_IDENTITY:-}" ]]; then
   }
   SSH_ARGS+=(-o IdentityAgent=none -o IdentitiesOnly=yes -i "$PENZAI_SSH_IDENTITY")
 fi
-for arg in "$@"; do
-  case "$arg" in
+while (( $# > 0 )); do
+  case "$1" in
+    --target)
+      shift
+      [[ $# -gt 0 ]] || { echo "ERROR: --target requires engine or asic-bridge" >&2; exit 1; }
+      TARGET="$1"
+      ;;
     --incremental) INCREMENTAL=1 ;;
     --route-only) BUILD_INTENT=route-only ;;
-    f[0-9]*) VARIANT="$arg" ;;
-    *) echo "ERROR: unknown argument '$arg'" >&2; exit 1 ;;
+    f[0-9]*) VARIANT="$1" ;;
+    *) echo "ERROR: unknown argument '$1'" >&2; exit 1 ;;
   esac
+  shift
 done
+case "$TARGET" in
+  engine)
+    VARIANT="${VARIANT:-f225}"
+    BIT_PREFIX="penzai"
+    RTL_ROOT="../rtl"
+    RTL_MANIFEST="sources.f"
+    TCL_SCRIPT="build.tcl"
+    ;;
+  asic-bridge)
+    VARIANT="${VARIANT:-f100}"
+    BIT_PREFIX="penzai-asic-bridge"
+    RTL_ROOT="../bridge"
+    RTL_MANIFEST="../bridge/sources.f"
+    TCL_SCRIPT="../bridge/build_bridge.tcl"
+    ;;
+  *)
+    echo "ERROR: unknown --target '$TARGET'; expected engine or asic-bridge" >&2
+    exit 1
+    ;;
+esac
 [[ "$VARIANT" =~ ^f[0-9]+$ ]] || {
   echo "ERROR: invalid variant '$VARIANT'; expected f<MHz>" >&2
   exit 1
@@ -95,13 +122,10 @@ case "$INCREMENTAL" in
   1) BUILD_MODE=incremental ;;
   *) echo "ERROR: INCREMENTAL must be 0 or 1" >&2; exit 1 ;;
 esac
-BIT_PREFIX="penzai"
 REPO_ROOT="$(cd ../.. && pwd)"
-RTL_ROOT="../rtl"
 REGMAP_ROOT="../regmap"
 METRICS_TCL="metrics.tcl"
-RTL_MANIFEST="sources.f"
-LOCAL_OUT_ROOT="${PENZAI_FPGA_OUT:-$REPO_ROOT/.zig-cache/fpga-build}"
+LOCAL_OUT_ROOT="${PENZAI_FPGA_OUT:-$REPO_ROOT/build/fpga/$TARGET}"
 
 # The root is deliberately closed: only modules named by the production source
 # manifest can enter the Vivado project.
@@ -127,9 +151,11 @@ while IFS= read -r relative; do
   esac
   RTL_FILES+=("$RTL_ROOT/$relative")
 done < "$RTL_MANIFEST"
-RTL_FILES+=(
-  "$REGMAP_ROOT/engine_regs.vh"
-)
+if [[ "$TARGET" == "engine" ]]; then
+  RTL_FILES+=(
+    "$REGMAP_ROOT/engine_regs.vh"
+  )
+fi
 
 # scp flattens the source tree on the VM. Reject duplicate basenames instead of letting
 # one source silently overwrite another.
@@ -140,7 +166,7 @@ duplicate_basenames="$({ for f in "${RTL_FILES[@]}"; do basename "$f"; done; } |
   exit 1
 }
 for f in "${RTL_FILES[@]}"; do
-  [[ -f "$f" ]] || { echo "ERROR: missing $f (run 'zig build regmap' for the *_regs.vh)" >&2; exit 1; }
+  [[ -f "$f" ]] || { echo "ERROR: missing $f (run 'python3 fpga/scripts/gen_rtl_tables.py' for *_regs.vh)" >&2; exit 1; }
 done
 EXPECTED_RTL_HASHES="$({
   for f in "${RTL_FILES[@]}"; do
@@ -187,8 +213,10 @@ ssh "${SSH_ARGS[@]}" "$VM" "if not exist \"$VM_DIR\" mkdir \"$VM_DIR\""
 ssh "${SSH_ARGS[@]}" "$VM" "if exist \"$VM_DIR\\rtl\" rmdir /s /q \"$VM_DIR\\rtl\""
 ssh "${SSH_ARGS[@]}" "$VM" "if exist \"$VM_DIR\\rtl\" (echo ERROR: could not reset $VM_DIR\\rtl 1>&2 & exit /b 1)"
 ssh "${SSH_ARGS[@]}" "$VM" "mkdir \"$VM_DIR\\rtl\""
-scp "${SSH_ARGS[@]}" build.tcl build.bat "$METRICS_TCL" "$RTL_MANIFEST" "$VM:$VM_DIR/"
-scp "${SSH_ARGS[@]}" "$ENGINE_ADDR" "$VM:$VM_DIR/engine_address_map.tcl"
+scp "${SSH_ARGS[@]}" "$TCL_SCRIPT" build.bat "$METRICS_TCL" "$RTL_MANIFEST" "$VM:$VM_DIR/"
+if [[ "$TARGET" == "engine" ]]; then
+  scp "${SSH_ARGS[@]}" "$ENGINE_ADDR" "$VM:$VM_DIR/engine_address_map.tcl"
+fi
 scp "${SSH_ARGS[@]}" "${RTL_FILES[@]}" "$VM:$VM_DIR/rtl/"
 
 echo "== verify remote RTL closure =="
@@ -207,9 +235,9 @@ if [[ "$REMOTE_RTL_HASHES" != "$EXPECTED_RTL_HASHES" ]]; then
 fi
 echo "Verified ${#RTL_FILES[@]} remote RTL files"
 
-echo "== Vivado build run=$RUN_ID variant=$VARIANT mode=$BUILD_MODE intent=$BUILD_INTENT on $VM =="
+echo "== Vivado build target=$TARGET run=$RUN_ID variant=$VARIANT mode=$BUILD_MODE intent=$BUILD_INTENT on $VM =="
 set +e
-ssh "${SSH_ARGS[@]}" "$VM" "cd $VM_DIR && build.bat $VARIANT $BUILD_MODE $RUN_ID $GIT_COMMIT $GIT_DIRTY $SOURCE_HASH $BUILD_INTENT"
+ssh "${SSH_ARGS[@]}" "$VM" "cd $VM_DIR && build.bat $VARIANT $BUILD_MODE $RUN_ID $GIT_COMMIT $GIT_DIRTY $SOURCE_HASH $BUILD_INTENT $TARGET"
 build_status=$?
 set -e
 

@@ -5,8 +5,12 @@
 # shares HPC0 with K because append and history attention are phase-disjoint.
 # One AXI-Lite control cell is visible to the PS at 0xA0000000.
 
-set_param general.maxThreads 8
-puts "==> Vivado general.maxThreads=[get_param general.maxThreads]"
+set max_threads [expr {[info exists ::env(VIVADO_THREADS)] && $::env(VIVADO_THREADS) ne "" ? int($::env(VIVADO_THREADS)) : 16}]
+set max_jobs    [expr {[info exists ::env(VIVADO_JOBS)] && $::env(VIVADO_JOBS) ne "" ? int($::env(VIVADO_JOBS)) : 8}]
+if {$max_threads > 32} { set max_threads 32 }
+if {$max_jobs > 16}    { set max_jobs 16 }
+set_param general.maxThreads $max_threads
+puts "==> Vivado general.maxThreads=[get_param general.maxThreads] jobs=$max_jobs"
 
 set variant    [expr {$argc >= 1 ? [lindex $argv 0] : "f225"}]
 set build_mode [expr {$argc >= 2 ? [lindex $argv 1] : "clean"}]
@@ -341,7 +345,7 @@ add_files -fileset constrs_1 -norecurse $fan_xdc
 
 record_phase project_generation $build_started
 set phase_started [clock milliseconds]
-launch_runs synth_1 -jobs 4
+launch_runs synth_1 -jobs $max_jobs
 wait_on_run synth_1
 if {[get_property PROGRESS [get_runs synth_1]] != "100%"} { error "synthesis failed" }
 record_phase synthesis $phase_started
@@ -447,7 +451,7 @@ if {$build_mode eq "incremental"} {
 ::penzai_analysis::manifest_set reference_checkpoint $reference_dcp
 
 set phase_started [clock milliseconds]
-launch_runs impl_1 -to_step route_design -jobs 4
+launch_runs impl_1 -to_step route_design -jobs $max_jobs
 wait_on_run impl_1
 if {[get_property PROGRESS [get_runs impl_1]] != "100%"} { error "implementation failed" }
 record_phase implementation_through_route $phase_started

@@ -1,9 +1,10 @@
 .DS_Store
-.zig-cache/
-zig-out/
+build/
+build-*/
 models/
 config.env
 
 result
 result-*
 obj_dir/
+compile_commands.json

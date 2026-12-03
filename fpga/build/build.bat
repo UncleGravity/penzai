@@ -1,22 +1,25 @@
 @echo off
 REM build.bat - run on the Windows VM (Vivado). Invoked by build.sh over ssh, or
-REM directly:  build.bat f225 clean <run-id> <git> <dirty> <source-hash> [bitstream^|route-only]
-REM Produces out\runs\<run-id>\penzai-<variant>.bit(.bin)
+REM directly:  build.bat <variant> <mode> <run-id> <git> <dirty> <source-hash> <intent> [engine|asic-bridge]
+REM Produces out\runs\<run-id>\<prefix>-<variant>.bit(.bin)
 
 set "VARIANT=%~1"
 if "%VARIANT%"=="" set "VARIANT=f225"
 set "BUILD_MODE=%~2"
 if "%BUILD_MODE%"=="" set "BUILD_MODE=clean"
-set "BUILD_INTENT=%~7"
-if "%BUILD_INTENT%"=="" set "BUILD_INTENT=bitstream"
 set "RUN_ID=%~3"
-if "%RUN_ID%"=="" set "RUN_ID=manual-%VARIANT%-%BUILD_MODE%-%BUILD_INTENT%"
+if "%RUN_ID%"=="" set "RUN_ID=manual-%VARIANT%-%BUILD_MODE%"
 set "GIT_COMMIT=%~4"
 if "%GIT_COMMIT%"=="" set "GIT_COMMIT=unknown"
 set "GIT_DIRTY=%~5"
 if "%GIT_DIRTY%"=="" set "GIT_DIRTY=unknown"
 set "SOURCE_HASH=%~6"
 if "%SOURCE_HASH%"=="" set "SOURCE_HASH=unknown"
+set "BUILD_INTENT=%~7"
+if "%BUILD_INTENT%"=="" set "BUILD_INTENT=bitstream"
+set "TARGET=%~8"
+if "%TARGET%"=="" set "TARGET=engine"
+
 if not "%BUILD_MODE%"=="clean" if not "%BUILD_MODE%"=="incremental" (
   echo ERROR: build mode must be clean or incremental
   exit /b 1
@@ -26,8 +29,24 @@ if not "%BUILD_INTENT%"=="bitstream" if not "%BUILD_INTENT%"=="route-only" (
   exit /b 1
 )
 
+REM Auto-scale Vivado parallelism to full VM cores unless overridden in env.
+if "%VIVADO_THREADS%"=="" (
+  if defined NUMBER_OF_PROCESSORS (
+    set "VIVADO_THREADS=%NUMBER_OF_PROCESSORS%"
+  ) else (
+    set "VIVADO_THREADS=16"
+  )
+)
+if "%VIVADO_JOBS%"=="" set "VIVADO_JOBS=%VIVADO_THREADS%"
+
 set "VIVADO_SETTINGS=C:\AMDDesignTools\2025.2.1\Vivado\settings64.bat"
-set "BIT_PREFIX=penzai"
+if "%TARGET%"=="asic-bridge" (
+  set "BIT_PREFIX=penzai-asic-bridge"
+  set "TCL_SCRIPT=build_bridge.tcl"
+) else (
+  set "BIT_PREFIX=penzai"
+  set "TCL_SCRIPT=build.tcl"
+)
 set "BIT_NAME=%BIT_PREFIX%-%VARIANT%"
 set "OUT_DIR=out\runs\%RUN_ID%"
 
@@ -40,8 +59,8 @@ if not exist "%VIVADO_SETTINGS%" (
 )
 call "%VIVADO_SETTINGS%"
 
-echo == Vivado: variant=%VARIANT% mode=%BUILD_MODE% intent=%BUILD_INTENT% ==
-call vivado -mode batch -source build.tcl -tclargs %VARIANT% %BUILD_MODE% %RUN_ID% %GIT_COMMIT% %GIT_DIRTY% %SOURCE_HASH% %BUILD_INTENT%
+echo == Vivado: target=%TARGET% variant=%VARIANT% mode=%BUILD_MODE% intent=%BUILD_INTENT% threads=%VIVADO_THREADS% jobs=%VIVADO_JOBS% ==
+call vivado -mode batch -source "%TCL_SCRIPT%" -tclargs %VARIANT% %BUILD_MODE% %RUN_ID% %GIT_COMMIT% %GIT_DIRTY% %SOURCE_HASH% %BUILD_INTENT%
 if errorlevel 1 ( echo Vivado build failed & exit /b 1 )
 
 if "%BUILD_INTENT%"=="route-only" (

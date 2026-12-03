@@ -1,104 +1,49 @@
-# Architecture
+# Penzai v2 Architecture
 
-Penzai runs a whole-token inference engine in the KR260 FPGA. The host owns
-GGUF loading, tokenization, prompt formatting, and user-facing APIs; the board
-owns the resident model image, KV state, scheduling, and token execution.
+Penzai v2 unifies the KR260 FPGA accelerator, the GF180 Profile-2 Rev 2 ASIC runtime, and standalone ML apps (`audio_ffn`, `penzai_bench`) into one Modern C++20 codebase with **zero `llama.cpp` patches** and **zero custom TCP RPC daemons**.
 
-## Execution path
+## Layer Stack
 
-```text
-penzai run / penzai serve / llama-cli-penzai / llama-server-penzai
-                              |
-                       patched llama.cpp
-                              |
-                    penzai.inference.v1
-                              |
-                  libggml-penzai backend
-                   |                  |
-            model packing       typed TCP client
-                                      |
-                         framed request/response wire
-                                      |
-                                   penzaid
-                         |             |             |
-                     XRT heap    model/session    MMIO driver
-                                   manager            |
-                                               resident FPGA engine
+```
+  Stock llama.cpp v1.1.0 (llama-cli / llama-server)       Standalone Apps (penzai_bench, audio_ffn)
+                       │                                                    │
+         dlopen("libggml-penzai")                                           │
+         (C ABI only: ggml_backend_init)                                    │
+                       ▼                                                    │
+       ┌───────────────────────────────┐                                    │
+       │  runtime/ggml/                │                                    │
+       │  ggml_buffer + ggml_penzai    │                                    │
+       └───────────────┬───────────────┘                                    │
+                       │                                                    │
+                       ▼                                                    ▼
+       ┌─────────────────────────────────────────────────────────────────────────┐
+       │                       libpenzai_runtime (C++20)                         │
+       │                                                                         │
+       │  Core:   packing.cpp (5 formats + zero-intermediate GGUF repack)        │
+       │          asic_tiler.cpp (4 KiB bursts + concurrent !WBANK ping-pong)    │
+       │          fpga_lower.cpp (graph hash plan cache + fail-closed split)     │
+       │                                                                         │
+       │  Drivers:                                                               │
+       │   • cpu_ref.cpp         -> bit-exact Profile-2 Rev 2 ASIC emulator      │
+       │   • asic_verilator.cpp  -> live GF180 RTL co-sim (MAX_ACTIVE_BANKS<=1)  │
+       │   • asic_kr260.cpp      -> KR260 AXI-Lite FIFO bridge (0xA0010000)      │
+       │   • fpga_plan.cpp       -> KR260 resident engine (0xA0000000) + XRT BO  │
+       └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-`penzai run` embeds the pinned llama.cpp library. `penzai serve` launches the
-patched `llama-server`; the llama CLI and server wrappers load the same backend
-as a dynamic GGML plugin. Every route therefore meets at the same
-`penzai.inference.v1` contract.
+## Two Hardware Execution Modes
 
-The extension exposes six operations: load and unload a model,
-open and close a session, reset a session, and execute a token tile. It is
-deliberately limited to one causal, greedy sequence. The current engine accepts
-up to eight tokens per tile: multi-token tiles perform prefill and one-token
-tiles perform decode.
+### 1. KR260 FPGA Resident Command-Plan Mode (`PENZAI_BACKEND=fpga`)
+- **Zero-patch whole-graph claim:** `libggml-penzai` registers a `GGML_BACKEND_DEVICE_TYPE_GPU` device with a custom `Penzai_FPGA_DDR` buffer type backed by `libxrt_coreutil.so.2` (`dlopen` at runtime, explicit `xrtBOSync` cache maintenance on Cortex-A53).
+- **Fail-closed split guard:** `FpgaGraphLowerer` validates that every compute op in the `ggml_cgraph` is FPGA-supported and resident in FPGA DDR, refusing silent CPU/FPGA graph bounces.
+- **1 MMIO doorbell kick/token:** Compiled 128-byte command plans are cached in DDR by structural graph hash. Supports both full DDR FP32 logits (`~594 KiB`, `<0.7%` overhead) and legacy winner-only `engine v9` bitstreams via an automatic `-INFINITY` + `logits[winner]` compatibility shim.
 
-## Model and session lifecycle
+### 2. GF180 Profile-2 Rev 2 ASIC Mode (`PENZAI_BACKEND=asic-sim | asic | cpu-ref`)
+- **Co-processor matmul offload:** Claims `GGML_OP_MUL_MAT` for `Q1_0`, `Q2_0`, `Q4_0`, and `Q8_0` weights (`K % 32 == 0`), lazily repacking GGUF blocks directly into 16-lane panel-major tiles once at load time (zero per-token repacking).
+- **Concurrent `!WBANK` ping-pong:** While Bank `wbank` is being computed by the 16-lane Radix-4 Booth engine, `AsicTiler` streams the next tile into `!wbank` via 4 KiB CRC-32C bursts while keeping Bank-3 FP32 accumulators resident across K tiles.
+- **Hardware power invariant:** `VerilatorAsicTransport` checks `popcount(mem_valid & mem_ready) <= 1` on every rising clock edge against live `waferspace` RTL.
 
-1. The backend connects to `penzaid`, reads its capabilities, and rejects an
-   incompatible wire, engine interface, or weight-format contract before
-   provisioning data. The daemon validates the model-layout contract during
-   installation.
-2. llama.cpp supplies semantic GGUF tensor roles through
-   `penzai.inference.v1`. The backend validates the supported Bonsai shape and
-   Q1_0 or Q2_0 format, packs the tensors and RoPE table into the engine's fixed
-   image layout, then allocates and uploads that image once. Format acceptance
-   does not override the board's heap limit: the 8B Q2 image is valid for the
-   engine but too large for the qualified KR260 memory configuration.
-3. `penzaid` publishes the image in its resident model table. Opening a context
-   allocates a board-side KV arena and creates an epoch-tracked session.
-4. Each execute request carries token IDs and the expected committed position.
-   The daemon acquires the session, runs the FPGA, and advances the visible KV
-   watermark only after successful completion. A logits request returns the
-   winning token and its logit.
-5. Closing the context releases its KV arena. Unloading the model removes the
-   resident image and releases its XRT allocation.
-
-Weights cross TCP only while the model is provisioned. During inference the
-host sends token tiles and receives compact results; the FPGA reads resident
-weights and KV state directly from DDR.
-
-## Responsibilities
-
-| Area | Owner |
-| --- | --- |
-| CLI, prompt formatting, tokenization, HTTP serving | `host/cli`, `host/llama` |
-| llama executor registration and lifecycle | `host/backend` |
-| GGUF validation, image planning, and packing | `host/engine` |
-| Typed RPC client and TCP transport | `host/link` |
-| Cross-process contracts and metrics schemas | `shared` |
-| Request dispatch, allocation, and transactional sessions | `device/daemon`, `device/mem`, `device/engine` |
-| Datapath, register interface, build, and proof suites | `fpga/rtl`, `fpga/regmap`, `fpga/build`, `fpga/verify` |
-
-## Versioned contracts
-
-These versions protect different boundaries and must not be treated as one
-global version:
-
-| Boundary | Current version | Source |
-| --- | ---: | --- |
-| llama whole-token extension | ABI 1 (`penzai.inference.v1`) | `patches/llama-inference-v1.patch`, `host/llama/inference.h` |
-| frame envelope | 1 | `shared/protocol/framing.zig` |
-| host-daemon wire | 18 | `shared/protocol/wire.zig` |
-| capability report | 5 | `shared/capabilities.zig` |
-| resident model layout | 5 | `shared/engine/model_spec.zig` |
-| execute-tile record | 2 | `shared/engine/command.zig` |
-| inference metrics | 1 | `shared/engine/metrics.zig` |
-| FPGA register interface | `0x00010007` | `fpga/regmap/engine.regmap` |
-
-The register interface also fixes layout hash `0xC255C7A52FC14A79`. The daemon
-checks the FPGA identity at startup, the backend checks the daemon capability
-report at connection time, and model installation repeats the interface and
-layout checks. `penzai inspect device` exposes this identity together with the
-hash-verified bitstream deployment receipt.
-
-Metrics use the same execution path. `none` skips indexed recorder reads.
-Production advertises `summary`, which reports aggregate host and device timing
-plus all 40 metrics in the lean recorder, including stage cycles and weight,
-Q8, AXI, and pipeline stall accounting. `full` is reserved for a future
-versioned diagnostic-bank contract; current software does not advertise it, so
-an explicit `full` request fails closed.
+## Safety & Build Discipline
+- Strict C++20: `-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -fno-exceptions -fno-rtti`.
+- Explicit `[[nodiscard]] Result<T>` error propagation, `std::span` bounds safety, `std::bit_cast`, RAII move-only handles, ASan + UBSan on all unit/Verilator tests.
+- Plugin symbol isolation: `-fvisibility=hidden` + explicit linker export list so `libggml-penzai` exports **only** `ggml_backend_init` and `ggml_backend_score`.

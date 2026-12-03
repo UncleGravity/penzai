@@ -1,133 +1,55 @@
-# Deployment
+# KR260 Deployment & Operations (v2)
 
-The qualified board environment is Certified Ubuntu for Xilinx Devices 24.04,
-kernel `6.8.0-1015-xilinx`, and XRT userspace 2.18.0. Deployment helpers default
-to `ubuntu@kria`; set `BOARD` to override it.
+In Penzai v2, **stock `llama-server` / `llama-cli` and standalone apps run directly on the KR260's Cortex-A53** — eliminating the old `penzaid` TCP RPC daemon, eliminating network latency per token, and eliminating all `llama.cpp` patches.
 
-## Board setup
+## One-Time KR260 Setup
 
-Grant the login access to the accelerator devices, then log out and back in:
+1. Ensure the KR260 has `cmake`, `ninja-build`, `g++`, and `rsync` installed (`sudo apt install cmake ninja-build g++ rsync`).
+2. Clone and build stock `llama.cpp v1.1.0` once on the KR260 under `/opt/penzai/llama.cpp`:
+   ```sh
+   sudo mkdir -p /opt/penzai && sudo chown -R $USER:$USER /opt/penzai
+   git clone --branch v1.1.0 --depth 1 https://github.com/ggml-org/llama.cpp /opt/penzai/llama.cpp
+   cmake -S /opt/penzai/llama.cpp -B /opt/penzai/llama.cpp/build -G Ninja \
+     -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DLLAMA_CURL=OFF
+   cmake --build /opt/penzai/llama.cpp/build --target llama-cli llama-server ggml ggml-base ggml-cpu -j
+   ```
 
+## Daily Workflow from Your Mac
+
+### Deploy C++20 Runtime, Plugin & Apps
 ```sh
-sudo usermod -aG render,video "$USER"
+BOARD=ubuntu@kria nix run .#deploy-kr260
+```
+This rsyncs `CMakeLists.txt`, `runtime/`, `apps/`, and `tests/` to `/opt/penzai/src`, performs an incremental parallel Ninja build on the KR260, and runs `ctest`.
+
+### Sync Models (One-Time, Resumable)
+```sh
+BOARD=ubuntu@kria nix run .#sync-models -- ./models/Bonsai-1.7B
 ```
 
-Build ZOCL from the XRT 2024.2 source that matches userspace 2.18:
-
+### Load FPGA Bitstream (`engine` or `asic-bridge`)
 ```sh
-git clone --depth 1 -b 2024.2 https://github.com/Xilinx/XRT
-cd XRT/src/runtime_src/core/edge/drm/zocl
-make
-sudo make modules_install
-sudo depmod -a
-sudo modprobe zocl
-echo zocl | sudo tee /etc/modules-load.d/zocl.conf
+# Production KR260 LLM engine (f225, 0xA0000000)
+(cd fpga/build && ./deploy.sh --target engine f225)
+
+# Minimal GF180 ASIC AXI-Lite FIFO bridge (f100, 0xA0010000)
+(cd fpga/build && ./deploy.sh --target asic-bridge f100)
 ```
 
-The module is kernel-specific and must be rebuilt after a kernel change. Keep
-the qualified kernel installed manually and remove the incompatible distro DKMS
-package:
-
+### Run Inference from Your Mac Browser / API
 ```sh
-sudo apt-get purge -y xrt-dkms
-sudo apt-mark manual \
-  linux-image-6.8.0-1015-xilinx \
-  linux-headers-6.8.0-1015-xilinx
+# Full KR260 FPGA resident command-plan mode
+BOARD=ubuntu@kria PENZAI_BACKEND=fpga nix run .#serve-kr260 -- \
+  -m /opt/penzai/models/Bonsai-1.7B/Bonsai-1.7B-Q1_0.gguf
+
+# GF180 Profile-2 Rev 2 ASIC co-processor mode
+BOARD=ubuntu@kria PENZAI_BACKEND=asic nix run .#serve-kr260 -- \
+  -m /opt/penzai/models/Bonsai-1.7B/Bonsai-1.7B-Q1_0.gguf
 ```
+Then open `http://127.0.0.1:8080` in your Mac browser or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
 
-## CMA
-
-The resident model image and session state use XRT buffers backed by CMA. The
-validated reservation is 1536 MiB:
-
+### Run Standalone Bring-Up Benchmark / Audio Classifier
 ```sh
-sudo sed -i 's/cma="800M"/cma="1536M"/' \
-  /etc/flash-kernel/bootscript/bootscr.zynqmp.kria
-sudo flash-kernel
-sudo reboot
-grep CmaTotal /proc/meminfo
+BOARD=ubuntu@kria nix run .#bench-kr260 -- --format q4 --m 4 --n 128 --k 512
+ssh ubuntu@kria "sudo /opt/penzai/build/audio_ffn --backend asic --frames 4"
 ```
-
-Do not request 2048 MiB: CMA must share the low 2 GiB DDR window with the
-kernel. The development daemon helper defaults to 1500 MiB, leaving 36 MiB of
-the configured CMA reservation outside its allocator. Override
-`PENZAI_HEAP_MIB` when other CMA users need headroom or when reproducing the
-smaller qualification heaps below.
-
-Use the heap size qualified for the selected model:
-
-| Model | `PENZAI_HEAP_MIB` |
-| --- | ---: |
-| 1.7B Q1/Q2 | 768 |
-| 4B Q1/Q2 | 1280 |
-| 8B Q1 | 1392 |
-
-The 8B Q1 run was qualified with context 513; after daemon initialization it
-left about 138,048 KiB of CMA free and the model planner reported 69,758,976
-bytes of heap slack. The engine also accepts the 8B Q2 file format, but its
-2.338 GB resident image cannot fit this CMA configuration and must fail during
-allocation rather than publish a model.
-
-## Bitstream
-
-Create the local FPGA configuration, verify the closed production source set,
-and build the qualified `f225` target:
-
-```sh
-nix develop -c zig build regmap
-nix develop -c zig build verify-rtl
-cd fpga/build
-cp config.env.example config.env
-# Set VM, VM_DIR, BOARD, and BOARD_TMP.
-./build.sh f225
-./deploy.sh f225
-```
-
-The build promotes only a complete timing-passing run bundle. Deployment
-verifies its hashes, installs `/lib/firmware/xilinx/penzai`, loads it with
-`xmutil`, and writes the receipt consumed by `penzaid`.
-
-## Daemon
-
-From the repository root, deploy the binary once:
-
-```sh
-nix run .#deploy-penzaid
-```
-
-Terminal 1 then owns both the board daemon and the SSH local forward:
-
-```sh
-nix run .#serve-penzaid
-```
-
-The first command copies the cross-compiled daemon to `/tmp/penzai/penzaid`.
-The second keeps one SSH session attached, binds the daemon to
-`tcp:127.0.0.1:29092` on the board, and forwards it to
-`tcp:127.0.0.1:29092` on the host. It enables fail-closed forwarding and SSH
-keepalives. Its other defaults are XRT memory and a 1500 MiB heap; override them
-with `PENZAI_LOCAL_PORT`, `PENZAI_REMOTE_PORT`, `PENZAI_MEM`, and
-`PENZAI_HEAP_MIB`. `PENZAI_PORT` remains a compatibility alias for the local
-port. A non-default local port must also be passed to the client. Automated
-qualification sets `PENZAI_FORWARD=0` because it owns a separate evidence-bound
-forward on local port 39092; normal use should keep the default value of `1`.
-
-In terminal 2, verify the live engine and deployment identity through the
-default tunnel:
-
-```sh
-nix run .#penzai -- inspect device
-```
-
-Require a loaded receipt, `bitstream_hash_verified=true`, wire ABI 18, metrics
-schema 1, engine ID `0xB05A4000`, interface `0x00010007`, and the expected
-`f225` run identity. See [verification.md](verification.md) for the model
-qualification gate.
-
-### Optional direct TCP
-
-Direct board TCP is not part of the default flow. It requires a separately
-started daemon bound to a non-loopback board address plus working host routing
-and firewall rules. Only after those prerequisites are in place should a client
-use an endpoint such as `--device tcp:kria:29092`; `serve-penzaid` intentionally
-does not expose that listener.

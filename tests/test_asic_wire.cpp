@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+#include "penzai/device.hpp"
+#include "penzai/packing.hpp"
+#include "penzai/types.hpp"
+
+using namespace penzai;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                        \
+    do {                                                                                   \
+        if (!(cond)) {                                                                     \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
+            ++g_failures;                                                                  \
+        }                                                                                  \
+    } while (0)
+
+void verify_info_and_4k_burst(AsicClient& client, const char* label) {
+    CHECK(client.reset().ok());
+    auto info = client.info();
+    CHECK(info.ok());
+    if (info) {
+        CHECK(info->capacity_bytes == kProfile2Capacity);
+        CHECK(info->max_transfer_bytes == kProfile2MaxTransfer);
+        CHECK(info->lanes == kProfile2Lanes);
+        CHECK(info->layout_profile == kProfile2Layout);
+        CHECK(info->revision == kProfile2Rev);
+        CHECK((info->capabilities & kProfile2Capabilities) == kProfile2Capabilities);
+    }
+
+    // Full 4 KiB burst write + readback across Bank 0.
+    std::vector<uint8_t> burst(kProfile2MaxTransfer);
+    for (size_t i = 0; i < burst.size(); ++i) {
+        burst[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFFU);
+    }
+    CHECK(client.write_sram(kBank0Base, burst).ok());
+    auto back = client.read_sram(kBank0Base, kProfile2MaxTransfer);
+    CHECK(back.ok());
+    if (back) {
+        CHECK(*back == burst);
+    }
+    std::printf("  [%s] INFO + 4 KiB burst roundtrip OK\n", label);
+}
+
+struct QuantizedWeights {
+    std::vector<int8_t> q;
+    std::vector<uint16_t> sw;
+    std::vector<float> fp32_dequant;
+};
+
+QuantizedWeights make_synthetic_weights(uint32_t n, uint32_t k, WeightFormat fmt, ScaleGroup sg) {
+    const uint32_t gsize = (sg == ScaleGroup::K32) ? 32U : (sg == ScaleGroup::K64 ? 64U : 128U);
+    const uint32_t gpr = k / gsize;
+    QuantizedWeights out;
+    out.q.resize(static_cast<size_t>(n) * k);
+    out.sw.resize(static_cast<size_t>(n) * gpr);
+    out.fp32_dequant.resize(static_cast<size_t>(n) * k);
+
+    for (uint32_t r = 0; r < n; ++r) {
+        for (uint32_t g = 0; g < gpr; ++g) {
+            const uint16_t s_bits = f32_to_f16_bits(0.125f + 0.05f * static_cast<float>((r + g) % 5));
+            const float s = f16_bits_to_f32(s_bits);
+            out.sw[r * gpr + g] = s_bits;
+            for (uint32_t i = 0; i < gsize; ++i) {
+                const uint32_t col = g * gsize + i;
+                const size_t idx = static_cast<size_t>(r) * k + col;
+                const int raw = static_cast<int>((r * 31 + col * 17 + 5) % 29) - 14;
+                int8_t qv = 0;
+                switch (fmt) {
+                    case WeightFormat::Q1_0: qv = (raw >= 0) ? 1 : -1; break;
+                    case WeightFormat::Q2_0: qv = static_cast<int8_t>((static_cast<int>(idx) % 3) - 1); break;
+                    case WeightFormat::Sherry34: {
+                        const uint32_t zpos = (r + (col / 4u)) % 4u;
+                        qv = ((col % 4u) == zpos) ? int8_t{0} : (((r + col) % 2u) ? int8_t{1} : int8_t{-1});
+                        break;
+                    }
+                    case WeightFormat::Q4_0: qv = static_cast<int8_t>((static_cast<int>(idx) % 16) - 8); break;
+                    case WeightFormat::Q8_0: qv = static_cast<int8_t>(raw * 5); break;
+                }
+                out.q[idx] = qv;
+                out.fp32_dequant[idx] = static_cast<float>(qv) * s;
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<float> run_projection_on(
+    AsicClient& client,
+    const PackedProjection& proj,
+    const QuantizedActivations& acts,
+    bool ping_pong,
+    ProjectionMetrics* out_metrics) {
+    AsicTiler tiler(client, ping_pong);
+    std::vector<float> out(static_cast<size_t>(acts.m) * proj.n_out, 0.0f);
+    auto m = tiler.execute_projection(proj, acts, out);
+    CHECK(m.ok());
+    if (m && out_metrics != nullptr) *out_metrics = *m;
+    return out;
+}
+
+void test_all_formats_cpu_ref_vs_verilator() {
+    AsicClient ref_client(make_cpu_ref_transport());
+    verify_info_and_4k_burst(ref_client, "cpu-ref");
+
+#if defined(PENZAI_WITH_VERILATOR)
+    auto rtl_tr = make_verilator_asic_transport();
+    CHECK(rtl_tr.ok());
+    if (!rtl_tr) return;
+    AsicClient rtl_client(std::move(*rtl_tr));
+    verify_info_and_4k_burst(rtl_client, "verilator-rev2");
+#endif
+
+    struct Case {
+        WeightFormat fmt;
+        ScaleGroup sg;
+        uint32_t m;
+        uint32_t n;
+        uint32_t k;
+        const char* name;
+    };
+    const Case cases[] = {
+        {WeightFormat::Q1_0, ScaleGroup::K128, 2, 32, 256, "Q1_0/K128"},
+        {WeightFormat::Sherry34, ScaleGroup::K32, 2, 32, 128, "Sherry/K32"},
+        {WeightFormat::Q2_0, ScaleGroup::K64, 2, 32, 256, "Q2_0/K64"},
+        {WeightFormat::Q4_0, ScaleGroup::K32, 2, 32, 128, "Q4_0/K32"},
+        {WeightFormat::Q8_0, ScaleGroup::K32, 2, 32, 128, "Q8_0/K32"},
+    };
+
+    for (const Case& c : cases) {
+        const auto w = make_synthetic_weights(c.n, c.k, c.fmt, c.sg);
+        std::vector<float> acts(static_cast<size_t>(c.m) * c.k);
+        for (size_t i = 0; i < acts.size(); ++i) {
+            acts[i] = std::cos(static_cast<float>(i) * 0.11f - 0.2f);
+        }
+
+        auto proj = pack_dense_projection(w.q, w.sw, c.n, c.k, c.fmt, c.sg);
+        auto qacts = quantize_activations_k32(acts, c.m, c.k);
+        CHECK(proj.ok() && qacts.ok());
+        if (!proj || !qacts) continue;
+
+        ProjectionMetrics ref_m{};
+        const auto ref_out = run_projection_on(ref_client, *proj, *qacts, true, &ref_m);
+
+        // Verify numerical agreement against FP32 golden matmul.
+        double dot_sum = 0.0, ref_sq = 0.0, gold_sq = 0.0;
+        for (uint32_t row = 0; row < c.m; ++row) {
+            for (uint32_t col = 0; col < c.n; ++col) {
+                double acc = 0.0;
+                for (uint32_t kk = 0; kk < c.k; ++kk) {
+                    acc += static_cast<double>(acts[row * c.k + kk]) *
+                           static_cast<double>(w.fp32_dequant[col * c.k + kk]);
+                }
+                const double r = static_cast<double>(ref_out[row * c.n + col]);
+                dot_sum += r * acc;
+                ref_sq += r * r;
+                gold_sq += acc * acc;
+            }
+        }
+        const double cosine = dot_sum / (std::sqrt(ref_sq * gold_sq) + 1e-12);
+        CHECK(cosine > 0.999);
+
+#if defined(PENZAI_WITH_VERILATOR)
+        const uint64_t cyc_before = rtl_client.transport().total_cycles();
+        ProjectionMetrics rtl_m{};
+        const auto rtl_out = run_projection_on(rtl_client, *proj, *qacts, true, &rtl_m);
+        const uint64_t wall_cyc = rtl_client.transport().total_cycles() - cyc_before;
+        CHECK(rtl_out.size() == ref_out.size());
+        size_t bit_mismatches = 0;
+        for (size_t i = 0; i < ref_out.size(); ++i) {
+            if (f32_to_bits(rtl_out[i]) != f32_to_bits(ref_out[i])) {
+                ++bit_mismatches;
+            }
+        }
+        CHECK(bit_mismatches == 0);
+        CHECK(rtl_client.transport().max_active_banks() <= 1);
+        std::printf("  [%-10s] cosine=%.6f  RTL==CpuRef BIT-EXACT (%zu vals)  wall_cyc=%llu  eng_cyc=%llu  max_banks=%u\n",
+                    c.name, cosine, rtl_out.size(),
+                    static_cast<unsigned long long>(wall_cyc),
+                    static_cast<unsigned long long>(rtl_m.engine_cycles_total),
+                    rtl_client.transport().max_active_banks());
+#else
+        std::printf("  [%-10s] cosine=%.6f  CpuRef OK\n", c.name, cosine);
+#endif
+    }
+
+#if defined(PENZAI_WITH_VERILATOR)
+    // Verify real ping-pong overlap speedup on an 8-tile Q4_0 projection in live Verilator RTL!
+    {
+        constexpr uint32_t m = 2, n = 128, k = 512;
+        const auto w = make_synthetic_weights(n, k, WeightFormat::Q4_0, ScaleGroup::K32);
+        std::vector<float> acts(m * k);
+        for (size_t i = 0; i < acts.size(); ++i) acts[i] = std::cos(static_cast<float>(i) * 0.03f);
+        auto proj = pack_dense_projection(w.q, w.sw, n, k, WeightFormat::Q4_0, ScaleGroup::K32);
+        auto qacts = quantize_activations_k32(acts, m, k);
+        CHECK(proj.ok() && qacts.ok());
+        if (proj && qacts) {
+            const uint64_t t0 = rtl_client.transport().total_cycles();
+            const auto seq_out = run_projection_on(rtl_client, *proj, *qacts, false, nullptr);
+            const uint64_t seq_cyc = rtl_client.transport().total_cycles() - t0;
+
+            const uint64_t t1 = rtl_client.transport().total_cycles();
+            const auto pp_out = run_projection_on(rtl_client, *proj, *qacts, true, nullptr);
+            const uint64_t pp_cyc = rtl_client.transport().total_cycles() - t1;
+
+            CHECK(seq_out.size() == pp_out.size());
+            for (size_t i = 0; i < seq_out.size(); ++i) {
+                CHECK(f32_to_bits(seq_out[i]) == f32_to_bits(pp_out[i]));
+            }
+            CHECK(pp_cyc < seq_cyc);
+            CHECK(rtl_client.transport().max_active_banks() <= 1);
+            auto stats = rtl_client.stats();
+            CHECK(stats.ok());
+            if (stats) {
+                CHECK(stats->cycles_compute > 0);
+                CHECK(stats->sram_ops > 0);
+            }
+            const double pct = 100.0 * static_cast<double>(seq_cyc - pp_cyc) /
+                               static_cast<double>(seq_cyc);
+            std::printf("  [ping-pong ] seq=%llu cyc  pp=%llu cyc  speedup=-%.1f%%  max_banks=%u  BIT-EXACT\n",
+                        static_cast<unsigned long long>(seq_cyc),
+                        static_cast<unsigned long long>(pp_cyc),
+                        pct,
+                        rtl_client.transport().max_active_banks());
+        }
+    }
+#endif
+}
+
+}  // namespace
+
+int main() {
+    test_all_formats_cpu_ref_vs_verilator();
+    if (g_failures == 0) {
+        std::printf("PASS test_asic_wire\n");
+        return 0;
+    }
+    std::fprintf(stderr, "FAIL test_asic_wire: %d failures\n", g_failures);
+    return 1;
+}

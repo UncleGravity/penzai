@@ -5,7 +5,8 @@
 # its hash-verified deployment receipt, and runs `xmutil loadapp`. penzaid is
 # deployed separately.
 #
-#   ./deploy.sh                       # uses VARIANT from config.env
+#   ./deploy.sh                             # uses VARIANT from config.env (engine)
+#   ./deploy.sh --target asic-bridge f100   # deploy the GF180 ASIC bridge bitstream
 #   ./deploy.sh f225
 
 set -euo pipefail
@@ -16,12 +17,41 @@ set -a; source config.env; set +a
 
 : "${BOARD:?config.env must set BOARD (e.g. ubuntu@kria)}"
 : "${BOARD_TMP:?config.env must set BOARD_TMP (e.g. /tmp/penzai)}"
-APP="${APP:-penzai}"
-QUALIFIED_VARIANT=f225
-VARIANT="${1:-${VARIANT:-f225}}"
-BIT_PREFIX="penzai"
+TARGET="${TARGET:-engine}"
+VARIANT_ARG=""
+while (( $# > 0 )); do
+  case "$1" in
+    --target)
+      shift
+      [[ $# -gt 0 ]] || { echo "ERROR: --target requires engine or asic-bridge" >&2; exit 1; }
+      TARGET="$1"
+      ;;
+    f[0-9]*) VARIANT_ARG="$1" ;;
+    *) echo "ERROR: unknown argument '$1'" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+case "$TARGET" in
+  engine)
+    APP="${APP:-penzai}"
+    QUALIFIED_VARIANT=f225
+    VARIANT="${VARIANT_ARG:-${VARIANT:-f225}}"
+    BIT_PREFIX="penzai"
+    ;;
+  asic-bridge)
+    APP="${APP:-penzai-asic-bridge}"
+    QUALIFIED_VARIANT=f100
+    VARIANT="${VARIANT_ARG:-f100}"
+    BIT_PREFIX="penzai-asic-bridge"
+    ;;
+  *)
+    echo "ERROR: unknown --target '$TARGET'; expected engine or asic-bridge" >&2
+    exit 1
+    ;;
+esac
 repo="$(cd ../.. && pwd)"
-OUT_ROOT="${PENZAI_FPGA_OUT:-$repo/.zig-cache/fpga-build}"
+OUT_ROOT="${PENZAI_FPGA_OUT:-$repo/build/fpga/$TARGET}"
 [[ "$VARIANT" =~ ^f[0-9]+$ ]] || { echo "ERROR: invalid variant '$VARIANT'; expected f<MHz>" >&2; exit 1; }
 [[ "$VARIANT" == "$QUALIFIED_VARIANT" ]] || {
   echo "ERROR: only the qualified $QUALIFIED_VARIANT target may be deployed" >&2
@@ -180,5 +210,5 @@ printf '%s\n' "$listapps_after_load"
 REMOTE
 mv "$RECEIPT_TMP" "$RECEIPT"
 trap - EXIT
-echo "Done. Deployed run=$RUN_ID bitstream_sha256=$BIT_HASH"
-echo "Restart penzaid and inspect with: penzai inspect device --device tcp:<board>:29092"
+echo "Done. Deployed target=$TARGET run=$RUN_ID bitstream_sha256=$BIT_HASH"
+echo "Run inference or benchmarks with: nix run .#serve-kr260  or  nix run .#bench-kr260"
