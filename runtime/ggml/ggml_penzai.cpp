@@ -239,10 +239,12 @@ bool seal_fpga_engine_from_cgraph(PenzaiDeviceContext& dev_ctx, ggml_cgraph* cgr
         std::fprintf(stderr, "penzai(fpga): load_and_seal failed: %s\n", st.error().message.c_str());
         return false;
     }
-    std::fprintf(stderr, "penzai(fpga): sealed engine v9 (%.2f MHz, %.1f MiB DDR, kv=%u)\n",
+    std::fprintf(stderr, "penzai(fpga): sealed engine v%u (%.2f MHz, %.1f MiB DDR, kv=%u, logits=%s)\n",
+                 dev_ctx.fpga_engine->hw_version() & 0xFFFFu,
                  static_cast<double>(dev_ctx.fpga_engine->clk_hz()) / 1e6,
                  static_cast<double>(dev_ctx.fpga_engine->ddr_bytes_used()) / (1024.0 * 1024.0),
-                 kv_cap);
+                 kv_cap,
+                 dev_ctx.fpga_engine->has_logits_dma() ? "fp32-dma" : "top1-shim");
     return true;
 }
 
@@ -324,14 +326,27 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
         tokens[i] = static_cast<uint32_t>(tok_i32[i]);
     }
 
-    std::vector<float> full_logits;
-    const bool use_full_logits =
-        ctx.dev_ctx->fpga_engine->has_logits_dma() &&
+    const uint32_t spec_vocab = ctx.dev_ctx->fpga_engine->spec().vocab_size;
+    const bool has_out_buf =
         result_output != nullptr &&
         result_output->data != nullptr &&
         result_output->type == GGML_TYPE_F32;
+    const bool use_full_logits = ctx.dev_ctx->fpga_engine->has_logits_dma() && has_out_buf;
+
+    // Zero-copy fast path: stream full FP32 logits directly into the final row of result_output->data
+    // when its stride matches spec_vocab (eliminates 1.2 MiB of temp alloc/fill/copy per token on A53).
+    std::vector<float> full_logits_scratch;
+    std::span<float> logits_dst{};
     if (use_full_logits) {
-        full_logits.resize(ctx.dev_ctx->fpga_engine->spec().vocab_size, 0.0f);
+        const uint32_t vocab = static_cast<uint32_t>(result_output->ne[0]);
+        const uint32_t n_rows = static_cast<uint32_t>(std::max<int64_t>(1, result_output->ne[1]));
+        const size_t last_row = static_cast<size_t>(n_rows - 1u) * vocab;
+        if (vocab == spec_vocab) {
+            logits_dst = std::span<float>(static_cast<float*>(result_output->data) + last_row, spec_vocab);
+        } else {
+            full_logits_scratch.resize(spec_vocab);
+            logits_dst = std::span<float>(full_logits_scratch);
+        }
     }
 
     EngineStepResult final_step{};
@@ -345,7 +360,7 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
             std::span<const uint32_t>(tokens.data() + offset, chunk),
             emit_logits,
             /*capture_metrics=*/false,
-            (emit_logits && use_full_logits) ? std::span<float>(full_logits) : std::span<float>{});
+            (emit_logits && use_full_logits) ? logits_dst : std::span<float>{});
         if (!step) {
             std::fprintf(stderr, "penzai(fpga): execute_tokens failed at pos=%u: %s\n",
                          base_pos + offset, step.error().message.c_str());
@@ -356,19 +371,29 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
     }
     ctx.fpga_kv_pos = base_pos + n_tokens;
 
-    if (result_output != nullptr && result_output->data != nullptr && result_output->type == GGML_TYPE_F32) {
+    if (has_out_buf) {
         const uint32_t vocab = static_cast<uint32_t>(result_output->ne[0]);
         const uint32_t n_rows = static_cast<uint32_t>(std::max<int64_t>(1, result_output->ne[1]));
         auto* out_f32 = static_cast<float*>(result_output->data);
         const float neg_inf = -std::numeric_limits<float>::infinity();
-        const size_t total = static_cast<size_t>(vocab) * n_rows;
         const size_t last_row = static_cast<size_t>(n_rows - 1u) * vocab;
-        std::fill(out_f32, out_f32 + total, neg_inf);
         if (use_full_logits) {
-            const size_t copy_n = std::min<size_t>(vocab, full_logits.size());
-            std::memcpy(out_f32 + last_row, full_logits.data(), copy_n * sizeof(float));
-        } else if (final_step.token < vocab) {
-            out_f32[last_row + final_step.token] = final_step.logit;
+            if (last_row > 0u) {
+                std::fill(out_f32, out_f32 + last_row, neg_inf);
+            }
+            if (!full_logits_scratch.empty()) {
+                const size_t copy_n = std::min<size_t>(vocab, full_logits_scratch.size());
+                std::memcpy(out_f32 + last_row, full_logits_scratch.data(), copy_n * sizeof(float));
+                if (copy_n < vocab) {
+                    std::fill(out_f32 + last_row + copy_n, out_f32 + last_row + vocab, neg_inf);
+                }
+            }
+        } else {
+            const size_t total = static_cast<size_t>(vocab) * n_rows;
+            std::fill(out_f32, out_f32 + total, neg_inf);
+            if (final_step.token < vocab) {
+                out_f32[last_row + final_step.token] = final_step.logit;
+            }
         }
     }
     return GGML_STATUS_SUCCESS;

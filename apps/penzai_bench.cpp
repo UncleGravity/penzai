@@ -164,7 +164,8 @@ int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t d
     const auto t_load1 = std::chrono::steady_clock::now();
     const double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
     const double clk_mhz = static_cast<double>((*eng)->clk_hz()) / 1e6;
-    std::printf("Penzai FPGA v9  clk=%.2f MHz  fmt=%s  ddr_used=%.1f MiB  load+seal=%.2f s\n",
+    std::printf("Penzai FPGA v%u  clk=%.2f MHz  fmt=%s  ddr_used=%.1f MiB  load+seal=%.2f s\n",
+                (*eng)->hw_version() & 0xFFFFu,
                 clk_mhz, wfmt == EngineWeightFormat::Q1_0 ? "Q1_0" : "Q2_0",
                 static_cast<double>((*eng)->ddr_bytes_used()) / (1024.0 * 1024.0), load_s);
 
