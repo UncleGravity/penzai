@@ -27,6 +27,6 @@ Focused commands are `zig build lint-rtl`, `zig build test-rtl`,
 suites are available as `zig build synth-rtl-all` and `zig build formal-all`.
 
 The qualified routed target is `f225`. Production and verification outputs are
-generated under `.zig-cache/fpga-build/` and `.zig-cache/fpga-verify/`; generated
+generated under `build/fpga/` and `build/fpga-verify/`; generated
 artifacts do not belong in this source tree. See `build/README.md` for bitstream
 and deployment details and `verify/README.md` for the test registry.

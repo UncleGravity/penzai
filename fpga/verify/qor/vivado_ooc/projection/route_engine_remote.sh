@@ -6,7 +6,7 @@ repo="$(cd "$verify_dir/../.." && pwd)"
 qor_dir="$repo/fpga/verify/qor/vivado_ooc/projection"
 config="$repo/fpga/build/config.env"
 period_ns="${1:-3.333}"
-out_dir="${2:-$repo/.zig-cache/fpga-verify/vivado-ooc/projection-remote}"
+out_dir="${2:-$repo/build/fpga-verify/vivado-ooc/projection-remote}"
 
 test -f "$config" || { echo "ERROR: missing $config" >&2; exit 1; }
 set -a

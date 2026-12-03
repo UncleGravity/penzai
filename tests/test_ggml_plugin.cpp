@@ -11,20 +11,11 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "penzai/types.hpp"
+#include "test_harness.hpp"
 
 using namespace penzai;
 
 namespace {
-
-int g_failures = 0;
-
-#define CHECK(cond)                                                                        \
-    do {                                                                                   \
-        if (!(cond)) {                                                                     \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
-            ++g_failures;                                                                  \
-        }                                                                                  \
-    } while (0)
 
 void fill_gguf_weights(ggml_type type, std::vector<uint8_t>& raw, std::vector<float>& fp32_ref,
                        uint32_t n_out, uint32_t k_in) {
@@ -170,17 +161,15 @@ void run_mul_mat_case(ggml_backend_dev_t dev, ggml_backend_t backend, ggml_type 
     ggml_free(ctx);
 }
 
-}  // namespace
-
-int main() {
+TEST(dlopen_and_mul_mat_all_formats) {
     ggml_backend_reg_t reg = ggml_backend_load(PENZAI_PLUGIN_PATH);
     CHECK(reg != nullptr);
     if (reg == nullptr) {
         std::fprintf(stderr, "ERROR: ggml_backend_load(%s) failed\n", PENZAI_PLUGIN_PATH);
-        return 1;
+        return;
     }
 
-    CHECK(ggml_backend_reg_dev_count(reg) == 1);
+    CHECK_EQ(ggml_backend_reg_dev_count(reg), 1u);
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
     CHECK(dev != nullptr);
     std::printf("Loaded zero-patch ggml plugin: %s (%s)\n",
@@ -195,11 +184,8 @@ int main() {
         run_mul_mat_case(dev, backend, GGML_TYPE_Q8_0, 2, 32, 128, "Q8_0");
         ggml_backend_free(backend);
     }
-
-    if (g_failures == 0) {
-        std::printf("PASS test_ggml_plugin (zero-patch llama.cpp v1.1.0 dlopen + Q1/Q2/Q4/Q8 RTL)\n");
-        return 0;
-    }
-    std::fprintf(stderr, "FAIL test_ggml_plugin: %d failures\n", g_failures);
-    return 1;
 }
+
+}  // namespace
+
+PENZAI_TEST_MAIN("test_ggml_plugin")

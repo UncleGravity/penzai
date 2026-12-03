@@ -38,7 +38,7 @@ analysis_sha256="$({
 } | shasum -a 256 | awk '{print $1}')"
 analysis_id="$(date -u +%Y%m%dT%H%M%SZ)-${git_commit}-${mode}-${variant}"
 remote_output="analysis/$analysis_id"
-local_parent="$repo/.zig-cache/fpga-verify/analysis"
+local_parent="$repo/build/fpga-verify/analysis"
 local_output="$local_parent/$analysis_id"
 
 echo "== sync analysis tools -> $VM:$VM_DIR/tools =="

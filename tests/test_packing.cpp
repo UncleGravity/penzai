@@ -9,22 +9,13 @@
 
 #include "penzai/packing.hpp"
 #include "penzai/types.hpp"
+#include "test_harness.hpp"
 
 using namespace penzai;
 
 namespace {
 
-int g_failures = 0;
-
-#define CHECK(cond)                                                                        \
-    do {                                                                                   \
-        if (!(cond)) {                                                                     \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
-            ++g_failures;                                                                  \
-        }                                                                                  \
-    } while (0)
-
-void test_fp16_roundtrip() {
+TEST(fp16_roundtrip) {
     const float samples[] = {0.0f, -0.0f, 1.0f, -1.0f, 0.5f, 3.25f, -12.75f, 65504.0f, 1e-4f};
     for (float f : samples) {
         const uint16_t h = f32_to_f16_bits(f);
@@ -38,7 +29,7 @@ void test_fp16_roundtrip() {
     }
 }
 
-void test_weight_tile_roundtrip_all_formats() {
+TEST(weight_tile_roundtrip_all_formats) {
     const WeightFormat fmts[] = {
         WeightFormat::Q1_0,
         WeightFormat::Q2_0,
@@ -80,7 +71,7 @@ void test_weight_tile_roundtrip_all_formats() {
     }
 }
 
-void test_gguf_zero_intermediate_repack() {
+TEST(gguf_zero_intermediate_repack) {
     constexpr uint32_t n_out = 16;
     constexpr uint32_t k = 64;
 
@@ -182,7 +173,7 @@ void test_gguf_zero_intermediate_repack() {
     }
 }
 
-void test_dense_projection_and_activation_quant() {
+TEST(dense_projection_and_activation_quant) {
     constexpr uint32_t m = 2;
     constexpr uint32_t n = 40;
     constexpr uint32_t k = 128;
@@ -205,27 +196,14 @@ void test_dense_projection_and_activation_quant() {
     }
 }
 
-void test_scale_and_fadd_exact() {
+TEST(scale_and_fadd_exact) {
     uint32_t p = 0;
     CHECK(scale_dot_to_fp32_bits(100, f32_to_f16_bits(0.5f), f32_to_f16_bits(0.25f), p));
-    CHECK(bits_to_f32(p) == 12.5f);
+    CHECK_EQ(bits_to_f32(p), 12.5f);
     const uint32_t s = penzai_fadd_bits(p, f32_to_bits(3.5f));
-    CHECK(bits_to_f32(s) == 16.0f);
+    CHECK_EQ(bits_to_f32(s), 16.0f);
 }
 
 }  // namespace
 
-int main() {
-    test_fp16_roundtrip();
-    test_weight_tile_roundtrip_all_formats();
-    test_gguf_zero_intermediate_repack();
-    test_dense_projection_and_activation_quant();
-    test_scale_and_fadd_exact();
-
-    if (g_failures == 0) {
-        std::printf("PASS test_packing (all 5 formats, GGUF repack, K32 quant, FP32 arithmetic)\n");
-        return 0;
-    }
-    std::fprintf(stderr, "FAIL test_packing: %d failures\n", g_failures);
-    return 1;
-}
+PENZAI_TEST_MAIN("test_packing")

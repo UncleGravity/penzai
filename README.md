@@ -14,14 +14,14 @@ penzai/
 ├── CMakeLists.txt             # Strict C++20 + Ninja + ASan/UBSan + Verilator + ggml plugin
 ├── flake.nix                  # Stock upstream llama.cpp v1.1.0 (zero patches) + Mac->KR260 apps
 ├── runtime/
-│   ├── include/penzai/        # result.hpp, types.hpp, packing.hpp, device.hpp, fpga_lower.hpp, xrt_mmio.hpp, engine_regs.hpp
-│   ├── core/                  # packing.cpp (5 formats + zero-intermediate GGUF), asic_tiler.cpp (ping-pong), fpga_lower.cpp
-│   ├── drivers/               # asic_wire.cpp (V3 CRC-32C), cpu_ref.cpp, asic_verilator.cpp, asic_kr260.cpp, fpga_plan.cpp, xrt_mmio.cpp
+│   ├── include/penzai/        # result.hpp, types.hpp, packing.hpp, device.hpp, fpga_engine_v9.hpp, xrt_mmio.hpp, engine_regs.hpp
+│   ├── core/                  # packing.cpp (5 formats + zero-intermediate GGUF), asic_tiler.cpp (ping-pong)
+│   ├── drivers/               # asic_wire.cpp (V3 CRC-32C), cpu_ref.cpp, asic_verilator.cpp, asic_kr260.cpp, fpga_engine_v9.cpp, xrt_mmio.cpp
 │   └── ggml/                  # Zero-patch libggml-penzai plugin (-fvisibility=hidden, exports only ggml_backend_init/score)
 ├── apps/
 │   ├── penzai_bench.cpp       # Standalone hardware bring-up & ping-pong benchmark (zero llama.cpp dep)
 │   └── audio_ffn.cpp          # Standalone FastConformer SHERRY34/Q2_0 audio FFN runner (zero llama.cpp dep)
-├── tests/                     # test_packing, test_asic_wire, test_fpga_lower, test_ggml_plugin
+├── tests/                     # test_harness.hpp, test_packing, test_asic_wire, test_fpga_engine_v9, test_asic_bridge_cosim, test_ggml_plugin
 └── fpga/
     ├── rtl/                   # Production KR260 LLM engine Verilog (untouched)
     ├── bridge/                # Minimal KR260 AXI-Lite TX/RX FIFO bridge for the GF180 ASIC (axi_asic_bridge.sv)

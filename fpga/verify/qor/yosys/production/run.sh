@@ -3,7 +3,7 @@ set -euo pipefail
 
 verify_dir="$(cd "$(dirname "$0")"; while [[ ! -f production_sources.sh ]]; do cd ..; done; pwd)"
 repo="$(cd "$verify_dir/../.." && pwd)"
-out="$repo/.zig-cache/fpga-verify/yosys/production-map"
+out="$repo/build/fpga-verify/yosys/production-map"
 mkdir -p "$out"
 
 # shellcheck source=../../../verify/production_sources.sh

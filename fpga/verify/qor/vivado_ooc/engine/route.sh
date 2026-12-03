@@ -4,7 +4,7 @@ set -euo pipefail
 verify_dir="$(cd "$(dirname "$0")"; while [[ ! -f production_sources.sh ]]; do cd ..; done; pwd)"
 repo="$(cd "$verify_dir/../.." && pwd)"
 period_ns="${1:-3.333}"
-out_dir="${2:-$repo/.zig-cache/fpga-verify/vivado-ooc/engine}"
+out_dir="${2:-$repo/build/fpga-verify/vivado-ooc/engine}"
 manifest="$repo/fpga/verify/qor/vivado_ooc/engine/sources.f"
 
 command -v vivado >/dev/null 2>&1 || {

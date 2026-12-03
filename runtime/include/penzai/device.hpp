@@ -9,6 +9,7 @@
 #include "penzai/packing.hpp"
 #include "penzai/result.hpp"
 #include "penzai/types.hpp"
+#include "penzai/xrt_mmio.hpp"
 
 namespace penzai {
 
@@ -68,47 +69,11 @@ private:
 // 1. Bit-exact Profile-2 Rev 2 software ASIC emulator (full 16 KiB SRAM + V3 CRC + STATS).
 [[nodiscard]] std::unique_ptr<WireTransport> make_cpu_ref_transport();
 
-// 2. KR260 AXI-Lite FIFO bridge transport (talks to stream_link_host.sv -> GF180 ASIC socket).
+// 2. KR260 AXI-Lite FIFO bridge transport (talks to axi_asic_bridge.sv -> GF180 ASIC socket).
 [[nodiscard]] Result<std::unique_ptr<WireTransport>> make_kr260_asic_transport(uint64_t mmio_base = 0xA0010000ULL);
+[[nodiscard]] Result<std::unique_ptr<WireTransport>> make_kr260_asic_transport_with_window(std::unique_ptr<RegWindow> win);
 
 // 3. In-process Verilator GF180 Profile-2 Rev 2 RTL transport (enabled when built with PENZAI_WITH_VERILATOR).
 [[nodiscard]] Result<std::unique_ptr<WireTransport>> make_verilator_asic_transport();
-
-// ==================== KR260 Resident Command-Plan FPGA Device ====================
-
-struct FpgaPlanRequest {
-    uint64_t plan_ddr_addr = 0;
-    uint32_t record_count = 0;
-    uint32_t tag = 0;
-    uint32_t position = 0;
-    uint32_t token_count = 1;
-    std::array<uint32_t, 8> token_ids{};
-    uint64_t logits_ddr_addr = 0;  // Non-zero when bitstream writes full FP32 logits to DDR
-    uint32_t vocab_size = 0;
-};
-
-struct FpgaPlanCompletion {
-    uint32_t status = 0;
-    uint64_t cycles = 0;
-    uint32_t completed_records = 0;
-    uint32_t winning_token = 0;
-    float winning_logit = 0.0f;
-    bool has_full_logits = false;
-};
-
-class FpgaPlanDevice {
-public:
-    virtual ~FpgaPlanDevice() = default;
-    [[nodiscard]] virtual Status check_identity() = 0;
-    [[nodiscard]] virtual Result<FpgaPlanCompletion> execute_plan(const FpgaPlanRequest& req) = 0;
-    [[nodiscard]] virtual uint64_t ddr_alloc(size_t bytes, size_t alignment = 128) = 0;
-    virtual void ddr_free(uint64_t addr) = 0;
-    [[nodiscard]] virtual Status ddr_write(uint64_t addr, std::span<const uint8_t> data) = 0;
-    [[nodiscard]] virtual Status ddr_read(uint64_t addr, std::span<uint8_t> out) = 0;
-};
-
-[[nodiscard]] Result<std::unique_ptr<FpgaPlanDevice>> open_kr260_fpga_device(
-    uint64_t mmio_base = 0xA0000000ULL,
-    size_t ddr_heap_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL);
 
 }  // namespace penzai

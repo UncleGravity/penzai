@@ -108,15 +108,10 @@ set(PENZAI_RUNTIME_SOURCES
     runtime/drivers/asic_wire.cpp
     runtime/drivers/cpu_ref.cpp
     runtime/drivers/xrt_mmio.cpp
-    runtime/drivers/fpga_plan.cpp
     runtime/drivers/fpga_engine_v9.cpp
     runtime/drivers/asic_kr260.cpp
     runtime/drivers/asic_verilator.cpp
 )
-
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/fpga_lower.cpp")
-    list(APPEND PENZAI_RUNTIME_SOURCES runtime/core/fpga_lower.cpp)
-endif()
 
 add_library(penzai_runtime STATIC ${PENZAI_RUNTIME_SOURCES})
 set_target_properties(penzai_runtime PROPERTIES
@@ -199,11 +194,40 @@ if(PENZAI_BUILD_TESTS)
     add_test(NAME test_asic_wire COMMAND test_asic_wire)
     set_tests_properties(test_asic_wire PROPERTIES LABELS "cpp")
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fpga_lower.cpp")
-        add_executable(test_fpga_lower tests/test_fpga_lower.cpp)
-        target_link_libraries(test_fpga_lower PRIVATE penzai_runtime penzai_warnings)
-        add_test(NAME test_fpga_lower COMMAND test_fpga_lower)
-        set_tests_properties(test_fpga_lower PROPERTIES LABELS "cpp")
+    add_executable(test_fpga_engine_v9 tests/test_fpga_engine_v9.cpp)
+    target_link_libraries(test_fpga_engine_v9 PRIVATE penzai_runtime penzai_warnings)
+    add_test(NAME test_fpga_engine_v9 COMMAND test_fpga_engine_v9)
+    set_tests_properties(test_fpga_engine_v9 PROPERTIES LABELS "cpp")
+
+    if(PENZAI_RTL_TARGET AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_asic_bridge_cosim.cpp")
+        add_library(penzai_bridge_rtl STATIC)
+        set_target_properties(penzai_bridge_rtl PROPERTIES
+            POSITION_INDEPENDENT_CODE ON
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
+        )
+        verilate(penzai_bridge_rtl
+            SOURCES
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/asic_bridge_cosim_top.sv"
+                "${CMAKE_CURRENT_SOURCE_DIR}/fpga/bridge/axi_asic_bridge.sv"
+                ${RTL_SOURCES}
+            TOP_MODULE asic_bridge_cosim_top
+            PREFIX Vasic_bridge_cosim_top
+            DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/verilated_bridge"
+            VERILATOR_ARGS -j 0 --Wno-fatal -DBEHAVIORAL_SRAM -DSYNCHRONOUS_STATE_RESET
+        )
+        target_compile_options(penzai_bridge_rtl PRIVATE -O2 -fno-exceptions -w)
+        if(PENZAI_SANITIZERS)
+            target_compile_options(penzai_bridge_rtl PRIVATE -fsanitize=address,undefined)
+        endif()
+
+        add_executable(test_asic_bridge_cosim tests/test_asic_bridge_cosim.cpp)
+        set_source_files_properties(tests/test_asic_bridge_cosim.cpp PROPERTIES
+            COMPILE_OPTIONS "-frtti"
+        )
+        target_link_libraries(test_asic_bridge_cosim PRIVATE penzai_runtime penzai_bridge_rtl penzai_warnings)
+        add_test(NAME test_asic_bridge_cosim COMMAND test_asic_bridge_cosim)
+        set_tests_properties(test_asic_bridge_cosim PROPERTIES LABELS "cpp")
     endif()
 
     if(PENZAI_WITH_GGML AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ggml_plugin.cpp")

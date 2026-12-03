@@ -19,7 +19,7 @@ zig build formal-all
 ```
 
 Each suite also has a focused `zig build verify-<suite>` step. Verification
-outputs belong under `.zig-cache/fpga-verify/`; they are not source artifacts.
+outputs belong under `build/fpga-verify/`; they are not source artifacts.
 
 `formal/` contains only harnesses and proofs for RTL in the production source
 manifest. See `formal/README.md` for coverage and known gaps.

@@ -18,7 +18,7 @@ Run the default set plus deeper induction, liveness, and cover tasks:
 nix develop -c zig build formal-all
 ```
 
-Generated proof artifacts belong under `.zig-cache/fpga-verify/formal/` and must
+Generated proof artifacts belong under `build/fpga-verify/formal/` and must
 not be written beside these sources.
 
 ## Current suites

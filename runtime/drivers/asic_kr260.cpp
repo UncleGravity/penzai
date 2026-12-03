@@ -93,12 +93,17 @@ private:
 
 }  // namespace
 
+Result<std::unique_ptr<WireTransport>> make_kr260_asic_transport_with_window(std::unique_ptr<RegWindow> win) {
+    if (win == nullptr) return Error{ErrorCode::InvalidArgument, "null RegWindow for KR260 ASIC bridge"};
+    auto transport = std::make_unique<Kr260AsicTransport>(std::move(win));
+    PENZAI_TRY_STATUS(transport->check_magic());
+    return std::unique_ptr<WireTransport>(std::move(transport));
+}
+
 Result<std::unique_ptr<WireTransport>> make_kr260_asic_transport(uint64_t mmio_base) {
     auto win = open_devmem_window(mmio_base);
     if (!win) return win.error();
-    auto transport = std::make_unique<Kr260AsicTransport>(std::move(*win));
-    PENZAI_TRY_STATUS(transport->check_magic());
-    return std::unique_ptr<WireTransport>(std::move(transport));
+    return make_kr260_asic_transport_with_window(std::move(*win));
 }
 
 }  // namespace penzai

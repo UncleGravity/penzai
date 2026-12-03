@@ -17,6 +17,6 @@ else
     -Mshared="$repo/shared/root.zig" > "$recipe_file"
 fi
 [[ "$(wc -l < "$recipe_file")" -eq 454 ]]
-mkdir -p "$repo/.zig-cache/fpga-verify/installed-q8"
+mkdir -p "$repo/build/fpga-verify/installed-q8"
 bash "$here/../datapath/run.sh" +q8views +recipes="$recipe_file" | \
-  tee "$repo/.zig-cache/fpga-verify/installed-q8/results.log"
+  tee "$repo/build/fpga-verify/installed-q8/results.log"

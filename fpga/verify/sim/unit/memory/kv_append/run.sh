@@ -3,7 +3,7 @@ set -euo pipefail
 
 verify_dir="$(cd "$(dirname "$0")"; while [[ ! -f production_sources.sh ]]; do cd ..; done; pwd)"
 repo="$(cd "$verify_dir/../.." && pwd)"
-obj="$repo/.zig-cache/penzai-kv-append-obj"
+obj="$repo/build/fpga-verify/penzai-kv-append-obj"
 rm -rf "$obj"
 mkdir -p "$obj"
 verilator --binary --timing -Wall -Wno-fatal --top-module tb \

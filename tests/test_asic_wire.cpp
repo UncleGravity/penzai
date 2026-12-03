@@ -8,20 +8,11 @@
 #include "penzai/device.hpp"
 #include "penzai/packing.hpp"
 #include "penzai/types.hpp"
+#include "test_harness.hpp"
 
 using namespace penzai;
 
 namespace {
-
-int g_failures = 0;
-
-#define CHECK(cond)                                                                        \
-    do {                                                                                   \
-        if (!(cond)) {                                                                     \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
-            ++g_failures;                                                                  \
-        }                                                                                  \
-    } while (0)
 
 void verify_info_and_4k_burst(AsicClient& client, const char* label) {
     CHECK(client.reset().ok());
@@ -107,7 +98,7 @@ std::vector<float> run_projection_on(
     return out;
 }
 
-void test_all_formats_cpu_ref_vs_verilator() {
+TEST(all_formats_cpu_ref_vs_verilator) {
     AsicClient ref_client(make_cpu_ref_transport());
     verify_info_and_4k_burst(ref_client, "cpu-ref");
 
@@ -237,12 +228,4 @@ void test_all_formats_cpu_ref_vs_verilator() {
 
 }  // namespace
 
-int main() {
-    test_all_formats_cpu_ref_vs_verilator();
-    if (g_failures == 0) {
-        std::printf("PASS test_asic_wire\n");
-        return 0;
-    }
-    std::fprintf(stderr, "FAIL test_asic_wire: %d failures\n", g_failures);
-    return 1;
-}
+PENZAI_TEST_MAIN("test_asic_wire")

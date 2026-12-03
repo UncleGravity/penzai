@@ -2,7 +2,7 @@
 # build.sh - drive the production Penzai Vivado bitstream build on the VM.
 #
 # Syncs the closed production RTL set and generated register artifacts, runs
-# Vivado, and fetches the .bit/.bit.bin under .zig-cache/fpga-build. Run after
+# Vivado, and fetches the .bit/.bit.bin under build/fpga/<target>. Run after
 # `cp config.env.example config.env`.
 #
 #   ./build.sh                              # clean engine build; uses VARIANT from config.env

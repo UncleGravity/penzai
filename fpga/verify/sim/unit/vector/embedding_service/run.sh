@@ -3,7 +3,7 @@ set -euo pipefail
 
 verify_dir="$(cd "$(dirname "$0")"; while [[ ! -f production_sources.sh ]]; do cd ..; done; pwd)"
 repo="$(cd "$verify_dir/../.." && pwd)"
-OBJ="$repo/.zig-cache/penzai-embedding-service-obj"
+OBJ="$repo/build/fpga-verify/penzai-embedding-service-obj"
 rm -rf "$OBJ"
 mkdir -p "$OBJ"
 
