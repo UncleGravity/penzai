@@ -8,7 +8,7 @@ source "$repo/fpga/verify/production_sources.sh"
 penzai_load_production_rtl "$repo"
 
 [[ -f "$repo/fpga/regmap/engine_regs.vh" ]] || {
-  echo "ERROR: missing generated register contract; run 'zig build regmap'" >&2
+  echo "ERROR: missing generated register contract; run 'python3 fpga/scripts/gen_rtl_tables.py'" >&2
   exit 1
 }
 

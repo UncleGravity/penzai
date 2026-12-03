@@ -192,15 +192,18 @@ if(PENZAI_BUILD_TESTS)
     add_executable(test_packing tests/test_packing.cpp)
     target_link_libraries(test_packing PRIVATE penzai_runtime penzai_warnings)
     add_test(NAME test_packing COMMAND test_packing)
+    set_tests_properties(test_packing PROPERTIES LABELS "cpp")
 
     add_executable(test_asic_wire tests/test_asic_wire.cpp)
     target_link_libraries(test_asic_wire PRIVATE penzai_runtime penzai_warnings)
     add_test(NAME test_asic_wire COMMAND test_asic_wire)
+    set_tests_properties(test_asic_wire PROPERTIES LABELS "cpp")
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fpga_lower.cpp")
         add_executable(test_fpga_lower tests/test_fpga_lower.cpp)
         target_link_libraries(test_fpga_lower PRIVATE penzai_runtime penzai_warnings)
         add_test(NAME test_fpga_lower COMMAND test_fpga_lower)
+        set_tests_properties(test_fpga_lower PROPERTIES LABELS "cpp")
     endif()
 
     if(PENZAI_WITH_GGML AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ggml_plugin.cpp")
@@ -220,5 +223,79 @@ if(PENZAI_BUILD_TESTS)
             PENZAI_PLUGIN_PATH="$<TARGET_FILE:ggml-penzai>"
         )
         add_test(NAME test_ggml_plugin COMMAND test_ggml_plugin)
+        set_tests_properties(test_ggml_plugin PROPERTIES LABELS "cpp")
+    endif()
+
+    # ==================== FPGA RTL Verification Suites (CTest Labels) ====================
+    # Run via `ctest -L rtl-lint`, `ctest -L rtl-sim -j`, `ctest -L rtl-formal -j`, `ctest -L rtl-qor -j`,
+    # or single-suite regex `ctest -R <name>` (e.g. `ctest -R attention`).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/lint/run.sh")
+        find_program(PYTHON3_BIN python3)
+        find_program(BASH_BIN bash)
+        find_program(VERILATOR_LINT_BIN verilator)
+        find_program(SBY_BIN sby)
+
+        if(PYTHON3_BIN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fpga/scripts/gen_rtl_tables.py")
+            add_test(NAME rtl_regmap_check
+                COMMAND "${PYTHON3_BIN}" "${CMAKE_CURRENT_SOURCE_DIR}/fpga/scripts/gen_rtl_tables.py" --check)
+            set_tests_properties(rtl_regmap_check PROPERTIES LABELS "rtl-lint")
+        endif()
+        if(BASH_BIN)
+            add_test(NAME rtl_check_sources
+                COMMAND "${BASH_BIN}" "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/check_sources.sh")
+            set_tests_properties(rtl_check_sources PROPERTIES LABELS "rtl-lint")
+
+            if(VERILATOR_LINT_BIN)
+                add_test(NAME rtl_lint_engine
+                    COMMAND "${BASH_BIN}" "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/lint/run.sh")
+                set_tests_properties(rtl_lint_engine PROPERTIES LABELS "rtl-lint")
+
+                add_test(NAME rtl_lint_asic_bridge
+                    COMMAND "${VERILATOR_LINT_BIN}" --lint-only -Wall
+                        "${CMAKE_CURRENT_SOURCE_DIR}/fpga/bridge/axi_asic_bridge.sv")
+                set_tests_properties(rtl_lint_asic_bridge PROPERTIES LABELS "rtl-lint")
+
+                file(GLOB_RECURSE RTL_SIM_SCRIPTS CONFIGURE_DEPENDS
+                    "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/sim/unit/*/run.sh"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/sim/unit/*/*/run.sh"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/sim/integration/*/run.sh"
+                )
+                foreach(script IN LISTS RTL_SIM_SCRIPTS)
+                    file(RELATIVE_PATH rel "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/sim" "${script}")
+                    get_filename_component(rel_dir "${rel}" DIRECTORY)
+                    string(REPLACE "/" "_" tname "rtl_sim_${rel_dir}")
+                    add_test(NAME "${tname}" COMMAND "${BASH_BIN}" "${script}")
+                    set_tests_properties("${tname}" PROPERTIES LABELS "rtl-sim")
+                endforeach()
+            endif()
+
+            file(GLOB_RECURSE RTL_QOR_SCRIPTS CONFIGURE_DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/qor/yosys/*/run.sh"
+            )
+            foreach(script IN LISTS RTL_QOR_SCRIPTS)
+                file(RELATIVE_PATH rel "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/qor/yosys" "${script}")
+                get_filename_component(rel_dir "${rel}" DIRECTORY)
+                string(REPLACE "/" "_" tname "rtl_qor_${rel_dir}")
+                add_test(NAME "${tname}" COMMAND "${BASH_BIN}" "${script}")
+                set_tests_properties("${tname}" PROPERTIES LABELS "rtl-qor")
+            endforeach()
+        endif()
+
+        if(SBY_BIN)
+            file(GLOB_RECURSE RTL_FORMAL_SBY CONFIGURE_DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/formal/*.sby"
+            )
+            foreach(sby_file IN LISTS RTL_FORMAL_SBY)
+                file(RELATIVE_PATH rel "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/formal" "${sby_file}")
+                get_filename_component(rel_dir "${rel}" DIRECTORY)
+                get_filename_component(sby_dir "${sby_file}" DIRECTORY)
+                get_filename_component(sby_name "${sby_file}" NAME)
+                string(REPLACE "/" "_" tname "rtl_formal_${rel_dir}")
+                add_test(NAME "${tname}"
+                    COMMAND "${SBY_BIN}" -f -d "${CMAKE_CURRENT_BINARY_DIR}/sby/${tname}" "${sby_name}"
+                    WORKING_DIRECTORY "${sby_dir}")
+                set_tests_properties("${tname}" PROPERTIES LABELS "rtl-formal")
+            endforeach()
+        endif()
     endif()
 endif()

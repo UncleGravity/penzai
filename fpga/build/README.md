@@ -1,45 +1,34 @@
-# FPGA build
+# KR260 FPGA Bitstream Build & Deploy (`fpga/build/`)
 
-This directory contains the production KR260 bitstream flow. The closed input
-set is `sources.f`; it contains 55 Verilog sources and four headers. Nothing
-outside that manifest may enter the production project.
+Parameterized Vivado build and `xmutil` deployment scripts supporting both KR260 targets:
+- `--target engine` (default, `f225`, `0xA0000000`): full resident LLM inference engine (`fpga/rtl/`).
+- `--target asic-bridge` (`f100`, `0xA0010000`): minimal AXI-Lite TX/RX FIFO bridge (`fpga/bridge/axi_asic_bridge.sv`) for the GF180 Profile-2 Rev 2 ASIC socket.
 
-The qualified target is `f225`. Build artifacts are written under
-`.zig-cache/fpga-build/`, and the promoted image is
-`.zig-cache/fpga-build/penzai-f225.bit.bin`.
+## Setup
 
 ```sh
-zig build regmap
-cd fpga/build
 cp config.env.example config.env
-./build.sh f225
-./deploy.sh f225
+# Edit VM, VM_DIR, BOARD, PENZAI_SSH_IDENTITY
 ```
 
-`build.sh --incremental` may reuse the last timing-clean checkpoint for the
-same frequency. Experimental frequencies and incremental runs remain in their
-run bundles, but only a clean `f225` build can replace the promoted image and
-`latest` link. `deploy.sh` accepts only a completed, clean, hash-matched `f225`
-run bundle and installs the app as `/lib/firmware/xilinx/penzai`.
+## Regenerating Register & LUT Headers
 
-Before Vivado starts, the driver resets the remote RTL directory and verifies
-the name and SHA-256 digest of every copied source against the local closed
-input set. Vivado independently checks that the copied directory exactly
-matches `sources.f`. Synthesis and routing must each contain exactly 695
-DSP48E2 and eight URAM288 primitives.
+Whenever `fpga/regmap/engine.regmap` changes, regenerate `engine_regs.vh`, `engine_address_map.tcl`, `runtime/include/penzai/engine_regs.hpp`, and verify the Flash/SwiGLU LUTs:
 
-Routed methodology errors and new critical warnings fail the build. The two
-clock-wizard findings observed on the qualified design, `TIMING-2` and
-`TIMING-4`, are allowed at most once each and are recorded explicitly. The
-known `TIMING-28` warnings remain recorded rather than treated as signoff
-failures.
+```sh
+python3 ../scripts/gen_rtl_tables.py
+```
 
-The build preserves the deployed MMIO identity and layout contract:
+## Building Bitstreams (Full VM Parallelism)
 
-- ID `0xB05A4000`
-- interface version `0x00010007`
-- layout hash `0xC255C7A52FC14A79`
-- control base `0xA0000000`
+`build.bat` and `build.tcl` auto-scale `VIVADO_THREADS` and `VIVADO_JOBS` to `%NUMBER_OF_PROCESSORS%` on the Vivado VM (override via env vars if needed). Artifacts land under `build/fpga/<target>/`.
 
-Run `zig build verify-rtl` before a production build. The local structural gate
-requires exactly 695 DSP48E2 cells and eight URAM288 cells.
+```sh
+# Production KR260 LLM engine (f225)
+./build.sh --target engine f225
+./deploy.sh --target engine f225
+
+# Minimal GF180 ASIC bridge (f100)
+./build.sh --target asic-bridge f100
+./deploy.sh --target asic-bridge f100
+```

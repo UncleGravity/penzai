@@ -1,86 +1,45 @@
-# CLI
+# Penzai v2 CLI & Apps Reference
 
-The host CLI accepts one TCP device form: `tcp:HOST:PORT`. Its default is
-`tcp:127.0.0.1:29092`.
+Penzai v2 removes the legacy custom `penzai` / `penzaid` RPC CLIs in favor of **stock upstream `llama.cpp v1.1.0`** (`llama-cli`, `llama-server`) plus two standalone zero-`llama.cpp` apps (`penzai_bench`, `audio_ffn`).
 
-## Commands
+## 1. Stock `llama.cpp v1.1.0` with `libggml-penzai`
 
-```text
-penzai run -m MODEL.gguf [OPTIONS]
-penzai serve -m MODEL.gguf [OPTIONS]
-penzai benchmark inference -m MODEL.gguf [OPTIONS]
-penzai benchmark hardware -m MODEL.gguf [OPTIONS]
-penzai verify logits -m MODEL.gguf [OPTIONS]
-penzai inspect device [--device tcp:HOST:PORT]
-penzai help
-```
+Select the hardware backend via `PENZAI_BACKEND` and point `GGML_BACKEND_PATH` at `libggml-penzai.{so,dylib}`:
 
-`run` generates one greedy sequence. `serve` replaces the CLI process with the
-patched `llama-server` and fixes executor parallelism at one. `benchmark
-inference` reports end-to-end and aggregate device timing. `benchmark hardware`
-also prints every production recorder counter for prefill and decode. `verify
-logits` compares the FPGA winner and winning logit with llama.cpp's CPU path.
-
-Common inference options:
-
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `-m`, `--model` | required | GGUF model path |
-| `--device` | `tcp:127.0.0.1:29092` | daemon endpoint |
-| `--prompt` | `Hello` | input text |
-| `--prompt-tokens` | tokenized length | repeat the prompt tokens to an exact test length |
-| `--max-tokens` | `16` | maximum generated or verified steps |
-| `--context` | `4096` | llama context size |
-| `--batch` | `32` | logical prompt batch size |
-| `--ubatch` | `16` | physical prompt batch size |
-| `--metrics` | command-specific | `none`, `summary`, or `full` |
-| `--raw-prompt` | off | bypass the model chat template |
-| `--think` | off | enable template thinking mode |
-| `--exact-tokens` | off | do not stop at end-of-generation tokens |
-
-`run` also accepts `--token-ids`. `verify logits` accepts `--tolerance`, which
-defaults to `0.25`. `serve` accepts the HTTP listener options `--host` and
-`--port`; they default to `127.0.0.1:8080`. Its context, batch, and microbatch
-defaults are `4096`, `32`, and `16`, and it accepts `--parallel 1` only.
-Serving is fixed to metrics `none`; `--metrics summary` and `full` are rejected
-until llama-server has an observable metrics endpoint.
-
-`benchmark inference` and `benchmark hardware` raise `--metrics none` to
-`summary`. `--metrics full` is reserved for a future versioned diagnostic-bank
-contract and is rejected by current software.
-
-## llama.cpp
-
-The Nix wrappers select the dynamic backend and required executor flags. They
-use context, batch, and microbatch defaults of `4096`, `32`, and `16`; later
-command-line arguments may override those sizes:
+| `PENZAI_BACKEND` | Target |
+| --- | --- |
+| `fpga` | KR260 resident engine v9 (`0xA0000000`, `penzai-f225`) — full-graph offload |
+| `asic` | GF180 Profile-2 Rev 2 ASIC via KR260 AXI-Lite FIFO bridge (`0xA0010000`) |
+| `asic-sim` | Live in-process Verilator GF180 Profile-2 Rev 2 RTL (`MAX_ACTIVE_BANKS <= 1`) |
+| `cpu-ref` | Bit-exact Profile-2 Rev 2 software emulator |
 
 ```sh
-nix run .#llama-cli-penzai -- \
-  -m models/Bonsai-1.7B/Bonsai-1.7B-Q1_0.gguf \
-  -p "hello" -n 64 -no-cnv
+# Interactive CLI on KR260 FPGA
+sudo PENZAI_BACKEND=fpga GGML_BACKEND_PATH=/opt/penzai/bin/libggml-penzai.so \
+  /opt/penzai/bin/llama-cli -m /opt/penzai/models/Bonsai-1.7B-Q1_0.gguf \
+  --device PenzaiFPGA0 -ngl 999 -c 4096 --temp 0 --no-warmup
 
-nix run .#llama-server-penzai -- \
-  -m models/Bonsai-1.7B/Bonsai-1.7B-Q1_0.gguf \
-  --host 127.0.0.1 --port 8080
+# OpenAI-compatible HTTP server + Web UI from your Mac (SSH port-forwarded to :8080)
+BOARD=ubuntu@192.168.1.50 PENZAI_BACKEND=fpga nix run .#serve-kr260 -- \
+  -m /opt/penzai/models/Bonsai-1.7B-Q1_0.gguf -c 4096
 ```
 
-The packaged `penzai serve` launches that same server:
+## 2. Standalone `penzai_bench` (Zero `llama.cpp` Dependency)
 
 ```sh
-nix run .#penzai -- serve \
-  -m models/Bonsai-1.7B/Bonsai-1.7B-Q1_0.gguf \
-  --host 127.0.0.1 --port 8080
+# KR260 FPGA end-to-end Bonsai-1.7B tok/s benchmark
+penzai_bench --backend fpga --model /opt/penzai/models/Bonsai-1.7B-Q1_0.gguf --prefill 8 --tokens 128
+
+# GF180 Profile-2 Rev 2 ASIC ping-pong overlap & STATS benchmark (Verilator or KR260)
+penzai_bench --backend asic-sim --format q4 --m 4 --n 128 --k 256
+penzai_bench --backend asic --mmio 0xA0010000 --format sherry --m 4 --n 128 --k 256
 ```
 
-These commands expect `nix run .#serve-penzaid` to remain attached in another
-terminal. That helper owns the SSH tunnel for the default localhost endpoint.
+## 3. Standalone `audio_ffn` (Zero `llama.cpp` Dependency)
 
-The executor supports one causal text sequence, greedy sampling, and one winner
-logit. Context shifting, prompt/KV reuse, state save and restore, embeddings,
-encoders, speculative decoding, multimodal input, adapters, control vectors,
-and backend samplers are rejected.
+Runs FastConformer ternary (`SHERRY34` / `Q2_0`) audio classifier FFN layers directly on `libpenzai_runtime`:
 
-The 4096-token default fits the 1500 MiB development heap for 1.7B Q1/Q2 and
-4B Q1. The larger 4B Q2 and 8B Q1 resident images require an explicit smaller
-`--context` value; the qualified 8B Q1 configuration uses 513 tokens.
+```sh
+audio_ffn --backend asic-sim --frames 4
+audio_ffn --backend asic-sim --frames 4 --layer-dir /path/to/extracted_layer_npy
+```

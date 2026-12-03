@@ -127,9 +127,17 @@
             '';
           };
 
+          sshHelper = ''
+            SSH_ARGS=(-o BatchMode=yes -o ConnectTimeout=10)
+            if [ -n "''${PENZAI_SSH_IDENTITY:-}" ]; then
+              SSH_ARGS+=(-o IdentityAgent=none -o IdentitiesOnly=yes -i "$PENZAI_SSH_IDENTITY")
+            fi
+          '';
+
           deploy-kr260 = pkgs.writeShellApplication {
             name = "deploy-kr260";
-            runtimeInputs = [ pkgs.cmake pkgs.ninja pkgs.openssh pkgs.rsync ];
+            # zig is used purely as a hermetic aarch64-linux-gnu.2.39 C++20 cross-compiler (zero .zig code).
+            runtimeInputs = [ pkgs.cmake pkgs.ninja pkgs.zig pkgs.openssh pkgs.rsync ];
             text = ''
               set -euo pipefail
               export LLAMA_CPP_SRC="${llama-cpp-src}"
@@ -142,11 +150,12 @@
             runtimeInputs = [ pkgs.openssh pkgs.rsync ];
             text = ''
               set -euo pipefail
+              ${sshHelper}
               BOARD="''${BOARD:-ubuntu@192.168.1.50}"
               REMOTE_DIR="''${PENZAI_REMOTE_DIR:-/opt/penzai/models}"
               SRC="''${1:-./models}"
               echo "== syncing $SRC -> $BOARD:$REMOTE_DIR =="
-              rsync -avP "$SRC" "$BOARD:$REMOTE_DIR/"
+              rsync -avP -e "ssh ''${SSH_ARGS[*]}" "$SRC" "$BOARD:$REMOTE_DIR/"
             '';
           };
 
@@ -155,14 +164,17 @@
             runtimeInputs = [ pkgs.openssh ];
             text = ''
               set -euo pipefail
+              ${sshHelper}
               BOARD="''${BOARD:-ubuntu@192.168.1.50}"
               REMOTE_DIR="''${PENZAI_REMOTE_DIR:-/opt/penzai}"
               PORT="''${PENZAI_PORT:-8080}"
               BACKEND="''${PENZAI_BACKEND:-fpga}"
               echo "== forwarding http://127.0.0.1:$PORT -> $BOARD (PENZAI_BACKEND=$BACKEND) =="
-              exec ssh -o ServerAliveInterval=15 -L "127.0.0.1:$PORT:127.0.0.1:$PORT" "$BOARD" \
+              exec ssh "''${SSH_ARGS[@]}" -o ServerAliveInterval=15 \
+                -L "127.0.0.1:$PORT:127.0.0.1:$PORT" "$BOARD" \
                 "sudo PENZAI_BACKEND='$BACKEND' GGML_BACKEND_PATH='$REMOTE_DIR/bin/libggml-penzai.so' \
                  '$REMOTE_DIR/bin/llama-server' --device PenzaiFPGA0 -ngl 999 --temp 0 --no-warmup \
+                 --parallel 1 --no-context-shift --cache-ram 0 \
                  --host 127.0.0.1 --port '$PORT' $*"
             '';
           };
@@ -172,9 +184,10 @@
             runtimeInputs = [ pkgs.openssh ];
             text = ''
               set -euo pipefail
+              ${sshHelper}
               BOARD="''${BOARD:-ubuntu@192.168.1.50}"
               REMOTE_DIR="''${PENZAI_REMOTE_DIR:-/opt/penzai}"
-              exec ssh "$BOARD" "sudo '$REMOTE_DIR/bin/penzai_bench' $*"
+              exec ssh "''${SSH_ARGS[@]}" "$BOARD" "sudo '$REMOTE_DIR/bin/penzai_bench' $*"
             '';
           };
 
@@ -212,6 +225,7 @@
               pkgs.sby
               pkgs.openssh
               pkgs.rsync
+              pkgs.zig
             ];
             LLAMA_CPP_SRC = "${llama-cpp-src}";
           };

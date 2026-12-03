@@ -77,6 +77,7 @@ bool map_ggml_weight_type(ggml_type t, WeightFormat& out_fmt, uint32_t& out_k_al
 struct PenzaiBackendContext {
     PenzaiDeviceContext* dev_ctx = nullptr;
     std::unique_ptr<AsicClient> asic_client;
+    uint32_t fpga_kv_pos = 0;
 };
 
 const char* penzai_backend_get_name(ggml_backend_t backend) {
@@ -308,6 +309,14 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
             std::fprintf(stderr, "penzai(fpga): clear_run failed: %s\n", st.error().message.c_str());
             return GGML_STATUS_FAILED;
         }
+        ctx.fpga_kv_pos = 0u;
+    } else if (base_pos > ctx.fpga_kv_pos) {
+        // Forward gap past written KV history is invalid; prefix reuse (base_pos <= fpga_kv_pos) is native.
+        std::fprintf(stderr,
+                     "penzai(fpga): KV gap detected (got pos=%u > hw_kv=%u); "
+                     "run llama-server with --parallel 1 --no-context-shift\n",
+                     base_pos, ctx.fpga_kv_pos);
+        return GGML_STATUS_FAILED;
     }
 
     std::vector<uint32_t> tokens(n_tokens);
@@ -333,6 +342,7 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
         if (is_last) final_step = *step;
         offset += chunk;
     }
+    ctx.fpga_kv_pos = base_pos + n_tokens;
 
     // Materialize greedy FP32 logits in result_output (-INFINITY everywhere, winning_logit at winner)
     // so stock unpatched llama.cpp greedy sampling (--temp 0) picks the exact hardware token!
