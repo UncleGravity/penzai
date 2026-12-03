@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main, v2-cpp-unified]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp-and-plugin:
+    name: C++20 Runtime & ggml Plugin (ASan+UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout stock upstream llama.cpp v1.1.0 (zero patches)
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: v1.1.0
+          path: _deps/llama.cpp
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang
+
+      - name: Build & test C++20 runtime (ASan + UBSan)
+        run: |
+          make CMAKE_FLAGS="-G Ninja -DCMAKE_CXX_COMPILER=clang++ -DPENZAI_SANITIZERS=ON -DPENZAI_WITH_VERILATOR=OFF" test
+
+      - name: Build & test zero-patch libggml-penzai plugin
+        run: |
+          make LLAMA_CPP_SRC="$PWD/_deps/llama.cpp" \
+            CMAKE_FLAGS="-G Ninja -DCMAKE_CXX_COMPILER=clang++ -DPENZAI_SANITIZERS=ON -DPENZAI_WITH_VERILATOR=OFF" \
+            test-plugin
+
+  rtl-lint:
+    name: FPGA RTL Lint & Regmap Check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Verilator & CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build verilator python3
+
+      - name: Run rtl-lint suite
+        run: |
+          make CMAKE_FLAGS="-G Ninja -DPENZAI_SANITIZERS=OFF -DPENZAI_WITH_VERILATOR=OFF" rtl-lint
+
+  rtl-sim:
+    name: FPGA RTL Verilator Simulations
+    runs-on: ubuntu-24.04
+    needs: rtl-lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Verilator & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build verilator g++ python3
+
+      - name: Run full rtl-sim suite
+        run: |
+          make CMAKE_FLAGS="-G Ninja -DPENZAI_SANITIZERS=OFF -DPENZAI_WITH_VERILATOR=OFF" rtl-sim

@@ -12,9 +12,7 @@ else
   work="$(mktemp -d "${TMPDIR:-/tmp}/penzai-installed-q8.XXXXXX")"
   trap 'rm -rf "$work"' EXIT
   recipe_file="$work/recipes.hex"
-  "${ZIG:-zig}" run --dep runner --dep shared -Mroot="$here/recipes.zig" \
-    --dep shared -Mrunner="$repo/host/engine/runner.zig" \
-    -Mshared="$repo/shared/root.zig" > "$recipe_file"
+  python3 "$here/recipes.py" > "$recipe_file"
 fi
 [[ "$(wc -l < "$recipe_file")" -eq 454 ]]
 mkdir -p "$repo/build/fpga-verify/installed-q8"

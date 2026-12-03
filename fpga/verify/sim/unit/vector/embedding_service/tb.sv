@@ -176,9 +176,11 @@ module tb;
         commands = 0;
         launch();
         wait (writes >= 20);
-        abort_run <= 1'b1;
+        @(negedge clk);
+        abort_run = 1'b1;
         @(posedge clk);
-        abort_run <= 1'b0;
+        @(negedge clk);
+        abort_run = 1'b0;
         repeat (4) @(posedge clk);
         if (busy || done_valid || read_busy)
             $fatal(1, "abort did not return service to idle");
