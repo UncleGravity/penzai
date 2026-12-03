@@ -567,7 +567,8 @@ Status FpgaEngineV9::load_and_seal(const EngineModelTensors& tensors, uint32_t k
 Result<EngineStepResult> FpgaEngineV9::execute_tokens(
     uint32_t first_position,
     std::span<const uint32_t> token_ids,
-    bool emit_logits) {
+    bool emit_logits,
+    bool capture_metrics) {
     if (!sealed_) return Error{ErrorCode::InvalidArgument, "FpgaEngineV9 model not sealed"};
     if (token_ids.empty() || token_ids.size() > 8) {
         return Error{ErrorCode::InvalidArgument, "FpgaEngineV9 requires 1..8 tokens per tile"};
@@ -648,6 +649,22 @@ Result<EngineStepResult> FpgaEngineV9::execute_tokens(
         }
         if ((st & kStatMetricsPending) != 0U && !have_metrics) {
             out.cycles = win_->read64(engine_regs::off::CYCLES_LO, engine_regs::off::CYCLES_HI);
+            if (capture_metrics) {
+                EngineMetricsSnapshot m{};
+                m.status = win_->read32(engine_regs::off::METRICS_STATUS);
+                m.tag = win_->read32(engine_regs::off::METRICS_TAG);
+                const uint64_t ov0 = win_->read32(engine_regs::off::METRICS_OVERFLOW0);
+                const uint64_t ov1 = win_->read32(engine_regs::off::METRICS_OVERFLOW1);
+                m.overflow_mask = ov0 | (ov1 << 32u);
+                for (uint32_t idx = 0; idx < EngineMetricsSnapshot::kMetricCount; ++idx) {
+                    win_->write32(engine_regs::off::METRICS_INDEX, idx);
+                    const uint64_t lo = win_->read32(engine_regs::off::METRICS_DATA_LO);
+                    const uint64_t hi = (idx == 0u) ? win_->read32(engine_regs::off::METRICS_DATA_HI) : 0ULL;
+                    m.counters[idx] = lo | (hi << 32u);
+                }
+                m.valid = true;
+                out.metrics = m;
+            }
             have_metrics = true;
         }
         if (have_commit && have_metrics && (!emit_logits || have_result)) {

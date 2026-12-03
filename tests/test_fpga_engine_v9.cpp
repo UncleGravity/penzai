@@ -54,6 +54,15 @@ public:
 
     [[nodiscard]] uint32_t read32(uint32_t byte_offset) const noexcept override {
         if (byte_offset == engine_regs::off::STATUS) return st_->status;
+        if (byte_offset == engine_regs::off::METRICS_DATA_LO) {
+            const uint32_t idx = st_->regs[engine_regs::off::METRICS_INDEX / 4];
+            if (idx == 0U) return st_->regs[engine_regs::off::CYCLES_LO / 4];
+            return 1000U + idx * 10U;
+        }
+        if (byte_offset == engine_regs::off::METRICS_DATA_HI) {
+            const uint32_t idx = st_->regs[engine_regs::off::METRICS_INDEX / 4];
+            return (idx == 0U) ? st_->regs[engine_regs::off::CYCLES_HI / 4] : 0U;
+        }
         return st_->regs[byte_offset / 4];
     }
 
@@ -260,9 +269,16 @@ TEST(load_seal_and_execute_tokens_end_to_end) {
     CHECK_EQ(st.program_words_written, 2u * 8u + 3u);
     CHECK(eng.ddr_bytes_used() > 0ULL);
 
-    // 1. Prefill 4 tokens (emit_logits=false)
+    // 1. Prefill 4 tokens (emit_logits=false, capture_metrics=true)
     const uint32_t prefill[4] = {10, 11, 12, 13};
-    auto r0 = eng.execute_tokens(0, prefill, /*emit_logits=*/false);
+    auto r0 = eng.execute_tokens(0, prefill, /*emit_logits=*/false, /*capture_metrics=*/true);
+    CHECK(r0.ok());
+    if (r0) {
+        CHECK(r0->metrics.valid);
+        CHECK_EQ(r0->metrics.total_cycles(), 10'678'000ULL);
+        CHECK_EQ(r0->metrics.qkv_rope_cycles(), 1040ULL);
+        CHECK_EQ(r0->metrics.weight_axi_r_beats(), 1350ULL);
+    }
     CHECK(r0.ok());
     if (r0) {
         CHECK_EQ(r0->committed_kv_len, 4u);

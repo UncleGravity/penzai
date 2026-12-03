@@ -24,7 +24,7 @@ void print_usage(const char* argv0) {
     std::fprintf(stderr,
                  "Usage: %s [--backend cpu-ref|asic-sim|asic|fpga] [--mmio 0xA0010000] "
                  "[--format q1|q2|sherry|q4|q8] [--m 4] [--n 128] [--k 512] "
-                 "[--model <path.gguf>] [--tokens 64] [--prefill 8] [--kv 4096]\n",
+                 "[--model <path.gguf>] [--tokens 64] [--prefill 8] [--kv 4096] [--metrics]\n",
                  argv0);
 }
 
@@ -62,8 +62,75 @@ const char* format_name(WeightFormat fmt) {
 
 }  // namespace
 
+void print_fpga_metrics(const char* label, const EngineMetricsSnapshot& m, uint32_t clk_hz) {
+    if (!m.valid || m.total_cycles() == 0 || clk_hz == 0) return;
+    const double tot = static_cast<double>(m.total_cycles());
+    const double clk = static_cast<double>(clk_hz);
+    const double sec = tot / clk;
+
+    std::printf("\n--- Hardware Metrics [%s]  total=%llu cyc (%.2f ms)  overflow=0x%llx ---\n",
+                label, static_cast<unsigned long long>(m.total_cycles()), sec * 1e3,
+                static_cast<unsigned long long>(m.overflow_mask));
+
+    struct StageRow {
+        const char* name;
+        size_t cyc_idx;
+        size_t call_idx;
+    };
+    constexpr StageRow kStages[] = {
+        {"embed", 2, 13},      {"attn_norm", 3, 14}, {"qkv_rope", 4, 15},
+        {"kv_append", 5, 16},  {"attention", 6, 17}, {"o_resid", 7, 18},
+        {"ffn_norm", 8, 19},   {"gate_up", 9, 20},   {"down", 10, 21},
+        {"final_norm", 11, 22},{"lm_head", 12, 23},
+    };
+    for (const auto& s : kStages) {
+        const uint64_t c = m.counters[s.cyc_idx];
+        const uint64_t calls = m.counters[s.call_idx];
+        std::printf("  %-11s %10llu cyc  %6.2f ms  (%5.1f%%)  calls=%llu\n",
+                    s.name, static_cast<unsigned long long>(c),
+                    (static_cast<double>(c) / clk) * 1e3,
+                    100.0 * static_cast<double>(c) / tot,
+                    static_cast<unsigned long long>(calls));
+    }
+    std::printf("  %-11s %10llu cyc  %6.2f ms  (%5.1f%%)\n",
+                "idle/ovh", static_cast<unsigned long long>(m.idle_cycles()),
+                (static_cast<double>(m.idle_cycles()) / clk) * 1e3,
+                100.0 * static_cast<double>(m.idle_cycles()) / tot);
+
+    const double w_bytes = static_cast<double>(m.weight_axi_r_beats()) * 16.0;
+    const double h_bytes = static_cast<double>(m.history_axi_r_beats()) * 16.0;
+    const double k_bytes = static_cast<double>(m.kv_axi_w_beats()) * 16.0;
+    const double proj_cyc = static_cast<double>(
+        m.qkv_rope_cycles() + m.o_resid_cycles() + m.gate_up_cycles() + m.down_cycles() + m.lm_head_cycles());
+    const double proj_sec = (proj_cyc > 0.0) ? (proj_cyc / clk) : sec;
+
+    std::printf("  DDR traffic : weight_rd=%.1f MiB (%.2f GB/s avg, %.2f GB/s during proj)  "
+                "kv_rd=%.2f MiB (%.2f GB/s)  kv_wr=%.2f MiB\n",
+                w_bytes / (1024.0 * 1024.0), (w_bytes / 1e9) / sec, (w_bytes / 1e9) / proj_sec,
+                h_bytes / (1024.0 * 1024.0), (h_bytes / 1e9) / sec,
+                k_bytes / (1024.0 * 1024.0));
+    std::printf("  Proj stalls : beats=%llu  src_empty=%llu (%.1f%%)  cons_blk=%llu (%.1f%%)  "
+                "drain=%llu  bank_wait=%llu  q8_wait=%llu/%llu  sel_full=%llu (hwm=%llu)\n",
+                static_cast<unsigned long long>(m.proj_weight_beats()),
+                static_cast<unsigned long long>(m.proj_weight_src_empty()),
+                proj_cyc > 0.0 ? 100.0 * static_cast<double>(m.proj_weight_src_empty()) / proj_cyc : 0.0,
+                static_cast<unsigned long long>(m.proj_weight_consumer_blocked()),
+                proj_cyc > 0.0 ? 100.0 * static_cast<double>(m.proj_weight_consumer_blocked()) / proj_cyc : 0.0,
+                static_cast<unsigned long long>(m.proj_drain()),
+                static_cast<unsigned long long>(m.proj_bank_wait()),
+                static_cast<unsigned long long>(m.proj_q8_req_wait()),
+                static_cast<unsigned long long>(m.proj_q8_rsp_wait()),
+                static_cast<unsigned long long>(m.proj_selector_full()),
+                static_cast<unsigned long long>(m.proj_selector_high_water()));
+    std::printf("  Weight AXI  : r_beats=%llu  gap_ports=%llu  zip_skew=%llu\n",
+                static_cast<unsigned long long>(m.weight_axi_r_beats()),
+                static_cast<unsigned long long>(m.weight_axi_r_gap_ports()),
+                static_cast<unsigned long long>(m.weight_zip_skew()));
+}
+
 int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t decode_tokens,
-                   uint32_t prefill_tokens, uint32_t kv_cap, std::string_view fmt_str) {
+                   uint32_t prefill_tokens, uint32_t kv_cap, std::string_view fmt_str,
+                   bool show_metrics) {
     if (model_path.empty()) {
         std::fprintf(stderr, "ERROR: --backend fpga requires --model <path.gguf>\n");
         return 2;
@@ -109,17 +176,24 @@ int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t d
     uint32_t pos = 0;
     uint32_t next_tok = 9707u;
     uint64_t prefill_cycles = 0;
+    EngineMetricsSnapshot last_prefill_metrics{};
+    uint32_t last_prefill_chunk = 0;
     const auto tp0 = std::chrono::steady_clock::now();
     while (pos < prompt.size()) {
         const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(8u, prompt.size() - pos));
         const bool last = (pos + chunk == prompt.size());
-        auto res = (*eng)->execute_tokens(pos, std::span<const uint32_t>(prompt.data() + pos, chunk), last);
+        auto res = (*eng)->execute_tokens(
+            pos, std::span<const uint32_t>(prompt.data() + pos, chunk), last, show_metrics && last);
         if (!res) {
             std::fprintf(stderr, "ERROR: prefill failed at pos=%u: %s\n", pos, res.error().message.c_str());
             return 1;
         }
         prefill_cycles += res->cycles;
-        if (last) next_tok = res->token;
+        if (last) {
+            next_tok = res->token;
+            last_prefill_metrics = res->metrics;
+            last_prefill_chunk = chunk;
+        }
         pos += chunk;
     }
     const auto tp1 = std::chrono::steady_clock::now();
@@ -136,16 +210,29 @@ int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t d
     generated.reserve(decode_tokens);
     generated.push_back(next_tok);
     uint64_t decode_cycles = 0;
+    EngineMetricsSnapshot first_decode_metrics{};
+    EngineMetricsSnapshot last_decode_metrics{};
+    uint32_t first_decode_pos = pos;
+    uint32_t last_decode_pos = pos;
     const auto td0 = std::chrono::steady_clock::now();
     for (uint32_t step = 0; step < decode_tokens; ++step) {
         const uint32_t tok_arr[1] = {next_tok};
-        auto res = (*eng)->execute_tokens(pos, tok_arr, /*emit_logits=*/true);
+        const bool cap = show_metrics && (step == 0 || step + 1 == decode_tokens);
+        auto res = (*eng)->execute_tokens(pos, tok_arr, /*emit_logits=*/true, cap);
         if (!res) {
             std::fprintf(stderr, "ERROR: decode failed at step=%u pos=%u: %s\n",
                          step, pos, res.error().message.c_str());
             return 1;
         }
         decode_cycles += res->cycles;
+        if (step == 0) {
+            first_decode_metrics = res->metrics;
+            first_decode_pos = pos;
+        }
+        if (step + 1 == decode_tokens) {
+            last_decode_metrics = res->metrics;
+            last_decode_pos = pos;
+        }
         next_tok = res->token;
         generated.push_back(next_tok);
         ++pos;
@@ -165,6 +252,18 @@ int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t d
         std::printf(" %u", generated[i]);
     }
     std::printf("\n");
+
+    if (show_metrics) {
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "prefill chunk=%u end_pos=%zu", last_prefill_chunk, prompt.size());
+        print_fpga_metrics(lbl, last_prefill_metrics, (*eng)->clk_hz());
+        std::snprintf(lbl, sizeof(lbl), "decode n=1 pos=%u", first_decode_pos);
+        print_fpga_metrics(lbl, first_decode_metrics, (*eng)->clk_hz());
+        if (last_decode_pos != first_decode_pos) {
+            std::snprintf(lbl, sizeof(lbl), "decode n=1 pos=%u", last_decode_pos);
+            print_fpga_metrics(lbl, last_decode_metrics, (*eng)->clk_hz());
+        }
+    }
     return 0;
 }
 
@@ -179,12 +278,15 @@ int main(int argc, char** argv) {
     uint32_t decode_tokens = 64;
     uint32_t prefill_tokens = 8;
     uint32_t kv_cap = 4096;
+    bool show_metrics = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
+        } else if (arg == "--metrics") {
+            show_metrics = true;
         } else if (arg == "--backend" && i + 1 < argc) {
             backend = argv[++i];
         } else if (arg == "--format" && i + 1 < argc) {
@@ -212,7 +314,7 @@ int main(int argc, char** argv) {
     }
 
     if (backend == "fpga") {
-        return run_fpga_bench(model_path, mmio_base, decode_tokens, prefill_tokens, kv_cap, fmt_str);
+        return run_fpga_bench(model_path, mmio_base, decode_tokens, prefill_tokens, kv_cap, fmt_str, show_metrics);
     }
 
     std::unique_ptr<WireTransport> tr;

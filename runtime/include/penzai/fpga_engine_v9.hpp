@@ -90,12 +90,53 @@ struct EngineModelTensors {
     std::vector<EngineLayerTensors> layers;
 };
 
+struct EngineMetricsSnapshot {
+    static constexpr size_t kMetricCount = 40;
+    bool valid = false;
+    uint32_t status = 0;
+    uint32_t tag = 0;
+    uint64_t overflow_mask = 0;
+    std::array<uint64_t, kMetricCount> counters{};
+
+    [[nodiscard]] uint64_t total_cycles() const noexcept { return counters[0]; }
+    [[nodiscard]] uint64_t idle_cycles() const noexcept { return counters[1]; }
+    [[nodiscard]] uint64_t embed_cycles() const noexcept { return counters[2]; }
+    [[nodiscard]] uint64_t attn_norm_cycles() const noexcept { return counters[3]; }
+    [[nodiscard]] uint64_t qkv_rope_cycles() const noexcept { return counters[4]; }
+    [[nodiscard]] uint64_t kv_append_cycles() const noexcept { return counters[5]; }
+    [[nodiscard]] uint64_t attention_cycles() const noexcept { return counters[6]; }
+    [[nodiscard]] uint64_t o_resid_cycles() const noexcept { return counters[7]; }
+    [[nodiscard]] uint64_t ffn_norm_cycles() const noexcept { return counters[8]; }
+    [[nodiscard]] uint64_t gate_up_cycles() const noexcept { return counters[9]; }
+    [[nodiscard]] uint64_t down_cycles() const noexcept { return counters[10]; }
+    [[nodiscard]] uint64_t final_norm_cycles() const noexcept { return counters[11]; }
+    [[nodiscard]] uint64_t lm_head_cycles() const noexcept { return counters[12]; }
+
+    [[nodiscard]] uint64_t proj_weight_beats() const noexcept { return counters[24]; }
+    [[nodiscard]] uint64_t proj_weight_src_empty() const noexcept { return counters[25]; }
+    [[nodiscard]] uint64_t proj_weight_consumer_blocked() const noexcept { return counters[26]; }
+    [[nodiscard]] uint64_t proj_selector_full() const noexcept { return counters[27]; }
+    [[nodiscard]] uint64_t proj_selector_high_water() const noexcept { return counters[28]; }
+    [[nodiscard]] uint64_t proj_q8_req() const noexcept { return counters[29]; }
+    [[nodiscard]] uint64_t proj_q8_rsp() const noexcept { return counters[30]; }
+    [[nodiscard]] uint64_t proj_q8_req_wait() const noexcept { return counters[31]; }
+    [[nodiscard]] uint64_t proj_q8_rsp_wait() const noexcept { return counters[32]; }
+    [[nodiscard]] uint64_t proj_drain() const noexcept { return counters[33]; }
+    [[nodiscard]] uint64_t proj_bank_wait() const noexcept { return counters[34]; }
+    [[nodiscard]] uint64_t weight_axi_r_beats() const noexcept { return counters[35]; }
+    [[nodiscard]] uint64_t weight_axi_r_gap_ports() const noexcept { return counters[36]; }
+    [[nodiscard]] uint64_t weight_zip_skew() const noexcept { return counters[37]; }
+    [[nodiscard]] uint64_t history_axi_r_beats() const noexcept { return counters[38]; }
+    [[nodiscard]] uint64_t kv_axi_w_beats() const noexcept { return counters[39]; }
+};
+
 struct EngineStepResult {
     uint32_t token = 0;
     float logit = 0.0f;
     uint64_t cycles = 0;
     uint32_t clk_hz = 0;
     uint32_t committed_kv_len = 0;
+    EngineMetricsSnapshot metrics{};
 };
 
 // Four-port issue-order weight packers matching the KR260 engine v9 RTL contract.
@@ -155,7 +196,8 @@ public:
     [[nodiscard]] Result<EngineStepResult> execute_tokens(
         uint32_t first_position,
         std::span<const uint32_t> token_ids,
-        bool emit_logits = true);
+        bool emit_logits = true,
+        bool capture_metrics = false);
 
     [[nodiscard]] uint32_t clk_hz() const noexcept { return clk_hz_; }
     [[nodiscard]] bool is_sealed() const noexcept { return sealed_; }
