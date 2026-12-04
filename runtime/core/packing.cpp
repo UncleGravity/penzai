@@ -639,6 +639,9 @@ Result<PackedProjection> pack_dense_projection(
     const uint32_t grp_size =
         (wscale_group == ScaleGroup::K32) ? 32u :
         (wscale_group == ScaleGroup::K64) ? 64u : 128u;
+    if (max_tile_k < grp_size) {
+        return make_error(ErrorCode::InvalidArgument, "max_tile_k must be >= weight scale group size");
+    }
     if ((k_in % grp_size) != 0u) {
         return make_error(ErrorCode::InvalidArgument, "K must be a multiple of scale group size");
     }
@@ -653,7 +656,8 @@ Result<PackedProjection> pack_dense_projection(
     proj.k_in = k_in;
     proj.wformat = wformat;
     proj.wscale_group = wscale_group;
-    proj.tile_k = max_tile_k;
+    // Align tile_k down to a multiple of grp_size so every tile boundary k0 falls on a scale group edge.
+    proj.tile_k = static_cast<uint16_t>((max_tile_k / grp_size) * grp_size);
     // Clamp tile_n so each tile fits Bank 0/1 (4 KiB W) and Bank 2 Sw (256 FP16 scales).
     uint8_t tile_n = 64u;
     const uint32_t max_k_blocks = static_cast<uint32_t>(proj.tile_k) / 32u;

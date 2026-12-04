@@ -7,9 +7,12 @@
 // Register Map (32-bit word aligned):
 //   0x00 MAGIC      (RO) : 0x504E5A42 ("PNZB")
 //   0x04 CTRL       (WO) : bit 0 = soft reset pulse (clears FIFOs & asserts asic_soft_rst)
-//   0x08 STATUS     (RO) : bit 0 = tx_ready, bit 1 = rx_valid, bit 2 = asic_irq, bit 3 = link_up,
-//                          bit 4 = rx_word_ready (>=4 bytes), [15:8] = rx_count (sat 255),
-//                          [23:16] = tx_free_slots
+//   0x08 STATUS     (RO) : bit 0 = tx_ready (!tx_full && !soft_rst_active),
+//                          bit 1 = rx_valid (!rx_empty && !soft_rst_active),
+//                          bit 2 = asic_irq, bit 3 = link_up,
+//                          bit 4 = rx_word_ready (>=4 bytes && !soft_rst_active),
+//                          bit 5 = soft_rst_active,
+//                          [15:8] = rx_count (sat 255), [23:16] = tx_free_slots (0 during reset)
 //   0x0C TX_WORD    (WO) : push 32-bit H2C word into TX FIFO
 //   0x10 RX_BYTE    (RO) : pop 8-bit C2H byte from RX FIFO in bits [7:0]
 //   0x14 CYCLES_LO  (RO) : 64-bit bridge cycle counter low
@@ -179,7 +182,18 @@ module axi_asic_bridge #(
                 s_axi_rresp  <= 2'b00;
                 case (rd_reg)
                     6'h00: s_axi_rdata <= BRIDGE_MAGIC;
-                    6'h02: s_axi_rdata <= {8'd0, tx_free_u8, rx_used_u8, 3'd0, rx_word_ready, link_up, asic_irq, !rx_empty, !tx_full};
+                    6'h02: s_axi_rdata <= {
+                        8'd0,
+                        soft_rst_active ? 8'd0 : tx_free_u8,
+                        soft_rst_active ? 8'd0 : rx_used_u8,
+                        2'd0,
+                        soft_rst_active,
+                        rx_word_ready && !soft_rst_active,
+                        link_up,
+                        asic_irq,
+                        !rx_empty && !soft_rst_active,
+                        !tx_full && !soft_rst_active
+                    };
                     6'h04: s_axi_rdata <= rx_empty ? 32'd0 : {24'd0, rx_mem[rx_r0]};
                     6'h05: s_axi_rdata <= cycle_cnt[31:0];
                     6'h06: s_axi_rdata <= cycle_cnt[63:32];

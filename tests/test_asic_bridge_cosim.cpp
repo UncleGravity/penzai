@@ -85,10 +85,6 @@ public:
         dut_->s_axi_wvalid = 0;
         while (!dut_->s_axi_bvalid) tick();
         tick();
-        // Extra settle cycles after soft-reset CTRL write so the 8-cycle pulse completes.
-        if (byte_offset == 0x04U && (value & 1U) != 0U) {
-            for (int i = 0; i < 16; ++i) tick();
-        }
     }
 
     [[nodiscard]] uint32_t max_active_banks() const noexcept { return max_active_banks_; }
@@ -124,17 +120,20 @@ TEST(kr260_axi_bridge_to_gf180_asic_end_to_end) {
     if (!tr) return;
 
     AsicClient bridge_client(std::move(*tr));
-    CHECK(bridge_client.reset().ok());
-
-    // 1. INFO over AXI4-Lite -> axi_asic_bridge.sv -> fp32_matmul_endpoint.sv
+    // Verify immediate back-to-back reset() -> info() with zero artificial harness delay.
+    for (int iter = 0; iter < 3; ++iter) {
+        CHECK(bridge_client.reset().ok());
+        auto info_check = bridge_client.info();
+        CHECK(info_check.ok());
+        if (info_check) {
+            CHECK_EQ(info_check->capacity_bytes, kProfile2Capacity);
+            CHECK_EQ(info_check->max_transfer_bytes, kProfile2MaxTransfer);
+            CHECK_EQ(info_check->lanes, kProfile2Lanes);
+            CHECK(info_check->revision == kProfile2Rev || info_check->revision == kProfile2Rev3);
+        }
+    }
     auto info = bridge_client.info();
     CHECK(info.ok());
-    if (info) {
-        CHECK_EQ(info->capacity_bytes, kProfile2Capacity);
-        CHECK_EQ(info->max_transfer_bytes, kProfile2MaxTransfer);
-        CHECK_EQ(info->lanes, kProfile2Lanes);
-        CHECK(info->revision == kProfile2Rev || info->revision == kProfile2Rev3);
-    }
 
     // 2. Full 4 KiB SRAM burst round-trip through TX/RX FIFOs
     std::vector<uint8_t> burst(kProfile2MaxTransfer);

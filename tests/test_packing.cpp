@@ -204,6 +204,42 @@ TEST(scale_and_fadd_exact) {
     CHECK_EQ(bits_to_f32(s), 16.0f);
 }
 
+TEST(q1_k128_tile_k_alignment_against_golden) {
+    // Regression test: max_tile_k=192 with K128 scale groups must align tile_k to 128
+    // so multi-tile k0 boundaries never straddle a 128-element scale group.
+    constexpr uint32_t n = 16;
+    constexpr uint32_t k = 384;
+    std::vector<int8_t> weights(n * k);
+    std::vector<uint16_t> scales(n * (k / 128u));
+    for (uint32_t col = 0; col < n; ++col) {
+        // Distinct per-group scales so any scale shift produces large errors.
+        scales[col * 3u + 0u] = f32_to_f16_bits(0.25f);
+        scales[col * 3u + 1u] = f32_to_f16_bits(1.50f);
+        scales[col * 3u + 2u] = f32_to_f16_bits(3.00f);
+        for (uint32_t r = 0; r < k; ++r) {
+            weights[col * k + r] = (((col + r) % 3u) == 0u) ? int8_t{-1} : int8_t{1};
+        }
+    }
+    const auto proj = pack_dense_projection(weights, scales, n, k, WeightFormat::Q1_0, ScaleGroup::K128, 192u);
+    CHECK(proj.ok());
+    if (!proj) return;
+    CHECK_EQ(proj->tile_k, 128u);
+    CHECK_EQ(proj->tiles.size(), 3u);
+    for (size_t t = 0; t < proj->tiles.size(); ++t) {
+        CHECK_EQ(proj->tiles[t].k0, static_cast<uint32_t>(t * 128u));
+        CHECK_EQ(proj->tiles[t].k, 128u);
+        for (uint32_t col = 0; col < n; ++col) {
+            const uint16_t packed_s = static_cast<uint16_t>(
+                static_cast<uint16_t>(proj->tiles[t].sw_bytes[col * 2u]) |
+                (static_cast<uint16_t>(proj->tiles[t].sw_bytes[col * 2u + 1u]) << 8));
+            CHECK_EQ(packed_s, scales[col * 3u + t]);
+        }
+    }
+    // Reject max_tile_k smaller than the scale group size.
+    const auto bad = pack_dense_projection(weights, scales, n, k, WeightFormat::Q1_0, ScaleGroup::K128, 64u);
+    CHECK(!bad.ok());
+}
+
 }  // namespace
 
 PENZAI_TEST_MAIN("test_packing")

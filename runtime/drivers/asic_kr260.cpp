@@ -33,7 +33,9 @@ constexpr uint32_t kRegRxWord = 0x1CU;
 
 constexpr uint32_t kStatTxReady = 1U << 0;
 constexpr uint32_t kStatRxValid = 1U << 1;
+constexpr uint32_t kStatLinkUp = 1U << 3;
 constexpr uint32_t kStatRxWordReady = 1U << 4;
+constexpr uint32_t kStatResetActive = 1U << 5;
 constexpr uint64_t kPollLimit = 100'000'000ULL;
 
 class Kr260AsicTransport final : public WireTransport {
@@ -50,6 +52,18 @@ public:
 
     [[nodiscard]] Status reset() override {
         win_->write32(kRegCtrl, 1U);
+        // Wait for the bridge soft-reset stretcher to deassert and the ASIC link to report ready.
+        bool reset_done = false;
+        for (uint64_t poll = 0; poll < kPollLimit; ++poll) {
+            const uint32_t st = win_->read32(kRegStatus);
+            if ((st & kStatResetActive) == 0U && (st & kStatTxReady) != 0U && (st & kStatLinkUp) != 0U) {
+                reset_done = true;
+                break;
+            }
+        }
+        if (!reset_done) {
+            return Error{ErrorCode::Timeout, "KR260 ASIC bridge soft-reset completion timeout"};
+        }
         // Drain any stale RX bytes after soft reset.
         for (uint32_t i = 0; i < 4096; ++i) {
             if ((win_->read32(kRegStatus) & kStatRxValid) == 0U) break;
