@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -34,8 +35,10 @@ struct PenzaiDeviceContext {
     BackendMode mode = BackendMode::CpuRef;
     uint64_t mmio_base = 0;
 
-    // For FPGA mode: KR260 resident engine v9 controller (owns packed XRT DDR weights & KV arena).
+    // For FPGA mode: KR260 resident engine v9/v10 controller (owns packed XRT DDR weights & KV arena).
     std::unique_ptr<FpgaEngineV9> fpga_engine;
+    std::atomic<uint32_t> active_backends{0};
+    std::atomic<bool> fpga_sealed{false};
 
     // Recorded model tensors loaded into Penzai buffers via set_tensor (used to seal engine v9 once).
     std::mutex tensor_mu;

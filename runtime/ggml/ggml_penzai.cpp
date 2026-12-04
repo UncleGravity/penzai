@@ -2,6 +2,7 @@
 // Zero-patch ggml_backend_reg_t dynamic plugin for upstream llama.cpp v1.1.0+.
 // Exports ONLY `ggml_backend_init` and `ggml_backend_score` with C linkage and -fvisibility=hidden.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -95,6 +96,13 @@ const char* penzai_backend_get_name(ggml_backend_t backend) {
 
 void penzai_backend_free(ggml_backend_t backend) {
     auto* ctx = static_cast<PenzaiBackendContext*>(backend->context);
+    if (ctx != nullptr && ctx->dev_ctx != nullptr) {
+        if (ctx->dev_ctx->active_backends.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            ctx->dev_ctx->fpga_sealed.store(false, std::memory_order_release);
+            // Release XRT BO / device before process exit so libxrt_coreutil static teardown never races.
+            ctx->dev_ctx->fpga_engine.reset();
+        }
+    }
     delete ctx;
     delete backend;
 }
@@ -239,6 +247,7 @@ bool seal_fpga_engine_from_cgraph(PenzaiDeviceContext& dev_ctx, ggml_cgraph* cgr
         std::fprintf(stderr, "penzai(fpga): load_and_seal failed: %s\n", st.error().message.c_str());
         return false;
     }
+    dev_ctx.fpga_sealed.store(true, std::memory_order_release);
     std::fprintf(stderr, "penzai(fpga): sealed engine v%u (%.2f MHz, %.1f MiB DDR, kv=%u, logits=%s)\n",
                  dev_ctx.fpga_engine->hw_version() & 0xFFFFu,
                  static_cast<double>(dev_ctx.fpga_engine->clk_hz()) / 1e6,
@@ -248,22 +257,44 @@ bool seal_fpga_engine_from_cgraph(PenzaiDeviceContext& dev_ctx, ggml_cgraph* cgr
     return true;
 }
 
-const ggml_tensor* find_tensor_by_name(ggml_cgraph* cgraph, const char* wanted) noexcept {
-    if (const ggml_tensor* t = ggml_graph_get_tensor(cgraph, wanted); t != nullptr) {
-        return t;
+struct FpgaGraphEndpoints {
+    const ggml_tensor* inp_tokens = nullptr;
+    const ggml_tensor* inp_pos = nullptr;
+    ggml_tensor* result_output = nullptr;
+};
+
+FpgaGraphEndpoints find_fpga_graph_endpoints(ggml_cgraph* cgraph, uint32_t spec_vocab) noexcept {
+    FpgaGraphEndpoints ep{};
+    ep.inp_tokens = ggml_graph_get_tensor(cgraph, "inp_tokens");
+    ep.inp_pos = ggml_graph_get_tensor(cgraph, "inp_pos");
+    ep.result_output = ggml_graph_get_tensor(cgraph, "result_output");
+    if (ep.inp_tokens != nullptr && ep.inp_pos != nullptr && ep.result_output != nullptr) {
+        return ep;
     }
+    ggml_tensor* fallback_output = nullptr;
     const int n_nodes = ggml_graph_n_nodes(cgraph);
     for (int i = 0; i < n_nodes; ++i) {
-        const ggml_tensor* node = ggml_graph_node(cgraph, i);
+        ggml_tensor* node = ggml_graph_node(cgraph, i);
         if (node == nullptr) continue;
-        if (std::string_view(ggml_get_name(node)) == wanted) return node;
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            if (node->src[s] != nullptr && std::string_view(ggml_get_name(node->src[s])) == wanted) {
-                return node->src[s];
+        const std::string_view nm(ggml_get_name(node));
+        if (ep.inp_tokens == nullptr && nm == "inp_tokens") ep.inp_tokens = node;
+        if (ep.inp_pos == nullptr && nm == "inp_pos") ep.inp_pos = node;
+        if (ep.result_output == nullptr && nm == "result_output") ep.result_output = node;
+        if (node->type == GGML_TYPE_F32 && static_cast<uint32_t>(node->ne[0]) == spec_vocab) {
+            fallback_output = node;
+        }
+        if (ep.inp_tokens == nullptr || ep.inp_pos == nullptr) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const ggml_tensor* src = node->src[s];
+                if (src == nullptr) continue;
+                const std::string_view snm(ggml_get_name(src));
+                if (ep.inp_tokens == nullptr && snm == "inp_tokens") ep.inp_tokens = src;
+                if (ep.inp_pos == nullptr && snm == "inp_pos") ep.inp_pos = src;
             }
         }
     }
-    return nullptr;
+    if (ep.result_output == nullptr) ep.result_output = fallback_output;
+    return ep;
 }
 
 enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph) {
@@ -276,22 +307,11 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
         }
     }
 
-    const ggml_tensor* inp_tokens = find_tensor_by_name(cgraph, "inp_tokens");
-    const ggml_tensor* inp_pos = find_tensor_by_name(cgraph, "inp_pos");
-    ggml_tensor* result_output = const_cast<ggml_tensor*>(find_tensor_by_name(cgraph, "result_output"));
-
-    // Fallback: locate the final F32 output node with ne[0] == vocab_size if not named "result_output".
-    if (result_output == nullptr) {
-        const int n_nodes = ggml_graph_n_nodes(cgraph);
-        for (int i = n_nodes - 1; i >= 0; --i) {
-            ggml_tensor* n = ggml_graph_node(cgraph, i);
-            if (n != nullptr && n->type == GGML_TYPE_F32 &&
-                static_cast<uint32_t>(n->ne[0]) == ctx.dev_ctx->fpga_engine->spec().vocab_size) {
-                result_output = n;
-                break;
-            }
-        }
-    }
+    const uint32_t spec_vocab = ctx.dev_ctx->fpga_engine->spec().vocab_size;
+    const FpgaGraphEndpoints ep = find_fpga_graph_endpoints(cgraph, spec_vocab);
+    const ggml_tensor* inp_tokens = ep.inp_tokens;
+    const ggml_tensor* inp_pos = ep.inp_pos;
+    ggml_tensor* result_output = ep.result_output;
 
     if (inp_tokens == nullptr || inp_tokens->data == nullptr || inp_pos == nullptr || inp_pos->data == nullptr) {
         std::fprintf(stderr, "penzai(fpga): fail-closed — inp_tokens/inp_pos missing from cgraph\n");
@@ -321,12 +341,17 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
         return GGML_STATUS_FAILED;
     }
 
-    std::vector<uint32_t> tokens(n_tokens);
+    std::array<uint32_t, 8> stack_tokens{};
+    std::vector<uint32_t> heap_tokens;
+    uint32_t* tok_u32 = stack_tokens.data();
+    if (n_tokens > stack_tokens.size()) {
+        heap_tokens.resize(n_tokens);
+        tok_u32 = heap_tokens.data();
+    }
     for (uint32_t i = 0; i < n_tokens; ++i) {
-        tokens[i] = static_cast<uint32_t>(tok_i32[i]);
+        tok_u32[i] = static_cast<uint32_t>(tok_i32[i]);
     }
 
-    const uint32_t spec_vocab = ctx.dev_ctx->fpga_engine->spec().vocab_size;
     const bool has_out_buf =
         result_output != nullptr &&
         result_output->data != nullptr &&
@@ -357,7 +382,7 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
         const bool emit_logits = is_last && (result_output != nullptr);
         auto step = ctx.dev_ctx->fpga_engine->execute_tokens(
             base_pos + offset,
-            std::span<const uint32_t>(tokens.data() + offset, chunk),
+            std::span<const uint32_t>(tok_u32 + offset, chunk),
             emit_logits,
             /*capture_metrics=*/false,
             (emit_logits && use_full_logits) ? logits_dst : std::span<float>{});
@@ -435,10 +460,10 @@ const char* penzai_dev_get_description(ggml_backend_dev_t dev) {
     auto* ctx = static_cast<PenzaiDeviceContext*>(dev->context);
     if (ctx == nullptr) return "Penzai Accelerator";
     switch (ctx->mode) {
-        case BackendMode::CpuRef: return "Penzai GF180 Profile-2 Rev 2 (CPU Reference Emulator)";
-        case BackendMode::AsicSim: return "Penzai GF180 Profile-2 Rev 2 (Verilator RTL Co-Sim)";
-        case BackendMode::AsicKr260: return "Penzai GF180 Profile-2 Rev 2 (KR260 ASIC Bridge)";
-        case BackendMode::FpgaPlan: return "Penzai KR260 Resident Engine v9 FPGA Accelerator";
+        case BackendMode::CpuRef: return "Penzai GF180 Profile-2 Rev 3 (CPU Reference Emulator)";
+        case BackendMode::AsicSim: return "Penzai GF180 Profile-2 Rev 3 (Verilator RTL Co-Sim)";
+        case BackendMode::AsicKr260: return "Penzai GF180 Profile-2 Rev 3 (KR260 ASIC Bridge)";
+        case BackendMode::FpgaPlan: return "Penzai KR260 Resident Engine v9/v10 FPGA Accelerator";
     }
     return "Penzai Accelerator";
 }
@@ -532,6 +557,7 @@ ggml_backend_t penzai_dev_init_backend(ggml_backend_dev_t dev, const char*) {
     backend->iface.graph_compute = penzai_backend_graph_compute;
     backend->device = dev;
     backend->context = bctx;
+    dev_ctx->active_backends.fetch_add(1u, std::memory_order_acq_rel);
     return backend;
 }
 

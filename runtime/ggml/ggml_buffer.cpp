@@ -41,7 +41,9 @@ void penzai_buf_memset_tensor(
     auto* ctx = static_cast<PenzaiBufferContext*>(buffer->context);
     if (ctx == nullptr || size == 0 || tensor == nullptr || tensor->data == nullptr) return;
     std::memset(static_cast<uint8_t*>(tensor->data) + offset, value, size);
-    ctx->dev_ctx->invalidate_packed(tensor->data);
+    if (ctx->dev_ctx->mode != BackendMode::FpgaPlan) {
+        ctx->dev_ctx->invalidate_packed(tensor->data);
+    }
 }
 
 void penzai_buf_set_tensor(
@@ -53,8 +55,14 @@ void penzai_buf_set_tensor(
     auto* ctx = static_cast<PenzaiBufferContext*>(buffer->context);
     if (ctx == nullptr || size == 0 || data == nullptr || tensor == nullptr || tensor->data == nullptr) return;
     std::memcpy(static_cast<uint8_t*>(tensor->data) + offset, data, size);
-    ctx->dev_ctx->invalidate_packed(tensor->data);
-    ctx->dev_ctx->record_tensor(tensor);
+    if (ctx->dev_ctx->mode == BackendMode::FpgaPlan) {
+        if (!ctx->dev_ctx->fpga_sealed.load(std::memory_order_relaxed)) {
+            ctx->dev_ctx->record_tensor(tensor);
+        }
+    } else {
+        ctx->dev_ctx->invalidate_packed(tensor->data);
+        ctx->dev_ctx->record_tensor(tensor);
+    }
 }
 
 void penzai_buf_get_tensor(

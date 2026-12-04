@@ -328,7 +328,11 @@ Result<std::unique_ptr<DdrHeap>> open_xrt_ddr_heap(size_t total_bytes) {
     void* dev = api.device_open(0);
     if (dev == nullptr) return Error{ErrorCode::DeviceUnavailable, "xrtDeviceOpen(0) failed"};
 
-    void* bo = api.bo_alloc(dev, total_bytes, 0ULL, 0U);
+    constexpr uint64_t kXrtBoFlagsCacheable = 1ULL << 24;
+    void* bo = api.bo_alloc(dev, total_bytes, kXrtBoFlagsCacheable, 0U);
+    if (bo == nullptr) {
+        bo = api.bo_alloc(dev, total_bytes, 0ULL, 0U);
+    }
     if (bo == nullptr) {
         api.device_close(dev);
         return Error{ErrorCode::OutOfMemory, "xrtBOAlloc failed"};
@@ -340,12 +344,6 @@ Result<std::unique_ptr<DdrHeap>> open_xrt_ddr_heap(size_t total_bytes) {
         return Error{ErrorCode::IoFailure, "xrtBOMap failed"};
     }
     auto* bytes = static_cast<uint8_t*>(mapped);
-    std::memset(bytes, 0, total_bytes);
-    if (api.bo_sync(bo, XrtApi::kSyncToDevice, total_bytes, 0) != 0) {
-        api.bo_free(bo);
-        api.device_close(dev);
-        return Error{ErrorCode::IoFailure, "initial xrtBOSync(TO_DEVICE) failed"};
-    }
     const uint64_t phys_base = api.bo_address(bo);
     return std::unique_ptr<DdrHeap>(
         std::make_unique<XrtDdrHeap>(std::move(api), dev, bo, bytes, phys_base, total_bytes));
