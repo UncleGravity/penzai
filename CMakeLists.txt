@@ -73,6 +73,9 @@ if(PENZAI_WITH_VERILATOR)
             endif()
             find_package(verilator REQUIRED HINTS "${VERILATOR_ROOT}")
             add_library(penzai_asic_rtl STATIC)
+            # Verilator supplies its own headers. Keep -Werror on all project code.
+            target_include_directories(penzai_asic_rtl SYSTEM INTERFACE
+                "${VERILATOR_ROOT}/include" "${VERILATOR_ROOT}/include/vltstd")
             set_target_properties(penzai_asic_rtl PROPERTIES
                 POSITION_INDEPENDENT_CODE ON
                 CXX_VISIBILITY_PRESET hidden
