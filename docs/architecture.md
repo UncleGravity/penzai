@@ -1,48 +1,53 @@
-# Penzai v2 Architecture
+# How Penzai schedules work
 
-Penzai v2 unifies the KR260 FPGA accelerator, the GF180 Profile-2 Rev 2 ASIC runtime, and standalone ML apps (`audio_ffn`, `penzai_bench`) into one Modern C++20 codebase with **zero `llama.cpp` patches** and **zero custom TCP RPC daemons**.
+The standalone [applications](../apps/) and [ggml plugin](../runtime/ggml/)
+share a C++20 runtime. The backend determines how much work the host hands to
+the device.
 
-## Layer Stack
+## ASIC matrix engine
 
-```
-  Stock llama.cpp v1.1.0 (llama-cli / llama-server)       Standalone Apps (penzai_bench, audio_ffn)
-                       │                                                    │
-         dlopen("libggml-penzai")                                           │
-         (C ABI only: ggml_backend_init)                                    │
-                       ▼                                                    │
-       ┌───────────────────────────────┐                                    │
-       │  runtime/ggml/                │                                    │
-       │  ggml_buffer + ggml_penzai    │                                    │
-       └───────────────┬───────────────┘                                    │
-                       │                                                    │
-                       ▼                                                    ▼
-       ┌─────────────────────────────────────────────────────────────────────────┐
-       │                       libpenzai_runtime (C++20)                         │
-       │                                                                         │
-       │  Core:   packing.cpp (5 formats + zero-intermediate GGUF repack)        │
-       │          asic_tiler.cpp (4 KiB bursts + concurrent !WBANK ping-pong)    │
-       │                                                                         │
-       │  Drivers:                                                               │
-       │   • cpu_ref.cpp         -> bit-exact Profile-2 Rev 2 ASIC emulator      │
-       │   • asic_verilator.cpp  -> live GF180 RTL co-sim (MAX_ACTIVE_BANKS<=1)  │
-       │   • asic_kr260.cpp      -> KR260 AXI-Lite FIFO bridge (0xA0010000)      │
-       │   • fpga_engine_v9.cpp  -> KR260 resident engine (0xA0000000) + XRT BO  │
-       └─────────────────────────────────────────────────────────────────────────┘
-```
+Follow a projection through the Profile 2 Rev 3 accelerator.
 
-## Two Hardware Execution Modes
+1. [Packing](../runtime/core/packing.cpp) groups output columns into panels of 16
+   and separates packed weights from FP16 scales. The host quantizes each group
+   of 32 input values to signed INT8 with its own FP16 scale.
+2. [AsicTiler](../runtime/core/asic_tiler.cpp) divides large projections into
+   jobs that fit four 4 KiB banks. It writes weights to Bank 0 or 1 and inputs
+   and scales to Bank 2. The accelerator accumulates in FP32 in Bank 3.
+3. [AsicClient](../runtime/drivers/asic_wire.cpp) sends V3 frames protected by
+   CRC-32C. `RUN` acknowledges launch. While the engine works, the host can put
+   the next tile's weights in the idle weight bank. The arbiter grants at most
+   one SRAM bank per clock.
+4. The tiler checks `WAIT` for successful completion before reusing Bank 2.
+   It refreshes inputs and scales as required and preserves partial sums across
+   K chunks. It applies a requested activation on the last chunk and reads back
+   the finished outputs.
 
-### 1. KR260 FPGA Resident Engine v9 Mode (`PENZAI_BACKEND=fpga`)
-- **Zero-patch whole-graph claim:** `libggml-penzai` registers a `GGML_BACKEND_DEVICE_TYPE_GPU` device with a custom `Penzai_FPGA_DDR` buffer type backed by `libxrt_coreutil.so.2` (`dlopen` at runtime, explicit `xrtBOSync` cache maintenance on Cortex-A53).
-- **One-time seal & resident DDR weights:** On the first forward pass, `FpgaEngineV9` packs model weights, RoPE tables, and the bytecode program into a single contiguous XRT DDR buffer, validates identity/config/SEAL registers, and seals the engine.
-- **1 MMIO doorbell kick/token:** Executes prefill/decode batches via mailbox tokens (`~2.3 µs/tok` host overhead) with native KV prefix-reuse support and fail-closed forward-gap checks.
+The transport can be the [software model](../runtime/drivers/cpu_ref.cpp),
+[Verilator endpoint](../runtime/drivers/asic_verilator.cpp) or
+[physical KR260 bridge](../runtime/drivers/asic_kr260.cpp) at `0xA0010000`.
+Verilator checks SRAM grants on rising edges. Software counters are estimates.
+The bridge has a 100 MHz source and forwards a 25 MHz link clock.
 
-### 2. GF180 Profile-2 Rev 2 ASIC Mode (`PENZAI_BACKEND=asic-sim | asic | cpu-ref`)
-- **Co-processor matmul offload:** Claims `GGML_OP_MUL_MAT` for `Q1_0`, `Q2_0`, `Q4_0`, and `Q8_0` weights (`K % 32 == 0`), lazily repacking GGUF blocks directly into 16-lane panel-major tiles once at load time (zero per-token repacking).
-- **Concurrent `!WBANK` ping-pong:** While Bank `wbank` is being computed by the 16-lane Radix-4 Booth engine, `AsicTiler` streams the next tile into `!wbank` via 4 KiB CRC-32C bursts while keeping Bank-3 FP32 accumulators resident across K tiles.
-- **Hardware power invariant:** `VerilatorAsicTransport` checks `popcount(mem_valid & mem_ready) <= 1` on every rising clock edge against live `waferspace` RTL.
+The [plugin](../runtime/ggml/ggml_penzai.cpp) offloads contiguous 2D
+`GGML_OP_MUL_MAT` operations with FP32 inputs and results. Supported GGUF
+weights require K aligned to 128 for `Q1_0`, 64 for `Q2_0`, and 32 for
+`Q4_0` or `Q8_0`. It caches repacked weights. The standalone packer also
+accepts `SHERRY34` with exactly one zero per four consecutive weights along K.
 
-## Safety & Build Discipline
-- Strict C++20: `-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -fno-exceptions -fno-rtti`.
-- Explicit `[[nodiscard]] Result<T>` error propagation, `std::span` bounds safety, `std::bit_cast`, RAII move-only handles, ASan + UBSan on all unit/Verilator tests.
-- Plugin symbol isolation: `-fvisibility=hidden` + explicit linker export list so `libggml-penzai` exports **only** `ggml_backend_init` and `ggml_backend_score`.
+## Resident FPGA engine
+
+In `fpga` mode the plugin requests the entire supported Qwen3/Bonsai graph.
+It checks for an unsplit graph and uses a `Penzai_FPGA_DDR` buffer backed by
+XRT. [FpgaEngineV9](../runtime/drivers/fpga_engine_v9.cpp) validates the engine
+at `0xA0000000`, uploads packed weights, RoPE tables and a command plan to DDR,
+and seals the configuration. Execution uses an MMIO doorbell and mailbox.
+The host synchronizes buffers with `xrtBOSync` and manages prefix reuse.
+
+## Build boundaries
+
+[CMake](../CMakeLists.txt) enforces strict warnings, explicit errors and C++20.
+The runtime uses `Result<T>` without exceptions or RTTI. The Verilator glue
+enables RTTI. The plugin integrates through the upstream ggml backend ABI with
+`ggml_backend_init` and `ggml_backend_score`. The [verification guide](verification.md)
+covers the plugin and optional sanitizer builds.

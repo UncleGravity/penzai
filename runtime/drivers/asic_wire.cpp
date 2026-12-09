@@ -162,7 +162,7 @@ Result<std::vector<uint8_t>> AsicClient::read_sram(uint32_t addr, uint32_t lengt
 
 Status AsicClient::launch_tile(const TileDesc& desc) {
     if (!desc.valid()) {
-        return make_error(ErrorCode::InvalidArgument, "Invalid Profile-2 Rev 2 TileDesc");
+        return make_error(ErrorCode::InvalidArgument, "Invalid Profile 2 Rev 3 TileDesc");
     }
     PENZAI_TRY_VOID(send_header(kOpRun, 0u, 32u));
     PENZAI_TRY_ASSIGN(const uint8_t st_acc, recv_status());

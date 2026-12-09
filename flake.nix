@@ -1,5 +1,5 @@
 {
-  description = "Penzai v2 — Unified Modern C++20 runtime & zero-patch ggml backend for KR260 FPGA and GF180 Profile-2 Rev 2 ASIC";
+  description = "Penzai v2 — Unified Modern C++20 runtime & zero-patch ggml backend for KR260 FPGA and GF180 Profile 2 Rev 3 ASIC";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";

@@ -1,48 +1,106 @@
-# KR260 Deployment & Operations (v2)
+# KR260 deployment
 
-In Penzai v2, **everything cross-compiles on your Mac** (zero compilation on the KR260!) and **stock unpatched `llama-server` / `llama-cli` v1.1.0** run directly on the KR260's Cortex-A53 — eliminating `penzaid`, eliminating per-token TCP latency, and eliminating all `llama.cpp` patches.
+Choose which FPGA image to load. The resident engine (`engine f225`) runs a
+supported transformer graph. The polling bridge (`asic-bridge f100`) connects
+the host to an external GF180 accelerator. The two images occupy the same FPGA.
 
-## Cross-Compile & Deploy from Your Mac
+**Keep the motherboard physically DISARMED during power changes and FPGA
+configuration. Never load the polling image with R80 fitted.** Read the
+[bridge checks](#polling-bridge) and Waferspace's `hardware/boards/bringup.md`
+before connecting a carrier.
+
+## Software and firmware
+
+Run from the Penzai root. Replace the host below with your KR260 SSH destination.
+The Nix app cross-compiles on the development machine and copies the runtime,
+plugin and stock `llama.cpp` binaries to `/opt/penzai/bin`. Use
+`nix run .#deploy-kr260 -- --penzai-only` for later runtime-only updates.
 
 ```sh
-# Cross-compile stock llama.cpp v1.1.0 + Penzai v2 (libggml-penzai.so, penzai_bench, audio_ffn)
-# for aarch64-linux-gnu.2.39 (Cortex-A53) and rsync to /opt/penzai/bin/ on the KR260:
-BOARD=ubuntu@192.168.1.50 nix run .#deploy-kr260
-
-# Fast ~3s incremental rebuild of Penzai only (after llama-cli/llama-server are already deployed):
-BOARD=ubuntu@192.168.1.50 nix run .#deploy-kr260 -- --penzai-only
+export BOARD=ubuntu@your-kr260
+nix run .#deploy-kr260
 ```
 
-## Sync Models (One-Time, Resumable)
+The [Vivado scripts](../fpga/build/README.md) also require a local
+`fpga/build/config.env` based on `config.env.example`. Set the same `BOARD`
+there, configure the Vivado VM and choose a dedicated scratch directory for
+`BOARD_TMP`. Deployment clears that directory on the board.
+
+## Resident FPGA engine
+
+These commands build and load the engine at `0xA0000000`, upload a GGUF file
+and benchmark it. Adjust the model path for your installation.
 
 ```sh
-BOARD=ubuntu@192.168.1.50 nix run .#sync-models -- ./models/Bonsai-1.7B/Bonsai-1.7B-Q1_0.gguf
+(cd fpga/build && ./build.sh --target engine f225 && ./deploy.sh --target engine f225)
+nix run .#sync-models -- ./models/Bonsai-1.7B/Bonsai-1.7B-Q1_0.gguf
+model=/opt/penzai/models/Bonsai-1.7B-Q1_0.gguf
+nix run .#bench-kr260 -- --backend fpga --model "$model" --prefill 8 --tokens 128
 ```
 
-## Load FPGA Bitstream (`engine` or `asic-bridge`)
+Choose either the server forwarded to `http://127.0.0.1:8080` or the
+interactive CLI on the board.
 
 ```sh
-# Production KR260 LLM engine (f225, 0xA0000000)
-(cd fpga/build && ./deploy.sh --target engine f225)
+PENZAI_BACKEND=fpga nix run .#serve-kr260 -- -m "$model" -c 4096
+```
 
-# Only after checking that R80 is absent and U2 isolated. AB14 drives low even when disarmed.
-# Minimal GF180 ASIC AXI-Lite FIFO bridge (f100, 0xA0010000)
+```sh
+ssh "$BOARD" "sudo PENZAI_BACKEND=fpga GGML_BACKEND_PATH=/opt/penzai/bin/libggml-penzai.so \
+  /opt/penzai/bin/llama-cli -m '$model' --device PenzaiFPGA0 -ngl 999 -c 4096 --temp 0 --no-warmup"
+```
+
+## Polling bridge
+
+The `f100` build needs a sibling `waferspace` checkout. It combines two
+local RTL files with two shared KR260 host modules. Review the paired +1/+4 ns
+launches and +7.5 ns return sample against the matching Waferspace board and
+ASIC before deploying. The 25 MHz link clock stays high for 23 ns and low
+for 17 ns. The bridge uses a separate firmware directory (`BRIDGE_APP`).
+
+```sh
+(cd fpga/build && ./build.sh --target asic-bridge f100)
+```
+
+**Inspect the actual board.** Verify that R80 is absent and U2 is isolated
+from the ribbon. The FPGA drives AB14 (J21.11) low continuously, even when
+disarmed. After inspection, keep the switch in DISARM and run the following
+command. The flag confirms inspection and the script checks the routed pin
+report. STATUS bit 2 stays zero. Software polls the FIFO and link bits.
+
+```sh
 (cd fpga/build && ./deploy.sh --target asic-bridge f100 --r80-removed)
 ```
 
-## Run Inference & Benchmarks
+Keep the motherboard physically DISARMED while powering up or changing images.
+The bridge starts with the socket disabled. Check power and clock readiness,
+select physical ARM, then call `AsicClient::reset()` followed by `info()`.
+The driver checks the bridge identity and software-enable capability before
+writing. Reset requests enable and clears both FIFOs. An early request waits
+for qualified power-good and the full clock phase adjustment. The eight-cycle
+guard starts when the FPGA asserts `if_enable`. At 100 MHz the first forwarded
+rise is 111 ns later in digital simulation. Four rising edges hold reset and
+four more allow settling. Verify actual timing at the socket before use.
+
+Once enabled, loss of qualified power or clock revokes the request even during
+startup or warm reset. Restore stable power before issuing a fresh reset. A
+latched clock fault also requires processor-side bridge reset and a new phase
+adjustment. After recovery, verify INFO and a known-answer transaction before
+resuming work. Stop transfers and close the transport before selecting DISARM.
+A process crash can bypass cleanup, so always check the physical switch before
+handling the boards.
+
+For manual checks at base `0xA0010000`, write `3` to CTRL (`+0x04`) to request
+enable and reset, or `1` to reset and disable. STATUS (`+0x08`) bits 7, 6, 5
+and 3 indicate software-enable support, enable requested, reset in progress
+and host link active. The low byte reads `0x80` when disarmed and `0xE0` while
+an enable request waits for power or phase. Only a valid INFO response confirms
+the ASIC is responding.
+
+After the complete bring-up procedure and a known-answer test, the following
+benchmark resets the link and writes to scratchpad memory. Run it only on
+an idle, powered and armed test fixture.
 
 ```sh
-# OpenAI-compatible HTTP server + Web UI forwarded to http://127.0.0.1:8080 on your Mac:
-BOARD=ubuntu@192.168.1.50 PENZAI_BACKEND=fpga nix run .#serve-kr260 -- \
-  -m /opt/penzai/models/Bonsai-1.7B-Q1_0.gguf -c 4096
-
-# Standalone raw FPGA benchmark (zero llama.cpp overhead):
-BOARD=ubuntu@192.168.1.50 nix run .#bench-kr260 -- \
-  --backend fpga --model /opt/penzai/models/Bonsai-1.7B-Q1_0.gguf --prefill 8 --tokens 128
-
-# Stock llama-cli directly over SSH:
-ssh ubuntu@192.168.1.50 "sudo PENZAI_BACKEND=fpga GGML_BACKEND_PATH=/opt/penzai/bin/libggml-penzai.so \
-  /opt/penzai/bin/llama-cli -m /opt/penzai/models/Bonsai-1.7B-Q1_0.gguf \
-  --device PenzaiFPGA0 -ngl 999 -c 4096 --temp 0 --no-warmup"
+nix run .#bench-kr260 -- --backend asic --mmio 0xA0010000 --format q2 --m 1 --n 16 --k 64
 ```

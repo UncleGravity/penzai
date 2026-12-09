@@ -7,12 +7,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(PENZAI_SANITIZERS "Enable ASan + UBSan on tests and runtime" ON)
-option(PENZAI_WITH_VERILATOR "Compile live GF180 Profile-2 Rev 2 RTL via Verilator" ON)
+option(PENZAI_WITH_VERILATOR "Compile live GF180 Profile 2 Rev 3 RTL via Verilator" ON)
 option(PENZAI_WITH_GGML "Build zero-patch libggml-penzai plugin" OFF)
 option(PENZAI_BUILD_TESTS "Build unit and co-simulation tests" ON)
 
 set(PENZAI_WAFERSPACE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../waferspace"
-    CACHE PATH "Path to sibling waferspace repository for Profile-2 Rev 2 RTL")
+    CACHE PATH "Path to sibling waferspace repository for Profile 2 Rev 3 RTL")
 set(PENZAI_LLAMA_SRC_DIR "" CACHE PATH "Path to stock upstream llama.cpp v1.1.0+ source tree")
 set(PENZAI_GGML_INCLUDE_DIR "" CACHE PATH "Path to upstream llama.cpp ggml/include directory")
 set(PENZAI_GGML_SRC_DIR "" CACHE PATH "Path to upstream llama.cpp ggml/src directory (for ggml-backend-impl.h)")
@@ -45,7 +45,7 @@ if(PENZAI_SANITIZERS)
     target_link_options(penzai_warnings INTERFACE -fsanitize=address,undefined)
 endif()
 
-# ==================== Optional Verilator GF180 Profile-2 Rev 2 RTL ====================
+# ==================== Optional Verilator GF180 Profile 2 Rev 3 RTL ====================
 set(PENZAI_RTL_TARGET "")
 if(PENZAI_WITH_VERILATOR)
     find_program(VERILATOR_BIN verilator)

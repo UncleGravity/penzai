@@ -1,45 +1,48 @@
-# Penzai v2 CLI & Apps Reference
+# Applications and command line
 
-Penzai v2 removes the legacy custom `penzai` / `penzaid` RPC CLIs in favor of **stock upstream `llama.cpp v1.1.0`** (`llama-cli`, `llama-server`) plus two standalone zero-`llama.cpp` apps (`penzai_bench`, `audio_ffn`).
+Run these examples from the Penzai root after the [local build](../README.md#run-one-tile).
+Both applications work without `llama.cpp`.
 
-## 1. Stock `llama.cpp v1.1.0` with `libggml-penzai`
-
-Select the hardware backend via `PENZAI_BACKEND` and point `GGML_BACKEND_PATH` at `libggml-penzai.{so,dylib}`:
-
-| `PENZAI_BACKEND` | Target |
-| --- | --- |
-| `fpga` | KR260 resident engine v9 (`0xA0000000`, `penzai-f225`) — full-graph offload |
-| `asic` | GF180 Profile-2 Rev 2 ASIC via KR260 AXI-Lite FIFO bridge (`0xA0010000`) |
-| `asic-sim` | Live in-process Verilator GF180 Profile-2 Rev 2 RTL (`MAX_ACTIVE_BANKS <= 1`) |
-| `cpu-ref` | Bit-exact Profile-2 Rev 2 software emulator |
+## Compare tile schedules
 
 ```sh
-# Interactive CLI on KR260 FPGA
-sudo PENZAI_BACKEND=fpga GGML_BACKEND_PATH=/opt/penzai/bin/libggml-penzai.so \
-  /opt/penzai/bin/llama-cli -m /opt/penzai/models/Bonsai-1.7B-Q1_0.gguf \
-  --device PenzaiFPGA0 -ngl 999 -c 4096 --temp 0 --no-warmup
-
-# OpenAI-compatible HTTP server + Web UI from your Mac (SSH port-forwarded to :8080)
-BOARD=ubuntu@192.168.1.50 PENZAI_BACKEND=fpga nix run .#serve-kr260 -- \
-  -m /opt/penzai/models/Bonsai-1.7B-Q1_0.gguf -c 4096
+./build/quick/penzai_bench --backend asic-sim --format sherry --m 4 --n 128 --k 256
 ```
 
-## 2. Standalone `penzai_bench` (Zero `llama.cpp` Dependency)
+The generated projection spans multiple tiles. Compare the two `rtl_cycles`
+counts to see the effect of overlapping transfers. `cycles_saved` is the
+percentage reduction relative to sequential execution. `wall` measures
+elapsed time on the machine running the program. `bit_exact=YES` checks
+identical FP32 output bits for the two schedules. `max_active_banks` should
+stay at or below one.
+
+Use `--backend cpu-ref` to run in software. For this benchmark choose K as a
+multiple of 128 for `q1`, 64 for `q2`, or 32 for `sherry`, `q4` and `q8`.
+The benchmark generates its own inputs and weights.
+
+## Run a FastConformer feed-forward layer
 
 ```sh
-# KR260 FPGA end-to-end Bonsai-1.7B tok/s benchmark
-penzai_bench --backend fpga --model /opt/penzai/models/Bonsai-1.7B-Q1_0.gguf --prefill 8 --tokens 128
-
-# GF180 Profile-2 Rev 2 ASIC ping-pong overlap & STATS benchmark (Verilator or KR260)
-penzai_bench --backend asic-sim --format q4 --m 4 --n 128 --k 256
-penzai_bench --backend asic --mmio 0xA0010000 --format sherry --m 4 --n 128 --k 256
+./build/quick/audio_ffn --backend asic-sim --frames 4
+./build/quick/audio_ffn --backend asic-sim --frames 4 --layer-dir /path/to/layer
 ```
 
-## 3. Standalone `audio_ffn` (Zero `llama.cpp` Dependency)
+[The example](../apps/audio_ffn.cpp) uses synthetic frame features. It sends
+two linear projections to the selected backend. The host adds biases, applies
+SiLU and quantizes the intermediate result. The cosine score compares the
+output with a floating-point reference for this layer. It does not measure
+speech recognition or intent accuracy.
 
-Runs FastConformer ternary (`SHERRY34` / `Q2_0`) audio classifier FFN layers directly on `libpenzai_runtime`:
+The optional directory supplies `linear1` and `linear2` weights. Each needs
+`.codes_int8.npy`, `.scale_fp16.npy` and `.bias_fp32.npy` appended to its name.
+Each projection uses Sherry when every quartet has exactly one zero and
+ordinary ternary Q2 otherwise.
 
-```sh
-audio_ffn --backend asic-sim --frames 4
-audio_ffn --backend asic-sim --frames 4 --layer-dir /path/to/extracted_layer_npy
-```
+## Use the optional ggml plugin
+
+Set `GGML_BACKEND_PATH` to the built `libggml-penzai.so` or `.dylib`.
+`PENZAI_BACKEND` selects `cpu-ref`, `asic-sim`, `asic` or `fpga`.
+The first three expose `PenzaiASIC0`, and `fpga` exposes `PenzaiFPGA0`.
+See [plugin verification](verification.md#plugin) and the
+[board procedure](deployment.md) for the matching bitstream, physical bridge
+checks, stock CLI, server and hardware benchmark.
