@@ -219,7 +219,16 @@
             nativeBuildInputs = [
               pkgs.cmake
               pkgs.ninja
-              pkgs.verilator
+              # Nix Flex uses int on Darwin too. Match the nixpkgs fix for 5.050
+              # so macOS 26 does not rewrite only the lexer definitions to size_t.
+              (if pkgs.stdenv.hostPlatform.isDarwin && pkgs.verilator.version == "5.050"
+               then pkgs.verilator.overrideAttrs (old: {
+                 postPatch = (old.postPatch or "") + ''
+                   substituteInPlace src/flexfix \
+                     --replace-fail 'if platform.system() == "Darwin":' 'if False:'
+                 '';
+               })
+               else pkgs.verilator)
               pkgs.python3
               pkgs.yosys
               pkgs.sby
