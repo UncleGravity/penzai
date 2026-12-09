@@ -218,9 +218,9 @@ TEST(all_formats_cpu_ref_vs_verilator) {
                 CHECK(stats->cycles_compute > 0);
                 CHECK(stats->sram_ops > 0);
             }
-            const double pct = 100.0 * static_cast<double>(seq_cyc - pp_cyc) /
+            const double pct = 100.0 * (static_cast<double>(seq_cyc) - static_cast<double>(pp_cyc)) /
                                static_cast<double>(seq_cyc);
-            std::printf("  [ping-pong ] seq=%llu cyc  pp=%llu cyc  speedup=-%.1f%%  max_banks=%u  BIT-EXACT\n",
+            std::printf("  [ping-pong ] seq=%llu cyc  pp=%llu cyc  cycles_saved=%.1f%%  max_banks=%u  BIT-EXACT\n",
                         static_cast<unsigned long long>(seq_cyc),
                         static_cast<unsigned long long>(pp_cyc),
                         pct,

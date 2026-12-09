@@ -423,8 +423,8 @@ int main(int argc, char** argv) {
 
     const double seq_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const double pp_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    const double speedup_pct = (cyc_seq > 0)
-        ? 100.0 * static_cast<double>(cyc_seq - cyc_pp) / static_cast<double>(cyc_seq)
+    const double cycles_saved_pct = (cyc_seq > 0)
+        ? 100.0 * (static_cast<double>(cyc_seq) - static_cast<double>(cyc_pp)) / static_cast<double>(cyc_seq)
         : 0.0;
 
     std::printf("Projection    fmt=%s  shape=(%u x %u x %u)  tiles=%zu  bit_exact=%s\n",
@@ -434,8 +434,8 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(m_seq->engine_cycles_compute),
                 static_cast<unsigned long long>(m_seq->engine_cycles_wait),
                 static_cast<unsigned long long>(m_seq->sram_ops));
-    std::printf("Ping-Pong     wall=%.2f ms  rtl_cycles=%llu  speedup=-%.1f%%  max_active_banks=%u\n",
-                pp_ms, static_cast<unsigned long long>(cyc_pp), speedup_pct,
+    std::printf("Ping-Pong     wall=%.2f ms  rtl_cycles=%llu  cycles_saved=%.1f%%  max_active_banks=%u\n",
+                pp_ms, static_cast<unsigned long long>(cyc_pp), cycles_saved_pct,
                 client.transport().max_active_banks());
 
     return (mismatches == 0 && client.transport().max_active_banks() <= 1) ? 0 : 1;
