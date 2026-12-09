@@ -25,8 +25,9 @@ BOARD=ubuntu@192.168.1.50 nix run .#sync-models -- ./models/Bonsai-1.7B/Bonsai-1
 # Production KR260 LLM engine (f225, 0xA0000000)
 (cd fpga/build && ./deploy.sh --target engine f225)
 
+# Only after checking that R80 is absent and U2 isolated. AB14 drives low even when disarmed.
 # Minimal GF180 ASIC AXI-Lite FIFO bridge (f100, 0xA0010000)
-(cd fpga/build && ./deploy.sh --target asic-bridge f100)
+(cd fpga/build && ./deploy.sh --target asic-bridge f100 --r80-removed)
 ```
 
 ## Run Inference & Benchmarks

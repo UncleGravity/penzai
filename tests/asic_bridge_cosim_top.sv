@@ -2,7 +2,7 @@
 `default_nettype none
 
 // End-to-end Verilator co-simulation top connecting the KR260 AXI4-Lite FIFO bridge
-// (fpga/bridge/axi_asic_bridge.sv) directly to the GF180 Profile-2 Rev 2 ASIC endpoint
+// (fpga/bridge/axi_asic_bridge.sv) directly to the GF180 Profile-2 ASIC endpoint
 // (waferspace/hardware/ip/accelerator/platform/fp32_matmul_endpoint.sv).
 module asic_bridge_cosim_top (
     input  wire        aclk,
@@ -27,6 +27,8 @@ module asic_bridge_cosim_top (
     output wire        s_axi_rvalid,
     input  wire        s_axi_rready,
 
+    input  wire        link_available,
+    output wire        if_enable_req,
     output wire        asic_irq,
     output wire        core_rst_n
 );
@@ -38,6 +40,7 @@ module asic_bridge_cosim_top (
 
     axi_asic_bridge u_bridge (
         .aclk(aclk),
+        .ctrl_ready(1'b1), // No forwarded clock in the standalone AXI fixture.
         .aresetn(aresetn),
         .s_axi_awaddr(s_axi_awaddr),
         .s_axi_awvalid(s_axi_awvalid),
@@ -62,8 +65,10 @@ module asic_bridge_cosim_top (
         .c2h_data(c2h_data),
         .c2h_valid(c2h_valid),
         .c2h_ready(c2h_ready),
-        .asic_irq(asic_irq),
-        .link_up(1'b1),
+        .asic_irq(1'b0), // The socket interrupt is physically isolated from the FPGA.
+        .if_enabled(if_enable_req && link_available),
+        .link_up(link_available && asic_rst_n),
+        .if_enable_req(if_enable_req),
         .asic_rst_n(asic_rst_n)
     );
 
@@ -71,7 +76,7 @@ module asic_bridge_cosim_top (
         .MAX_TRANSFER_BYTES(4096)
     ) u_asic (
         .clk(aclk),
-        .rst_n(asic_rst_n),
+        .rst_n(asic_rst_n && link_available),
         .h2c_data(h2c_data),
         .h2c_valid(h2c_valid),
         .h2c_ready(h2c_ready),

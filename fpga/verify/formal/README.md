@@ -1,25 +1,25 @@
 # Formal verification
 
 These SymbiYosys suites target RTL admitted by the production source manifest.
-Formal checks complement simulation and routed implementation; they do not replace
+Formal checks complement simulation and routed implementation. They do not replace
 numeric reference tests or timing sign-off.
 
 ## Commands
 
-Run the default, development-time proof set:
+Run all suites from the repository root, or select a single suite after
+configuration. The development shell includes Yosys, SymbiYosys and Boolector.
 
 ```sh
-nix develop -c zig build formal
+nix develop -c make rtl-formal
+nix develop -c ctest --test-dir build/dev -R '^rtl_formal_attention_flash_kernel$' --output-on-failure
 ```
 
-Run the default set plus deeper induction, liveness, and cover tasks:
+CTest writes each task under `<build directory>/sby/`. For a quick controller
+check, run just the short bounded task from the repository root.
 
 ```sh
-nix develop -c zig build formal-all
+nix develop -c sby -f -d build/dev/sby/flash_quick fpga/verify/formal/attention/flash_kernel/flash_kernel.sby bmc
 ```
-
-Generated proof artifacts belong under `build/fpga-verify/formal/` and must
-not be written beside these sources.
 
 ## Current suites
 
@@ -33,11 +33,20 @@ not be written beside these sources.
 - `engine/metrics` checks recorder lifecycle, exact controller/stage accounting,
   saturation, overflow reporting, and frozen snapshot behavior.
 
-The Flash controller harness uses a reduced command shape, and its slot-map
-harness covers the four-token/sixteen-head and two-token/thirty-two-head layouts.
-It does not yet elaborate the production eight-token/eight-head layout or its
-arena-native query ordering. That production-configuration harness is required
-before the attention proof can be considered complete for the deployed engine.
+The Flash controller proof runs one command with two queries, two heads,
+two KV positions, and two beats per head. Inputs are always available. All
+16 mask combinations are possible. Safety checks allow arbitrary output
+stalls. The completion and liveness checks enforce a 256-cycle limit when
+the consumer stalls for at most two consecutive valid cycles. A separate
+directed trace covers prefetch and skipped work. The arithmetic stubs use
+shorter fixed delays, so the 256-cycle bound applies only to this harness.
+Use the RTL simulations for production pipeline latency and numerical checks.
+
+The slot proofs check the 4×16 and 2×32 layouts and the deployed 8×8 layout.
+The 8×8 check follows every accepted query beat in head/beat/token order,
+including stalls, and verifies its even/odd bank and address. This checks
+query loading at full size. The arithmetic and full-size scheduler still
+depend on the simulation suites.
 
 ## Next proofs
 

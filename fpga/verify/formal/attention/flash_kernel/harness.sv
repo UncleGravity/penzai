@@ -25,18 +25,34 @@ module flash_kernel_harness(input wire clk);
     localparam integer EXPECT_PROCESSED_PAIRS = N_TOKENS * N_KV;
 `endif
 
-    (* anyseq *) reg rst_n;
-    (* anyseq *) reg start;
-    (* anyseq *) reg [15:0] head_dim_q;
-    (* anyseq *) reg [15:0] head_dim_v;
-    (* anyseq *) reg [15:0] n_heads;
-    (* anyseq *) reg [15:0] n_head_kv;
-    (* anyseq *) reg [15:0] head_ratio;
-    (* anyseq *) reg [15:0] n_kv;
-    (* anyseq *) reg [15:0] n_tokens;
-    (* anyseq *) reg [31:0] scale;
-    (* anyseq *) reg [15:0] mask_tdata;
+    // One reset cycle and one accepted command. The command fields can
+    // change arbitrarily afterwards, so the snapshot checks remain meaningful.
+    reg rst_n = 0, start = 0;
+    always @(posedge clk) begin
+        rst_n <= 1;
+        start <= !rst_n;
+    end
+    (* anyseq *) reg [15:0] free_head_dim_q;
+    wire [15:0] head_dim_q = start ? 16'd16 : free_head_dim_q;
+    (* anyseq *) reg [15:0] free_head_dim_v;
+    wire [15:0] head_dim_v = start ? 16'd16 : free_head_dim_v;
+    (* anyseq *) reg [15:0] free_n_heads;
+    wire [15:0] n_heads = start ? 16'd2 : free_n_heads;
+    (* anyseq *) reg [15:0] free_n_head_kv;
+    wire [15:0] n_head_kv = start ? 16'd1 : free_n_head_kv;
+    (* anyseq *) reg [15:0] free_head_ratio;
+    wire [15:0] head_ratio = start ? 16'd2 : free_head_ratio;
+    (* anyseq *) reg [16:0] free_n_kv;
+    wire [16:0] n_kv = start ? N_KV : free_n_kv;
+    (* anyseq *) reg [15:0] free_n_tokens;
+    wire [15:0] n_tokens = start ? N_TOKENS : free_n_tokens;
+    (* anyseq *) reg [31:0] free_scale;
+    wire [31:0] scale = start ? 32'h3f000000 : free_scale;
     (* anyseq *) reg o_tready;
+    // All 16 finite/masked combinations. A beat is held through backpressure.
+    reg [7:0] f_mask_count = 0;
+    (* anyconst *) reg [EXPECT_MASK-1:0] finite;
+    wire [15:0] mask_tdata = finite[f_mask_count % EXPECT_MASK] ? 16'h0000 : 16'hfc00;
 
     wire [255:0] q_tdata = 256'd0;
     wire q_tvalid = 1'b1;
@@ -85,7 +101,6 @@ module flash_kernel_harness(input wire clk);
     reg [7:0] f_q_count = 0;
     reg [7:0] f_k_count = 0;
     reg [7:0] f_v_count = 0;
-    reg [7:0] f_mask_count = 0;
     reg [7:0] f_o_count = 0;
     reg [3:0] f_processed_pairs = 0;
     reg f_cover_stalled = 1'b0;
@@ -104,45 +119,18 @@ module flash_kernel_harness(input wire clk);
 
     always @(posedge clk) begin
         f_past_valid <= 1'b1;
-        if (!f_past_valid) begin
-            assume(!rst_n);
-            assume(!start);
-        end else begin
-            assume(rst_n);
-            assume(start == !$past(rst_n));
-        end
 `ifdef FORMAL_DIRECTED_COVER
         // KV-major masks for two causal queries:
         //   kv0: q0 masked, q1 finite; kv1: both masked.
         // Thus q0 is all-masked for the whole tile while q1 has a finite causal
         // prefix. This reaches sparse-slot and all-masked-KV paths in one trace.
-        assume(mask_tdata == ((f_mask_count == 1) ?
-                              16'h0000 : 16'hfc00));
+        assume(finite == 4'b0010);
         // Force exactly one output stall, then drain the packet immediately.
         if (o_tvalid && !f_cover_stalled)
             assume(!o_tready);
         else
             assume(o_tready);
-`else
-        assume(mask_tdata == 16'h0000 || mask_tdata == 16'hfc00);
 `endif
-        if (start && !busy) begin
-            assume(head_dim_q == 16'd16);
-            assume(head_dim_v == 16'd16);
-            assume(n_heads == 16'd2);
-            assume(n_head_kv == 16'd1);
-            assume(head_ratio == 16'd2);
-            assume(n_kv == N_KV);
-            assume(n_tokens == N_TOKENS);
-            assume(scale == 32'h3f000000);
-        end
-
-        // The control proof drives input streams continuously. Randomized input
-        // bubbles and independent stream skew are exercised by RTL cosim; formal
-        // keeps arbitrary output backpressure and both mask branches.
-        if (f_past_valid && $past(rst_n) && $past(mask_tvalid && !mask_tready)) begin
-            assume(mask_tdata == $past(mask_tdata));
-        end
 
         if (!rst_n) begin
             f_run_active <= 1'b0;
@@ -180,15 +168,15 @@ module flash_kernel_harness(input wire clk);
             if (f_run_active)
                 f_run_cycles <= f_run_cycles + 1'b1;
 
-            // A bounded fairness assumption is necessary for a liveness proof:
-            // the output consumer may stall, but not forever. Stream inputs are
-            // explicitly always valid above.
+`ifdef FORMAL_BOUNDED_LIVENESS
+            // The watchdog needs progress. Safety holds under arbitrary stalls.
             if (o_tvalid && !o_tready)
                 f_o_stall_count <= f_o_stall_count + 1'b1;
             else
                 f_o_stall_count <= 0;
             if (o_tvalid && f_o_stall_count == 2)
                 assume(o_tready);
+`endif
 
             if (q_fire) f_q_count <= f_q_count + 1'b1;
             if (k_fire) f_k_count <= f_k_count + 1'b1;
@@ -233,11 +221,14 @@ module flash_kernel_harness(input wire clk);
             assert(f_mask_count <= EXPECT_MASK);
             assert(f_o_count <= EXPECT_O);
             assert(f_processed_pairs <= EXPECT_MASK);
-            // Before accepting the first mask for a KV position, the KV-outer
-            // scheduler has retired exactly one preceding K/V block per completed
-            // KV position, independent of query count or mask density.
+            // The first KV starts empty. With continuously valid inputs
+            // and equal two-beat K/V heads, even a skipped KV has time to
+            // preload the entire next key before its first mask is accepted.
             if (mask_fire) begin
-                assert(f_k_count == (f_mask_count / N_TOKENS) * N_HEAD_KV * QBEATS);
+                if (f_mask_count < N_TOKENS)
+                    assert(f_k_count == 0);
+                else
+                    assert(f_k_count == (f_mask_count / N_TOKENS + 1) * N_HEAD_KV * QBEATS);
                 assert(f_v_count == (f_mask_count / N_TOKENS) * N_HEAD_KV * VBEATS);
             end
 

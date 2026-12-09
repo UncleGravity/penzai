@@ -214,8 +214,11 @@ set_property PACKAGE_PIN AA10 [get_ports {if_power_good_n}]
 set_property IOSTANDARD LVCMOS33 [get_ports {if_power_good_n}]
 set_property PULLTYPE PULLUP [get_ports {if_power_good_n}]
 
+# Polling-only board with R80 removed. AB14 drives a constant low.
 set_property PACKAGE_PIN AB14 [get_ports {irq}]
 set_property IOSTANDARD LVCMOS33 [get_ports {irq}]
+set_property DRIVE 4 [get_ports {irq}]
+set_property SLEW SLOW [get_ports {irq}]
 
 set_property PACKAGE_PIN AD12 [get_ports {link_clk}]
 set_property IOSTANDARD LVCMOS33 [get_ports {link_clk}]

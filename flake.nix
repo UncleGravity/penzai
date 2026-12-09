@@ -223,6 +223,7 @@
               pkgs.python3
               pkgs.yosys
               pkgs.sby
+              pkgs.boolector
               pkgs.openssh
               pkgs.rsync
               pkgs.zig

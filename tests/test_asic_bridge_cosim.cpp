@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Full hardware-stack Verilator co-sim:
+// Verilator co-sim of the software and FIFO interface, bypassing the physical link:
 //   C++20 Kr260AsicTransport -> AXI4-Lite -> fpga/bridge/axi_asic_bridge.sv
-//                            -> GF180 Profile-2 Rev 2 fp32_matmul_endpoint.sv
+//                            -> GF180 Profile-2 fp32_matmul_endpoint.sv
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -35,11 +36,13 @@ namespace {
 // MAX_ACTIVE_BANKS <= 1 inside the downstream GF180 Profile-2 Rev 2 ASIC on every clock.
 class VerilatorAxiLiteWindow final : public RegWindow {
 public:
-    VerilatorAxiLiteWindow()
+    explicit VerilatorAxiLiteWindow(bool* final_request = nullptr)
         : ctx_(std::make_unique<VerilatedContext>()),
-          dut_(std::make_unique<Vasic_bridge_cosim_top>(ctx_.get())) {
+          dut_(std::make_unique<Vasic_bridge_cosim_top>(ctx_.get())),
+          final_request_(final_request) {
         dut_->aclk = 0;
         dut_->aresetn = 0;
+        dut_->link_available = 1;
         dut_->s_axi_awaddr = 0;
         dut_->s_axi_awvalid = 0;
         dut_->s_axi_wdata = 0;
@@ -54,7 +57,15 @@ public:
         for (int i = 0; i < 16; ++i) tick();
     }
 
-    ~VerilatorAxiLiteWindow() override { dut_->final(); }
+    ~VerilatorAxiLiteWindow() override {
+        if (final_request_ != nullptr) *final_request_ = dut_->if_enable_req != 0U;
+        dut_->final();
+    }
+
+    void set_link(bool available) {
+        dut_->link_available = available;
+        for (int i = 0; i < 16; ++i) tick();
+    }
 
     [[nodiscard]] uint32_t read32(uint32_t byte_offset) const noexcept override {
         auto* self = const_cast<VerilatorAxiLiteWindow*>(this);
@@ -67,15 +78,20 @@ public:
         self->dut_->s_axi_arvalid = 0;
         while (!self->dut_->s_axi_rvalid) self->tick();
         const uint32_t val = self->dut_->s_axi_rdata;
+        if (byte_offset == 0x08U) CHECK_EQ(val & (1U << 2), 0U);  // Polling-only STATUS.
         self->tick();
         return val;
     }
 
     void write32(uint32_t byte_offset, uint32_t value) noexcept override {
+        CHECK_EQ(write_strobed(byte_offset, value, 0xFU), 0U);
+    }
+
+    uint8_t write_strobed(uint32_t byte_offset, uint32_t value, uint8_t strobes) noexcept {
         dut_->s_axi_awaddr = static_cast<uint8_t>(byte_offset & 0xFFU);
         dut_->s_axi_awvalid = 1;
         dut_->s_axi_wdata = value;
-        dut_->s_axi_wstrb = 0xF;
+        dut_->s_axi_wstrb = strobes;
         dut_->s_axi_wvalid = 1;
         dut_->s_axi_bready = 1;
         dut_->eval();
@@ -84,7 +100,9 @@ public:
         dut_->s_axi_awvalid = 0;
         dut_->s_axi_wvalid = 0;
         while (!dut_->s_axi_bvalid) tick();
+        const uint8_t resp = dut_->s_axi_bresp;
         tick();
+        return resp;
     }
 
     [[nodiscard]] uint32_t max_active_banks() const noexcept { return max_active_banks_; }
@@ -108,8 +126,52 @@ private:
 
     std::unique_ptr<VerilatedContext> ctx_;
     std::unique_ptr<Vasic_bridge_cosim_top> dut_;
+    bool* final_request_;
     uint32_t max_active_banks_ = 0;
 };
+
+TEST(bridge_starts_disarmed_and_latches_off_on_link_loss) {
+    bool final_request = true;
+    {
+        auto owned = std::make_unique<VerilatorAxiLiteWindow>(&final_request);
+        auto* win = owned.get();
+        CHECK_EQ(win->read32(0x08U), 0x80U);
+        CHECK_EQ(win->write_strobed(0x04U, 3U, 0xEU), 2U);  // low byte not selected
+        CHECK_EQ(win->write_strobed(0x0CU, 0U, 0xFU), 2U);  // offline TX
+        auto tr = make_kr260_asic_transport_with_window(std::move(owned));
+        CHECK(tr.ok());
+        if (!tr) return;
+        AsicClient client(std::move(*tr));
+        CHECK_EQ(win->read32(0x08U), 0x80U);  // probing leaves the socket off
+        CHECK(client.reset().ok());
+        CHECK_EQ(win->read32(0x08U), 0x004000C9U);
+        CHECK_EQ(win->write_strobed(0x0CU, 0U, 0x7U), 2U);  // incomplete word
+        CHECK(client.info().ok());
+
+        // Leave a response queued and lose the link. Power returning alone
+        // must not re-enable the socket or replay any stale data.
+        const std::array<uint32_t, 4> bad_header{};
+        CHECK(client.transport().send_words(bad_header).ok());
+        for (int i = 0; i < 32; ++i) (void)win->read32(0x08U);
+        CHECK((win->read32(0x08U) & 2U) != 0U);
+        win->set_link(false);
+        win->set_link(true);
+        CHECK_EQ(win->read32(0x08U), 0x80U);
+        CHECK(!client.info().ok());
+        CHECK(client.reset().ok());
+        CHECK_EQ(win->read32(0x08U), 0x004000C9U);
+        CHECK(client.info().ok());
+        CHECK(client.transport().finish().ok());
+        CHECK_EQ(win->read32(0x08U), 0x80U);
+        CHECK(client.reset().ok());
+        CHECK(client.info().ok());
+        win->set_link(false);
+        win->set_link(true);
+        CHECK(!client.transport().finish().ok());
+        CHECK_EQ(win->read32(0x08U), 0x80U);
+    }
+    CHECK(!final_request);
+}
 
 TEST(kr260_axi_bridge_to_gf180_asic_end_to_end) {
     auto win_owned = std::make_unique<VerilatorAxiLiteWindow>();

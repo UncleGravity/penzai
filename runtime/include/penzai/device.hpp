@@ -19,6 +19,8 @@ class WireTransport {
 public:
     virtual ~WireTransport() = default;
     [[nodiscard]] virtual Status reset() = 0;
+    // End a successful diagnostic session. Hardware verifies the link and disables it.
+    [[nodiscard]] virtual Status finish() { return Ok{}; }
     [[nodiscard]] virtual Status send_words(std::span<const uint32_t> words) = 0;
     [[nodiscard]] virtual Status recv_bytes(std::span<uint8_t> out) = 0;
     [[nodiscard]] virtual uint64_t total_cycles() const noexcept { return 0; }

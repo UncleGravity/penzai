@@ -13,9 +13,10 @@ namespace {
 
 // AXI-Lite register map for fpga/bridge/axi_asic_bridge.sv (wrapping stream_link_host.sv).
 //   0x00: MAGIC       (ro, 0x504E5A42 = "PNZB")
-//   0x04: CTRL        (wo, bit 0 = pulse soft reset / link resync)
-//   0x08: STATUS      (ro, bit 0 = tx_ready, bit 1 = rx_valid, bit 2 = asic_irq, bit 3 = link_up,
-//                          bit 4 = rx_word_ready, [15:8] = rx_count, [23:16] = tx_free)
+//   0x04: CTRL        (wo, bit 0 = pulse soft reset / link resync, bit 1 = request enable)
+//   0x08: STATUS      (ro, bit 0 = tx_ready, bit 1 = rx_valid, bit 2 = reserved low on polling boards, bit 3 = link_up,
+//                          bit 4 = rx_word_ready, bit 5 = reset, bit 6 = enable request,
+//                          bit 7 = software enable supported, [15:8] = rx_count, [23:16] = tx_free)
 //   0x0C: TX_WORD     (wo, push one 32-bit H2C word into TX FIFO)
 //   0x10: RX_BYTE     (ro, pop one 8-bit C2H byte from RX FIFO in bits [7:0])
 //   0x14: CYCLES_LO   (ro, bridge clock cycles low)
@@ -31,44 +32,58 @@ constexpr uint32_t kRegCyclesLo = 0x14U;
 constexpr uint32_t kRegCyclesHi = 0x18U;
 constexpr uint32_t kRegRxWord = 0x1CU;
 
+constexpr uint32_t kCtrlReset = 1U << 0;
+constexpr uint32_t kCtrlEnable = 1U << 1;
 constexpr uint32_t kStatTxReady = 1U << 0;
 constexpr uint32_t kStatRxValid = 1U << 1;
 constexpr uint32_t kStatLinkUp = 1U << 3;
 constexpr uint32_t kStatRxWordReady = 1U << 4;
 constexpr uint32_t kStatResetActive = 1U << 5;
+constexpr uint32_t kStatEnableReq = 1U << 6;
+constexpr uint32_t kStatEnableCapable = 1U << 7;
 constexpr uint64_t kPollLimit = 100'000'000ULL;
 
 class Kr260AsicTransport final : public WireTransport {
 public:
     explicit Kr260AsicTransport(std::unique_ptr<RegWindow> win) : win_(std::move(win)) {}
+    ~Kr260AsicTransport() override { disarm(); }
 
     [[nodiscard]] Status check_magic() const {
         const uint32_t magic = win_->read32(kRegMagic);
         if (magic != kBridgeMagic) {
             return Error{ErrorCode::DeviceUnavailable, "KR260 ASIC bridge magic mismatch"};
         }
+        if ((win_->read32(kRegStatus) & kStatEnableCapable) == 0U) {
+            return Error{ErrorCode::DeviceUnavailable, "KR260 ASIC bridge lacks software enable"};
+        }
         return Ok{};
     }
 
     [[nodiscard]] Status reset() override {
-        win_->write32(kRegCtrl, 1U);
+        win_->write32(kRegCtrl, kCtrlReset | kCtrlEnable);
+        requested_ = true;
         // Wait for the bridge soft-reset stretcher to deassert and the ASIC link to report ready.
-        bool reset_done = false;
+        constexpr uint32_t ready = kStatEnableReq | kStatLinkUp | kStatTxReady;
         for (uint64_t poll = 0; poll < kPollLimit; ++poll) {
             const uint32_t st = win_->read32(kRegStatus);
-            if ((st & kStatResetActive) == 0U && (st & kStatTxReady) != 0U && (st & kStatLinkUp) != 0U) {
-                reset_done = true;
-                break;
-            }
+            if ((st & (ready | kStatResetActive)) == ready) return Ok{};
+            if ((st & kStatEnableReq) == 0U) return link_lost();
         }
-        if (!reset_done) {
-            return Error{ErrorCode::Timeout, "KR260 ASIC bridge soft-reset completion timeout"};
+        disarm();
+        return Error{ErrorCode::Timeout, "KR260 ASIC bridge soft-reset completion timeout"};
+    }
+
+    [[nodiscard]] Status finish() override {
+        // Do not issue another enable request here. A dropped permit must
+        // stay dropped until the operator has checked the physical switch.
+        const uint32_t before = win_->read32(kRegStatus);
+        const bool online = requested_ && (before & 0xFFFFU) ==
+            (kStatEnableCapable | kStatEnableReq | kStatLinkUp | kStatTxReady);
+        disarm();
+        if ((win_->read32(kRegStatus) & 0xFFU) != kStatEnableCapable) {
+            return Error{ErrorCode::DeviceUnavailable, "KR260 software disarm not confirmed"};
         }
-        // Drain any stale RX bytes after soft reset.
-        for (uint32_t i = 0; i < 4096; ++i) {
-            if ((win_->read32(kRegStatus) & kStatRxValid) == 0U) break;
-            (void)win_->read32(kRegRxByte);
-        }
+        if (!online) return Error{ErrorCode::DeviceUnavailable, "KR260 link not idle at completion"};
         return Ok{};
     }
 
@@ -78,6 +93,7 @@ public:
             uint32_t free_slots = 0;
             for (uint64_t poll = 0; poll < kPollLimit; ++poll) {
                 const uint32_t st = win_->read32(kRegStatus);
+                if ((st & kStatLinkUp) == 0U) return link_lost();
                 if ((st & kStatTxReady) != 0U) {
                     free_slots = (st >> 16u) & 0xFFU;
                     if (free_slots == 0U) free_slots = 1U;
@@ -85,6 +101,7 @@ public:
                 }
             }
             if (free_slots == 0U) {
+                disarm();
                 return Error{ErrorCode::Timeout, "KR260 ASIC bridge TX FIFO full timeout"};
             }
             const size_t burst = std::min<size_t>(words.size() - idx, free_slots);
@@ -104,6 +121,7 @@ public:
             bool ready = false;
             for (uint64_t poll = 0; poll < kPollLimit; ++poll) {
                 st = win_->read32(kRegStatus);
+                if ((st & kStatLinkUp) == 0U) return link_lost();
                 if (rem >= 4u && (st & kStatRxWordReady) != 0U) {
                     ready = true;
                     break;
@@ -114,6 +132,7 @@ public:
                 }
             }
             if (!ready) {
+                disarm();
                 return Error{ErrorCode::Timeout, "KR260 ASIC bridge RX FIFO empty timeout"};
             }
             const uint32_t rx_cnt = (st >> 8u) & 0xFFU;
@@ -142,7 +161,20 @@ public:
     }
 
 private:
+    void disarm() noexcept {
+        if (requested_) {
+            win_->write32(kRegCtrl, kCtrlReset);
+            requested_ = false;
+        }
+    }
+
+    [[nodiscard]] Status link_lost() {
+        disarm();
+        return Error{ErrorCode::DeviceUnavailable, "KR260 ASIC link down, reset required"};
+    }
+
     std::unique_ptr<RegWindow> win_;
+    bool requested_ = false;
 };
 
 }  // namespace

@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 `default_nettype none
 
-// Minimal AXI4-Lite TX/RX FIFO bridge for the KR260 -> GF180 Profile-2 Rev 2 ASIC socket.
+// Minimal AXI4-Lite TX/RX FIFO bridge for the KR260 -> GF180 Profile-2 ASIC socket.
 // Connects PS AXI-Lite MMIO (0xA0010000) to stream_link_host.sv / off-chip ASIC link.
 //
 // Register Map (32-bit word aligned):
 //   0x00 MAGIC      (RO) : 0x504E5A42 ("PNZB")
-//   0x04 CTRL       (WO) : bit 0 = soft reset pulse (clears FIFOs & asserts asic_soft_rst)
-//   0x08 STATUS     (RO) : bit 0 = tx_ready (!tx_full && !soft_rst_active),
-//                          bit 1 = rx_valid (!rx_empty && !soft_rst_active),
+//   0x04 CTRL       (WO) : bit 0 = reset pulse, bit 1 = persistent enable request (default off)
+//   0x08 STATUS     (RO) : bit 0 = tx_ready, bit 1 = rx_valid,
 //                          bit 2 = asic_irq, bit 3 = link_up,
-//                          bit 4 = rx_word_ready (>=4 bytes && !soft_rst_active),
-//                          bit 5 = soft_rst_active,
-//                          [15:8] = rx_count (sat 255), [23:16] = tx_free_slots (0 during reset)
+//                          bit 4 = rx_word_ready (>=4 bytes), bit 5 = soft_rst_active,
+//                          bit 6 = enable request, bit 7 = software-enable capable,
+//                          [15:8] = rx_count (sat 255), [23:16] = tx_free_slots
+//                          FIFO counts and ready/valid bits are zero until the link is up.
 //   0x0C TX_WORD    (WO) : push 32-bit H2C word into TX FIFO
 //   0x10 RX_BYTE    (RO) : pop 8-bit C2H byte from RX FIFO in bits [7:0]
 //   0x14 CYCLES_LO  (RO) : 64-bit bridge cycle counter low
@@ -23,6 +23,7 @@ module axi_asic_bridge #(
     parameter integer RX_DEPTH_LOG2 = 8    // 256 x 8-bit bytes
 ) (
     input  wire        aclk,
+    input  wire        ctrl_ready,
     input  wire        aresetn,
 
     // AXI4-Lite slave interface (PS M_AXI_HPM0_LPD / FPD)
@@ -53,19 +54,25 @@ module axi_asic_bridge #(
     input  wire        c2h_valid,
     output wire        c2h_ready,
     input  wire        asic_irq,
+    input  wire        if_enabled, // qualified physical OE, independent of soft reset
     input  wire        link_up,
+    output reg         if_enable_req,
     output reg         asic_rst_n
 );
     localparam [31:0] BRIDGE_MAGIC = 32'h504E_5A42;
     localparam integer TX_DEPTH = (1 << TX_DEPTH_LOG2);
     localparam integer RX_DEPTH = (1 << RX_DEPTH_LOG2);
 
-    // Unused byte enables (32-bit registers only)
-    wire _unused_ok = &{1'b0, s_axi_wstrb, s_axi_awaddr[1:0], s_axi_araddr[1:0]};
+    wire _unused_ok = &{1'b0, s_axi_araddr[1:0]};
 
     // Soft reset pulse stretcher (8 cycles)
     reg [3:0] soft_rst_cnt;
     wire soft_rst_active = (soft_rst_cnt != 4'd0);
+    wire online = asic_rst_n && link_up;
+    reg was_enabled, was_online;
+    // Keep OE history across a warm reset, which intentionally drops link_up.
+    wire lost = (was_enabled && if_enable_req && !if_enabled) ||
+                (was_online && !link_up);
 
     // 64-bit cycle counter
     reg [63:0] cycle_cnt;
@@ -81,7 +88,7 @@ module axi_asic_bridge #(
     wire tx_full  = (tx_wptr[TX_DEPTH_LOG2] != tx_rptr[TX_DEPTH_LOG2]) &&
                     (tx_wptr[TX_DEPTH_LOG2-1:0] == tx_rptr[TX_DEPTH_LOG2-1:0]);
     assign h2c_data  = tx_mem[tx_rptr[TX_DEPTH_LOG2-1:0]];
-    assign h2c_valid = !tx_empty && !soft_rst_active;
+    assign h2c_valid = !tx_empty && online;
 
     // RX FIFO (8-bit C2H)
     reg [7:0]               rx_mem [0:RX_DEPTH-1];
@@ -93,7 +100,7 @@ module axi_asic_bridge #(
     wire rx_word_ready = (rx_used_ext >= 32'd4);
     wire rx_full       = (rx_wptr[RX_DEPTH_LOG2] != rx_rptr[RX_DEPTH_LOG2]) &&
                          (rx_wptr[RX_DEPTH_LOG2-1:0] == rx_rptr[RX_DEPTH_LOG2-1:0]);
-    assign c2h_ready = !rx_full && !soft_rst_active;
+    assign c2h_ready = !rx_full && online;
 
     wire [RX_DEPTH_LOG2-1:0] rx_r0 = rx_rptr[RX_DEPTH_LOG2-1:0];
     wire [RX_DEPTH_LOG2-1:0] rx_r1 = rx_r0 + {{(RX_DEPTH_LOG2-1){1'b0}}, 1'b1};
@@ -101,7 +108,9 @@ module axi_asic_bridge #(
     wire [RX_DEPTH_LOG2-1:0] rx_r3 = rx_r0 + {{(RX_DEPTH_LOG2-2){1'b0}}, 2'd3};
 
     // AXI-Lite write channel (accept AW + W simultaneously when B is free)
-    wire wr_fire = s_axi_awvalid && s_axi_wvalid && (!s_axi_bvalid || s_axi_bready);
+    // Delay only writes that can alter the live forwarded clock.
+    wire ctrl_wait = s_axi_awaddr == 8'h04 && s_axi_wstrb[0] && !ctrl_ready;
+    wire wr_fire = s_axi_awvalid && s_axi_wvalid && (!s_axi_bvalid || s_axi_bready) && !ctrl_wait;
     assign s_axi_awready = wr_fire;
     assign s_axi_wready  = wr_fire;
 
@@ -112,16 +121,21 @@ module axi_asic_bridge #(
     wire [5:0] wr_reg = s_axi_awaddr[7:2];
     wire [5:0] rd_reg = s_axi_araddr[7:2];
 
-    wire tx_push     = wr_fire && (wr_reg == 6'h03) && !tx_full && !soft_rst_active;
+    wire aligned     = s_axi_awaddr[1:0] == 2'b00;
+    wire ctrl_write  = wr_fire && aligned && (wr_reg == 6'h01) && s_axi_wstrb[0];
+    wire tx_push     = wr_fire && aligned && (wr_reg == 6'h03) && (&s_axi_wstrb) && !tx_full && online;
     wire tx_pop      = h2c_valid && h2c_ready;
     wire rx_push     = c2h_valid && c2h_ready;
-    wire rx_pop_byte = rd_fire && (rd_reg == 6'h04) && !rx_empty && !soft_rst_active;
-    wire rx_pop_word = rd_fire && (rd_reg == 6'h07) && rx_word_ready && !soft_rst_active;
+    wire rx_pop_byte = rd_fire && (rd_reg == 6'h04) && !rx_empty && online;
+    wire rx_pop_word = rd_fire && (rd_reg == 6'h07) && rx_word_ready && online;
 
     always @(posedge aclk) begin
         if (!aresetn) begin
-            soft_rst_cnt <= 4'd8;
+            soft_rst_cnt <= 4'd0;
+            was_enabled  <= 1'b0;
+            if_enable_req <= 1'b0;
             asic_rst_n   <= 1'b0;
+            was_online   <= 1'b0;
             cycle_cnt    <= 64'd0;
             tx_wptr      <= '0;
             tx_rptr      <= '0;
@@ -135,20 +149,27 @@ module axi_asic_bridge #(
         end else begin
             cycle_cnt <= cycle_cnt + 64'd1;
 
-            // Soft reset state machine
-            if (wr_fire && (wr_reg == 6'h01) && s_axi_wdata[0]) begin
-                soft_rst_cnt <= 4'd8;
+            // Loss wins over a concurrent CTRL write, including during startup.
+            was_enabled <= if_enabled;
+            was_online <= online;
+            if (lost ||
+                (ctrl_write && (s_axi_wdata[0] || (if_enable_req != s_axi_wdata[1])))) begin
+                soft_rst_cnt <= (!lost && s_axi_wdata[1]) ? 4'd8 : 4'd0;
+                if_enable_req <= !lost && s_axi_wdata[1];
                 asic_rst_n   <= 1'b0;
+                was_online   <= 1'b0;
                 tx_wptr      <= '0;
                 tx_rptr      <= '0;
                 rx_wptr      <= '0;
                 rx_rptr      <= '0;
             end else if (soft_rst_cnt != 4'd0) begin
-                soft_rst_cnt <= soft_rst_cnt - 4'd1;
-                asic_rst_n   <= (soft_rst_cnt == 4'd1);
+                // Pending ARM waits for PG and the phase walk. Start the full
+                // eight-cycle guard only once the socket is actually enabled.
+                if (if_enabled) begin
+                    soft_rst_cnt <= soft_rst_cnt - 4'd1;
+                    asic_rst_n   <= (soft_rst_cnt == 4'd1);
+                end
             end else begin
-                asic_rst_n <= 1'b1;
-
                 if (tx_push) begin
                     tx_mem[tx_wptr[TX_DEPTH_LOG2-1:0]] <= s_axi_wdata;
                     tx_wptr <= tx_wptr + 1'b1;
@@ -171,7 +192,9 @@ module axi_asic_bridge #(
             // AXI-Lite write response
             if (wr_fire) begin
                 s_axi_bvalid <= 1'b1;
-                s_axi_bresp  <= 2'b00;
+                // A partial TX word or a write to an unavailable FIFO cannot
+                // be accepted. Never acknowledge a silently dropped word.
+                s_axi_bresp  <= (ctrl_write || tx_push || (s_axi_wstrb == 4'd0)) ? 2'b00 : 2'b10;
             end else if (s_axi_bvalid && s_axi_bready) begin
                 s_axi_bvalid <= 1'b0;
             end
@@ -184,20 +207,21 @@ module axi_asic_bridge #(
                     6'h00: s_axi_rdata <= BRIDGE_MAGIC;
                     6'h02: s_axi_rdata <= {
                         8'd0,
-                        soft_rst_active ? 8'd0 : tx_free_u8,
-                        soft_rst_active ? 8'd0 : rx_used_u8,
-                        2'd0,
+                        online ? tx_free_u8 : 8'd0,
+                        online ? rx_used_u8 : 8'd0,
+                        1'b1,
+                        if_enable_req,
                         soft_rst_active,
-                        rx_word_ready && !soft_rst_active,
-                        link_up,
-                        asic_irq,
-                        !rx_empty && !soft_rst_active,
-                        !tx_full && !soft_rst_active
+                        rx_word_ready && online,
+                        online,
+                        asic_irq && online,
+                        !rx_empty && online,
+                        !tx_full && online
                     };
-                    6'h04: s_axi_rdata <= rx_empty ? 32'd0 : {24'd0, rx_mem[rx_r0]};
+                    6'h04: s_axi_rdata <= rx_pop_byte ? {24'd0, rx_mem[rx_r0]} : 32'd0;
                     6'h05: s_axi_rdata <= cycle_cnt[31:0];
                     6'h06: s_axi_rdata <= cycle_cnt[63:32];
-                    6'h07: s_axi_rdata <= rx_word_ready ? {rx_mem[rx_r3], rx_mem[rx_r2], rx_mem[rx_r1], rx_mem[rx_r0]} : 32'd0;
+                    6'h07: s_axi_rdata <= rx_pop_word ? {rx_mem[rx_r3], rx_mem[rx_r2], rx_mem[rx_r1], rx_mem[rx_r0]} : 32'd0;
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin

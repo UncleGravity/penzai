@@ -66,7 +66,7 @@ VM_DIR="${PENZAI_FPGA_VM_DIR:-${VM_DIR:-}}"
   exit 1
 }
 TARGET="${TARGET:-engine}"
-VARIANT="${VARIANT:-}"
+VARIANT_ARG=""
 INCREMENTAL="${INCREMENTAL:-0}"
 BUILD_INTENT=bitstream
 QUALIFIED_VARIANT=f225
@@ -88,21 +88,23 @@ while (( $# > 0 )); do
       ;;
     --incremental) INCREMENTAL=1 ;;
     --route-only) BUILD_INTENT=route-only ;;
-    f[0-9]*) VARIANT="$1" ;;
+    f[0-9]*) VARIANT_ARG="$1" ;;
     *) echo "ERROR: unknown argument '$1'" >&2; exit 1 ;;
   esac
   shift
 done
 case "$TARGET" in
   engine)
-    VARIANT="${VARIANT:-f225}"
+    VARIANT="${VARIANT_ARG:-${VARIANT:-f225}}"
     BIT_PREFIX="penzai"
     RTL_ROOT="../rtl"
     RTL_MANIFEST="sources.f"
     TCL_SCRIPT="build.tcl"
     ;;
   asic-bridge)
-    VARIANT="${VARIANT:-f100}"
+    VARIANT="${VARIANT_ARG:-f100}"
+    QUALIFIED_VARIANT=f100
+    [[ "$VARIANT" == f100 && "$INCREMENTAL" == 0 ]] || { echo "The bridge requires a clean f100 build" >&2; exit 1; }
     BIT_PREFIX="penzai-asic-bridge"
     RTL_ROOT="../bridge"
     RTL_MANIFEST="../bridge/sources.f"
@@ -155,6 +157,10 @@ if [[ "$TARGET" == "engine" ]]; then
   RTL_FILES+=(
     "$REGMAP_ROOT/engine_regs.vh"
   )
+else
+  HOST_RTL="../../../waferspace/hardware/targets/kr260-host/rtl"
+  RTL_FILES+=("$HOST_RTL"/{kr260_sample_clock.sv,stream_link_host.sv})
+  BRIDGE_FILES=("$RTL_ROOT"/{kr260_asic_bridge.xdc,bridge_timing.tcl})
 fi
 
 # scp flattens the source tree on the VM. Reject duplicate basenames instead of letting
@@ -175,7 +181,7 @@ EXPECTED_RTL_HASHES="$({
 } | LC_ALL=C sort)"
 
 ENGINE_ADDR="$REGMAP_ROOT/engine_address_map.tcl"
-[[ -f "$ENGINE_ADDR" ]] || {
+[[ "$TARGET" != engine || -f "$ENGINE_ADDR" ]] || {
   echo "ERROR: missing $ENGINE_ADDR (run 'zig build regmap')" >&2
   exit 1
 }
@@ -191,6 +197,9 @@ PROVENANCE_PATHS=(
   fpga/build/sources.f
   fpga/build/metrics.tcl
 )
+if [[ "$TARGET" == asic-bridge ]]; then
+  PROVENANCE_PATHS=(fpga/bridge fpga/build/build.sh fpga/build/build.bat fpga/build/metrics.tcl)
+fi
 if [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- "${PROVENANCE_PATHS[@]}")" ]]; then
   GIT_DIRTY=1
   DIRTY_TAG=-dirty
@@ -198,8 +207,13 @@ else
   GIT_DIRTY=0
   DIRTY_TAG=""
 fi
-HASH_FILES=(build.sh build.tcl build.bat "$RTL_MANIFEST" "$METRICS_TCL" \
-  "$ENGINE_ADDR" "${RTL_FILES[@]}")
+HASH_FILES=(build.sh "$TCL_SCRIPT" build.bat "$RTL_MANIFEST" "$METRICS_TCL")
+if [[ "$TARGET" == engine ]]; then
+  HASH_FILES+=("$ENGINE_ADDR")
+else
+  HASH_FILES+=("${BRIDGE_FILES[@]}")
+fi
+HASH_FILES+=("${RTL_FILES[@]}")
 SOURCE_HASH="$(write_source_manifest | shasum -a 256 | awk '{print $1}')"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-${GIT_COMMIT}${DIRTY_TAG}-${VARIANT}-${BUILD_MODE}-${BUILD_INTENT}"
 LOCAL_RUN_DIR="$LOCAL_OUT_ROOT/runs/$RUN_ID"
@@ -216,6 +230,8 @@ ssh "${SSH_ARGS[@]}" "$VM" "mkdir \"$VM_DIR\\rtl\""
 scp "${SSH_ARGS[@]}" "$TCL_SCRIPT" build.bat "$METRICS_TCL" "$RTL_MANIFEST" "$VM:$VM_DIR/"
 if [[ "$TARGET" == "engine" ]]; then
   scp "${SSH_ARGS[@]}" "$ENGINE_ADDR" "$VM:$VM_DIR/engine_address_map.tcl"
+else
+  scp "${SSH_ARGS[@]}" "${BRIDGE_FILES[@]}" "$VM:$VM_DIR/"
 fi
 scp "${SSH_ARGS[@]}" "${RTL_FILES[@]}" "$VM:$VM_DIR/rtl/"
 
@@ -295,4 +311,4 @@ write_run_status PASS complete
 ln -sfn "runs/$RUN_ID" "$LOCAL_OUT_ROOT/latest"
 ls -la "$LOCAL_OUT_ROOT/$BIT_PREFIX-$VARIANT.bit.bin"
 echo "Run artifacts: $LOCAL_RUN_DIR"
-echo "Done. Deploy with: ./deploy.sh $VARIANT"
+echo "Done. Deploy with: ./deploy.sh --target $TARGET $VARIANT"

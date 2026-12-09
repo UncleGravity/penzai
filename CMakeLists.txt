@@ -83,7 +83,7 @@ if(PENZAI_WITH_VERILATOR)
                 TOP_MODULE fp32_matmul_endpoint
                 PREFIX Vfp32_matmul_endpoint
                 DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/verilated"
-                VERILATOR_ARGS -j 0 --Wno-fatal -DBEHAVIORAL_SRAM -DSYNCHRONOUS_STATE_RESET
+                VERILATOR_ARGS -j 0 --Wno-fatal -DBEHAVIORAL_SRAM -DSYNCHRONOUS_STATE_RESET -DMATMUL_SINGLE_LOAD_INGRESS -DFP32_PHASE_GATES
             )
             target_compile_options(penzai_asic_rtl PRIVATE -O2 -fno-exceptions -w)
             if(PENZAI_SANITIZERS)
@@ -217,7 +217,7 @@ if(PENZAI_BUILD_TESTS)
             TOP_MODULE asic_bridge_cosim_top
             PREFIX Vasic_bridge_cosim_top
             DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/verilated_bridge"
-            VERILATOR_ARGS -j 0 --Wno-fatal -DBEHAVIORAL_SRAM -DSYNCHRONOUS_STATE_RESET
+            VERILATOR_ARGS -j 0 --Wno-fatal -DBEHAVIORAL_SRAM -DSYNCHRONOUS_STATE_RESET -DMATMUL_SINGLE_LOAD_INGRESS -DFP32_PHASE_GATES
         )
         target_compile_options(penzai_bridge_rtl PRIVATE -O2 -fno-exceptions -w)
         if(PENZAI_SANITIZERS)
@@ -315,13 +315,13 @@ if(PENZAI_BUILD_TESTS)
             foreach(sby_file IN LISTS RTL_FORMAL_SBY)
                 file(RELATIVE_PATH rel "${CMAKE_CURRENT_SOURCE_DIR}/fpga/verify/formal" "${sby_file}")
                 get_filename_component(rel_dir "${rel}" DIRECTORY)
-                get_filename_component(sby_dir "${sby_file}" DIRECTORY)
-                get_filename_component(sby_name "${sby_file}" NAME)
                 string(REPLACE "/" "_" tname "rtl_formal_${rel_dir}")
+                # Each suite contains several tasks. Their [files] are
+                # relative to the repository root, and each needs its own output.
                 add_test(NAME "${tname}"
-                    COMMAND "${SBY_BIN}" -f -d "${CMAKE_CURRENT_BINARY_DIR}/sby/${tname}" "${sby_name}"
-                    WORKING_DIRECTORY "${sby_dir}")
-                set_tests_properties("${tname}" PROPERTIES LABELS "rtl-formal")
+                    COMMAND "${SBY_BIN}" -f -j 2 --prefix "${CMAKE_CURRENT_BINARY_DIR}/sby/${tname}" "${sby_file}"
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+                set_tests_properties("${tname}" PROPERTIES LABELS "rtl-formal" PROCESSORS 2)
             endforeach()
         endif()
     endif()

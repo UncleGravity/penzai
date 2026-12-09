@@ -183,7 +183,7 @@ uint32_t apply_act_bits(uint32_t x_bits, ActMode act) noexcept {
     static constexpr std::array<uint16_t, 32> kSiluBase = {
         1024, 1151, 1275, 1391, 1497, 1592, 1674, 1745,
         1804, 1853, 1893, 1925, 1951, 1972, 1988, 2001,
-        2011, 2019, 2025, 2030, 2034, 2037, 2040, 2042,
+        2011, 2019, 2026, 2030, 2034, 2037, 2040, 2042,
         2043, 2044, 2045, 2046, 2046, 2047, 2047, 2047,
     };
     static constexpr std::array<uint8_t, 32> kSiluDiff = {

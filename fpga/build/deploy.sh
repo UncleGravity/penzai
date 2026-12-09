@@ -6,7 +6,7 @@
 # deployed separately.
 #
 #   ./deploy.sh                             # uses VARIANT from config.env (engine)
-#   ./deploy.sh --target asic-bridge f100   # deploy the GF180 ASIC bridge bitstream
+#   ./deploy.sh --target asic-bridge f100 --r80-removed   # polling motherboard only
 #   ./deploy.sh f225
 
 set -euo pipefail
@@ -19,6 +19,7 @@ set -a; source config.env; set +a
 : "${BOARD_TMP:?config.env must set BOARD_TMP (e.g. /tmp/penzai)}"
 TARGET="${TARGET:-engine}"
 VARIANT_ARG=""
+R80_REMOVED=0
 while (( $# > 0 )); do
   case "$1" in
     --target)
@@ -26,6 +27,7 @@ while (( $# > 0 )); do
       [[ $# -gt 0 ]] || { echo "ERROR: --target requires engine or asic-bridge" >&2; exit 1; }
       TARGET="$1"
       ;;
+    --r80-removed) R80_REMOVED=1 ;;
     f[0-9]*) VARIANT_ARG="$1" ;;
     *) echo "ERROR: unknown argument '$1'" >&2; exit 1 ;;
   esac
@@ -40,7 +42,11 @@ case "$TARGET" in
     BIT_PREFIX="penzai"
     ;;
   asic-bridge)
-    APP="${APP:-penzai-asic-bridge}"
+    if [[ "$R80_REMOVED" != 1 ]]; then
+      echo "ERROR: AB14 drives low even while disarmed. Verify R80 is absent and U2 isolated before passing --r80-removed." >&2
+      exit 1
+    fi
+    APP="${BRIDGE_APP:-penzai-asic-bridge}"
     QUALIFIED_VARIANT=f100
     VARIANT="${VARIANT_ARG:-f100}"
     BIT_PREFIX="penzai-asic-bridge"
@@ -106,6 +112,16 @@ RUN_BIT="$RUN_DIR/$BIT_NAME"
   exit 1
 }
 
+if [[ "$TARGET" == asic-bridge ]]; then
+  if [[ "$(tsv_value "$MANIFEST" target)" != asic-bridge ]] ||
+     ! cmp -s "$RUN_DIR/irq-guard.tsv" <(printf 'port\tball\tdrive\tslew\tconstant\nirq\tAB14\t4\tSLOW\t0\n'); then
+    echo "ERROR: missing or incompatible routed AB14 guard check" >&2
+    exit 1
+  fi
+elif [[ "$R80_REMOVED" == 1 ]]; then
+  echo "ERROR: --r80-removed is specific to --target asic-bridge" >&2
+  exit 1
+fi
 RUN_ID="$(tsv_value "$MANIFEST" run_id)"
 RUN_VARIANT="$(tsv_value "$MANIFEST" variant)"
 RUN_BUILD_MODE="$(tsv_value "$MANIFEST" build_mode)"

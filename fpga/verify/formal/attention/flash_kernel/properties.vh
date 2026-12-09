@@ -10,6 +10,10 @@
             assert(k_rd_q == $past(k_rd));
             assert(v_rd_q == $past(v_rd));
             assert(acc_rd_q == $past(acc_rd));
+            assert(q_rd1_q == $past(q_rd1));
+            assert(k_rd1_q == $past(k_rd1));
+            assert(v_rd1_q == $past(v_rd1));
+            assert(acc_rd1_q == $past(acc_rd1));
             assert(ax_s1_q == $past(ax_s1));
             assert(ax_s1_qq == $past(ax_s1_q));
             assert(ax_p_q == $past(ax_p));
@@ -17,9 +21,7 @@
         end
     end
 `elsif FORMAL_ADAPTIVE_SLOTS
-    // Isolated proof of the production adaptive slot function. The harness holds
-    // the controller in QLOAD after accepting a legal command, leaving PDR with
-    // only the snapshot and mapping cone rather than a 32-head datapath schedule.
+    // Slot and logical beat form a unique address (low bit selects the bank).
     (* anyconst *) reg [15:0] f_slot_tok_a;
     (* anyconst *) reg [15:0] f_slot_tok_b;
     (* anyconst *) reg [15:0] f_slot_head_a;
@@ -32,6 +34,29 @@
     wire [AW-1:0] f_addr_a = {f_slot_a, f_slot_beat_a[LMAXB-1:0]};
     wire [AW-1:0] f_addr_b = {f_slot_b, f_slot_beat_b[LMAXB-1:0]};
     reg f_slot_past_valid = 1'b0;
+
+`ifdef FORMAL_TILE8
+    // Count accepted beats independently of the three RTL loop counters.
+    // 8 heads x 16 beats x 8 tokens, with the token index changing fastest.
+    reg [10:0] f_query_count = 0;
+    always @(posedge clk) begin
+        if (!rst_n || start)
+            f_query_count <= 0;
+        else if (q_tvalid && q_tready)
+            f_query_count <= f_query_count + 1;
+        if (rst_n && busy) begin
+            assert(q_tready == (f_query_count < 1024));
+            if (q_tready) begin
+                assert(ld_a == f_query_count[9:7]);
+                assert(ld_b == f_query_count[6:3]);
+                assert(ld_tok == f_query_count[2:0]);
+                assert({q_ld_addr, ld_b[0]} ==
+                       {f_query_count[2:0], f_query_count[9:3]});
+            end
+        end
+        cover(rst_n && q_tready && q_tvalid && ld_tok == 7);
+    end
+`endif
 
     always @(posedge clk) begin
         f_slot_past_valid <= 1'b1;
@@ -50,13 +75,19 @@
             assume(f_slot_beat_b < MAXB);
 
             assert(wide_heads_r == (n_heads_r > 16));
-            assert((!wide_heads_r && n_heads_r <= 16 && n_tokens_r <= 4) ||
-                   (wide_heads_r && n_heads_r <= 32 && n_tokens_r <= 2));
+            if (TILE8_HEAD8_LAYOUT)
+                assert(n_heads_r == 8 && n_tokens_r == 8);
+            else
+                assert((!wide_heads_r && n_heads_r <= 16 && n_tokens_r <= 4) ||
+                       (wide_heads_r && n_heads_r <= 32 && n_tokens_r <= 2));
             assert(f_slot_a < MAX_SLOTS && f_slot_b < MAX_SLOTS);
             assert(f_addr_a < MAX_SLOTS * MAXB);
             assert(f_addr_b < MAX_SLOTS * MAXB);
 
-            if (wide_heads_r) begin
+            if (TILE8_HEAD8_LAYOUT) begin
+                assert(f_slot_a == {f_slot_tok_a[2:0], f_slot_head_a[2:0]});
+                assert(f_slot_b == {f_slot_tok_b[2:0], f_slot_head_b[2:0]});
+            end else if (wide_heads_r) begin
                 assert(f_slot_a == {f_slot_tok_a[0], f_slot_head_a[4:0]});
                 assert(f_slot_b == {f_slot_tok_b[0], f_slot_head_b[4:0]});
             end else begin
@@ -71,6 +102,10 @@
                 assert(f_addr_a != f_addr_b);
         end
 
+`ifdef FORMAL_TILE8
+        cover(rst_n && busy && f_slot_tok_a == 7 && f_slot_head_a == 7 &&
+              f_slot_beat_a + 1 == MAXB && f_addr_a + 1 == MAX_SLOTS * MAXB);
+`else
         cover(rst_n && busy && wide_heads_r && n_tokens_r == 2 &&
               f_slot_tok_a == 1 && f_slot_head_a == 31 &&
               f_slot_beat_a + 1 == MAXB && f_slot_a + 1 == MAX_SLOTS &&
@@ -79,6 +114,7 @@
               f_slot_tok_a == 3 && f_slot_head_a == 15 &&
               f_slot_beat_a + 1 == MAXB && f_slot_a + 1 == MAX_SLOTS &&
               f_addr_a + 1 == MAX_SLOTS * MAXB);
+`endif
     end
 `else
 `ifndef FORMAL_LIVENESS_ONLY
@@ -101,7 +137,7 @@
     reg [15:0] f_ax_req_kvh = 0, f_ax_req_ratio = 0, f_ax_req_beat = 0;
     reg [15:0] f_ax_wb_tok = 0, f_ax_wb_head = 0, f_ax_wb_beat = 0;
 
-    // The reduced proof can issue at most N_TOKENS*N_HEADS*MAXB = 16
+    // The reduced proof can issue at most N_TOKENS*N_HEADS*MAXB = 8
     // operations of any kind per KV. Keep scoreboard widths proportional to that
     // bound so PDR does not carry hundreds of unreachable counter bits.
     reg [7:0] f_dot_issue_count = 0, f_dot_capture_count = 0;
@@ -122,9 +158,17 @@
         end
     endfunction
 
-    wire f_last_k_load = (state == S_KLOAD) && k_tvalid &&
-                         (ld_b + 16'd1 == qbeats) &&
-                         (ld_a + 16'd1 == n_head_kv_r);
+    // The first key loads in the foreground. A prefetched key starts the
+    // next pair on its last mask beat, including that beat in the snapshot.
+    wire f_last_k_load = (state == S_KLOAD) && k_accept &&
+                         (k_ld_b + 16'd1 == qbeats) &&
+                         (k_ld_a + 16'd1 == n_head_kv_r);
+    wire f_prefetched = (state == S_MASK) && mask_tvalid &&
+                        (ld_tok + 16'd1 == n_tokens_r) && k_cur_loaded_q;
+    wire [15:0] f_first_tok = f_prefetched ? mask_next_first_tok : first_valid_tok;
+    // This command has two logical beats per head. Each arithmetic request
+    // consumes both halves, while stream transfers still carry one beat.
+    localparam [15:0] F_BEATS = 16'd2;
     wire f_soft_launch = (state == S_PAIR) && score_ready[soft_req_slot];
     wire [15:0] f_valid_queries = fCountValid(f_pair_mask, n_tokens_r);
     wire [15:0] f_valid_slots = f_valid_queries * n_heads_r;
@@ -158,21 +202,21 @@
             if (state == S_MASK && mask_tvalid && mask_tdata != F16_NEG_INF)
                 f_ever_finite[ld_tok[TW-1:0]] <= 1'b1;
 
-            // The final K beat freezes this KV's sparse query set and initializes
+            // Entering PAIR or VSKIP freezes this KV's sparse query set and initializes
             // every ordered shadow tag at its first finite query.
-            if (f_last_k_load) begin
-                f_pair_active <= (first_valid_tok != n_tokens_r);
-                f_pair_mask <= mask_finite;
-                f_dot_req_tok <= first_valid_tok; f_dot_req_head <= 0;
+            if (f_last_k_load || f_prefetched) begin
+                f_pair_active <= (f_first_tok != n_tokens_r);
+                f_pair_mask <= f_prefetched ? mask_next_finite : mask_finite;
+                f_dot_req_tok <= f_first_tok; f_dot_req_head <= 0;
                 f_dot_req_kvh <= 0; f_dot_req_ratio <= 0; f_dot_req_beat <= 0;
-                f_dot_cap_tok <= first_valid_tok; f_dot_cap_head <= 0; f_dot_cap_beat <= 0;
-                f_tree_tok <= first_valid_tok; f_tree_head <= 0;
-                f_score_tok <= first_valid_tok; f_score_head <= 0;
-                f_soft_launch_tok <= first_valid_tok; f_soft_launch_head <= 0;
-                f_soft_wb_tok <= first_valid_tok; f_soft_wb_head <= 0;
-                f_ax_req_tok <= first_valid_tok; f_ax_req_head <= 0;
+                f_dot_cap_tok <= f_first_tok; f_dot_cap_head <= 0; f_dot_cap_beat <= 0;
+                f_tree_tok <= f_first_tok; f_tree_head <= 0;
+                f_score_tok <= f_first_tok; f_score_head <= 0;
+                f_soft_launch_tok <= f_first_tok; f_soft_launch_head <= 0;
+                f_soft_wb_tok <= f_first_tok; f_soft_wb_head <= 0;
+                f_ax_req_tok <= f_first_tok; f_ax_req_head <= 0;
                 f_ax_req_kvh <= 0; f_ax_req_ratio <= 0; f_ax_req_beat <= 0;
-                f_ax_wb_tok <= first_valid_tok; f_ax_wb_head <= 0; f_ax_wb_beat <= 0;
+                f_ax_wb_tok <= f_first_tok; f_ax_wb_head <= 0; f_ax_wb_beat <= 0;
                 f_dot_issue_count <= 0; f_dot_capture_count <= 0;
                 f_tree_count <= 0; f_score_count <= 0;
                 f_soft_launch_count <= 0; f_soft_issue_count <= 0;
@@ -181,15 +225,15 @@
                 // Production only consumes these scoreboards in S_PAIR and resets
                 // them when a finite pair starts. An all-masked KV enters VSKIP
                 // without touching the now-unused bits.
-                if (first_valid_tok != n_tokens_r) begin
+                if (f_first_tok != n_tokens_r) begin
                     f_score_ready <= 0;
                     f_pc_ready <= 0;
                 end
             end
 
             if (dot_fire) begin
-                f_dot_issue_count <= f_dot_issue_count + 1'b1;
-                if (f_dot_req_beat + 16'd1 == qbeats) begin
+                f_dot_issue_count <= f_dot_issue_count + F_BEATS[7:0];
+                if (f_dot_req_beat + F_BEATS == qbeats) begin
                     f_dot_req_beat <= 0;
                     if (f_dot_req_head + 16'd1 == n_heads_r) begin
                         if (nextValidToken(f_dot_req_tok, f_pair_mask, n_tokens_r) != n_tokens_r) begin
@@ -202,12 +246,12 @@
                             f_dot_req_ratio <= 0; f_dot_req_kvh <= f_dot_req_kvh + 1'b1;
                         end else f_dot_req_ratio <= f_dot_req_ratio + 1'b1;
                     end
-                end else f_dot_req_beat <= f_dot_req_beat + 1'b1;
+                end else f_dot_req_beat <= f_dot_req_beat + F_BEATS;
             end
 
             if (dot_v) begin
-                f_dot_capture_count <= f_dot_capture_count + 1'b1;
-                if (f_dot_cap_beat + 16'd1 == qbeats) begin
+                f_dot_capture_count <= f_dot_capture_count + F_BEATS[7:0];
+                if (f_dot_cap_beat + F_BEATS == qbeats) begin
                     f_dot_cap_beat <= 0;
                     if (f_dot_cap_head + 16'd1 == n_heads_r) begin
                         if (nextValidToken(f_dot_cap_tok, f_pair_mask, n_tokens_r) != n_tokens_r) begin
@@ -215,7 +259,7 @@
                             f_dot_cap_head <= 0;
                         end
                     end else f_dot_cap_head <= f_dot_cap_head + 1'b1;
-                end else f_dot_cap_beat <= f_dot_cap_beat + 1'b1;
+                end else f_dot_cap_beat <= f_dot_cap_beat + F_BEATS;
             end
 
             if (tree_v) f_tree_count <= f_tree_count + 1'b1;
@@ -263,8 +307,8 @@
             end
 
             if (axpy_fire) begin
-                f_ax_issue_count <= f_ax_issue_count + 1'b1;
-                if (f_ax_req_beat + 16'd1 == vbeats) begin
+                f_ax_issue_count <= f_ax_issue_count + F_BEATS[7:0];
+                if (f_ax_req_beat + F_BEATS == vbeats) begin
                     f_ax_req_beat <= 0;
                     if (f_ax_req_head + 16'd1 == n_heads_r) begin
                         if (nextValidToken(f_ax_req_tok, f_pair_mask, n_tokens_r) != n_tokens_r) begin
@@ -277,12 +321,12 @@
                             f_ax_req_ratio <= 0; f_ax_req_kvh <= f_ax_req_kvh + 1'b1;
                         end else f_ax_req_ratio <= f_ax_req_ratio + 1'b1;
                     end
-                end else f_ax_req_beat <= f_ax_req_beat + 1'b1;
+                end else f_ax_req_beat <= f_ax_req_beat + F_BEATS;
             end
 
             if (state == S_PAIR && ax_v) begin
-                f_ax_commit_count <= f_ax_commit_count + 1'b1;
-                if (f_ax_wb_beat + 16'd1 == vbeats) begin
+                f_ax_commit_count <= f_ax_commit_count + F_BEATS[7:0];
+                if (f_ax_wb_beat + F_BEATS == vbeats) begin
                     f_ax_wb_beat <= 0;
                     if (f_ax_wb_head + 16'd1 == n_heads_r) begin
                         if (nextValidToken(f_ax_wb_tok, f_pair_mask, n_tokens_r) != n_tokens_r) begin
@@ -290,7 +334,7 @@
                             f_ax_wb_head <= 0;
                         end
                     end else f_ax_wb_head <= f_ax_wb_head + 1'b1;
-                end else f_ax_wb_beat <= f_ax_wb_beat + 1'b1;
+                end else f_ax_wb_beat <= f_ax_wb_beat + F_BEATS;
             end
 
             if (state == S_KVNEXT) f_pair_active <= 1'b0;
@@ -345,11 +389,15 @@
                 assert(ax_fire_qq == $past(ax_fire_q));
                 assert(ax_axpy_q == $past(axpy_fire));
                 assert(ax_axpy_qq == $past(ax_axpy_q));
+                assert(emit_odd_q == $past(bi[0]));
+                assert(emit_odd_qq == $past(emit_odd_q));
             end
 
             if (busy) begin
                 assert(qbeats > 0 && qbeats <= MAXB);
                 assert(vbeats > 0 && vbeats <= MAXB);
+                assert(q_step == F_BEATS && v_step == F_BEATS);
+                assert(dual_q && dual_v);
                 assert(n_heads_r > 0 && n_heads_r <= MAX_HEADS);
                 assert(n_head_kv_r > 0 && n_head_kv_r <= MAX_HEAD_KV);
                 assert(n_tokens_r > 0 && n_tokens_r <= MAX_TOKENS);
@@ -363,24 +411,35 @@
                 assert(ld_tok < n_tokens_r && ld_a < n_heads_r && ld_b < qbeats);
                 assert(load_slot == slotIndex(ld_tok, ld_a));
                 assert(load_slot < MAX_SLOTS);
-                assert(q_ld_addr == slotIndex(ld_tok, ld_a) * MAXB + ld_b);
+                assert(q_ld_addr == slotIndex(ld_tok, ld_a) * MAXBP + (ld_b >> 1));
             end
             if (state == S_TINIT) begin
                 assert(ld_tok < n_tokens_r && ld_a < n_heads_r && ld_b < vbeats);
                 assert(init_slot == slotIndex(ld_tok, ld_a));
                 assert(init_slot < MAX_SLOTS);
-                assert(q_ld_addr == slotIndex(ld_tok, ld_a) * MAXB + ld_b);
+                assert(q_ld_addr == slotIndex(ld_tok, ld_a) * MAXBP + (ld_b >> 1));
             end
             if (state == S_MASK) assert(ld_tok < n_tokens_r);
-            if (state == S_KLOAD && k_tvalid) begin
-                assert(ld_a < n_head_kv_r && ld_b < qbeats);
-                assert(kv_ld_addr == ld_a * MAXB + ld_b);
+            if (k_accept) begin
+                assert(k_ld_a < n_head_kv_r && k_ld_b < qbeats);
+                assert(k_wr_bank == (kv_bank_q ^ (state != S_KLOAD)));
+                assert(k_ld_addr == k_wr_bank * MAX_HEAD_KV * MAXBP + k_ld_a * MAXBP + (k_ld_b >> 1));
+                if (state != S_KLOAD)
+                    assert((state == S_PAIR || state == S_VSKIP) && !last_kv && !k_next_loaded_q);
+            end
+            if (state == S_MASK || state == S_KLOAD || state == S_PAIR || state == S_VSKIP)
+                assert(kv_bank_q == kv_i[0]);
+            if (state == S_PAIR || state == S_VSKIP) begin
+                assert(k_cur_loaded_q);
+                assert(mask_finite == f_pair_mask);
             end
             if ((state == S_PAIR || state == S_VSKIP) && v_tvalid && v_tready) begin
                 assert(ld_a < n_head_kv_r && ld_b < vbeats);
-                assert(kv_ld_addr == ld_a * MAXB + ld_b);
+                assert(v_ld_addr == ld_a * MAXBP + (ld_b >> 1));
             end
 
+            assert(dot_v1 == dot_v);
+            assert(ax_v1 == (ax_v && state == S_PAIR));
             if (dot_fire) begin
                 assert(f_pair_active && mask_finite[dot_req_tok[TW-1:0]]);
                 assert(dot_req_tok == f_dot_req_tok && dot_req_head == f_dot_req_head);
@@ -392,8 +451,8 @@
                 assert(dot_req_beat < qbeats);
                 assert(dot_req_slot == slotIndex(dot_req_tok, dot_req_head));
                 assert(dot_req_slot < MAX_SLOTS);
-                assert(q_dot_addr == slotIndex(dot_req_tok, dot_req_head) * MAXB + dot_req_beat);
-                assert(k_dot_addr == dot_req_kvh * MAXB + dot_req_beat);
+                assert(q_dot_addr == slotIndex(dot_req_tok, dot_req_head) * MAXBP + (dot_req_beat >> 1));
+                assert(k_dot_addr == kv_bank_q * MAX_HEAD_KV * MAXBP + dot_req_kvh * MAXBP + (dot_req_beat >> 1));
             end
             if (dot_v) begin
                 assert(state == S_PAIR && f_pair_active);
@@ -447,6 +506,7 @@
 
             if (axpy_fire) begin
                 assert(f_pair_active && v_load_done && f_pc_ready[ax_req_slot]);
+                assert(v_head_ready[ax_req_kvh[$clog2(MAX_HEAD_KV)-1:0]]);
                 assert(ax_req_tok == f_ax_req_tok && ax_req_head == f_ax_req_head);
                 assert(ax_req_kvh == f_ax_req_kvh && ax_req_ratio == f_ax_req_ratio);
                 assert(ax_req_beat == f_ax_req_beat);
@@ -454,8 +514,8 @@
                 assert(ax_req_head == ax_req_kvh * head_ratio_r + ax_req_ratio);
                 assert(ax_req_slot == slotIndex(ax_req_tok, ax_req_head));
                 assert(ax_req_slot < MAX_SLOTS);
-                assert(acc_ax_rd == slotIndex(ax_req_tok, ax_req_head) * MAXB + ax_req_beat);
-                assert(v_ax_addr == ax_req_kvh * MAXB + ax_req_beat);
+                assert(acc_ax_rd == slotIndex(ax_req_tok, ax_req_head) * MAXBP + (ax_req_beat >> 1));
+                assert(v_ax_addr == ax_req_kvh * MAXBP + (ax_req_beat >> 1));
             end
             if (state == S_PAIR && ax_v) begin
                 assert(ax_wb_tok == f_ax_wb_tok && ax_wb_head == f_ax_wb_head);
@@ -463,7 +523,7 @@
                 assert(mask_finite[ax_wb_tok[TW-1:0]]);
                 assert(ax_wb_slot == slotIndex(ax_wb_tok, ax_wb_head));
                 assert(ax_wb_slot < MAX_SLOTS);
-                assert(acc_ax_wr == slotIndex(ax_wb_tok, ax_wb_head) * MAXB + ax_wb_beat);
+                assert(acc_ax_wr == slotIndex(ax_wb_tok, ax_wb_head) * MAXBP + (ax_wb_beat >> 1));
             end
 
             // KVNEXT is the recurrence barrier. A processed KV retires all valid
@@ -484,7 +544,7 @@
                 $past(state == S_PAIR) && state == S_KVNEXT) begin
                 assert($past(ax_v));
                 assert($past(ax_wb_head + 16'd1 == n_heads_r));
-                assert($past(ax_wb_beat + 16'd1 == vbeats));
+                assert($past(ax_wb_beat + F_BEATS == vbeats));
                 assert($past(ax_wb_next_tok == n_tokens_r));
             end
             if (f_flash_past_valid && $past(rst_n) &&
@@ -498,7 +558,7 @@
                 assert(tok_i < n_tokens_r && head_i < n_heads_r && bi < vbeats);
                 assert(emit_slot == slotIndex(tok_i, head_i));
                 assert(emit_slot < MAX_SLOTS);
-                assert(acc_em_rd == slotIndex(tok_i, head_i) * MAXB + bi);
+                assert(acc_em_rd == slotIndex(tok_i, head_i) * MAXBP + (bi >> 1));
             end
             // Exact all-masked zero data is an arithmetic/cosim contract. Formal
             // proves the row never launches score/softmax/accumulate work and the
@@ -508,6 +568,8 @@
         cover(rst_n && f_soft_issue_count >= 2 && f_soft_commit_count == 0);
         cover(rst_n && state == S_KVNEXT && f_pair_active);
         cover(rst_n && state == S_VSKIP && mask_finite == 0);
+        cover(rst_n && f_prefetched);
+        cover(rst_n && k_accept && state == S_PAIR && v_tvalid && v_tready);
 `else
         // These late aggregate checks are consequences of the local ordering and
         // tag invariants above. Check them over the complete bounded run instead
