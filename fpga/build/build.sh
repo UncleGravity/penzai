@@ -158,7 +158,7 @@ if [[ "$TARGET" == "engine" ]]; then
     "$REGMAP_ROOT/engine_regs.vh"
   )
 else
-  HOST_RTL="../../../waferspace/hardware/targets/kr260-host/rtl"
+  HOST_RTL="../../../penzai-silicon/hardware/targets/kr260-host/rtl"
   RTL_FILES+=("$HOST_RTL"/{kr260_sample_clock.sv,stream_link_host.sv})
   BRIDGE_FILES=("$RTL_ROOT"/{kr260_asic_bridge.xdc,bridge_timing.tcl})
 fi

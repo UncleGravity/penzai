@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Run from Penzai with a sibling waferspace checkout:
-//   host=../waferspace/hardware/targets/kr260-host/rtl
+// Run from Penzai with a sibling penzai-silicon checkout.
+//   host=../penzai-silicon/hardware/targets/kr260-host/rtl
 //   iverilog -g2012 -s kr260_bridge_pins_tb -DHOST_PHASE_SWEEP -DHOST_DELAYED_CLOCK \
 //     -DHOST_DUTY_CLOCK -o /tmp/bridge_pins.vvp tests/kr260_bridge_pins_tb.sv \
 //     fpga/bridge/kr260_asic_bridge_top.v fpga/bridge/axi_asic_bridge.sv \

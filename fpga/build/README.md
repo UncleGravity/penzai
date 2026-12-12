@@ -11,6 +11,10 @@ cp config.env.example config.env
 # Edit VM, VM_DIR, BOARD, PENZAI_SSH_IDENTITY
 ```
 
+The ASIC bridge expects `penzai-silicon/` beside `penzai/`. It stages
+`kr260_sample_clock.sv` and `stream_link_host.sv` from that repository’s
+`hardware/targets/kr260-host/rtl/` directory. The resident engine is self-contained.
+
 ## Regenerating Register & LUT Headers
 
 Whenever `fpga/regmap/engine.regmap` changes, regenerate `engine_regs.vh`, `engine_address_map.tcl`, `runtime/include/penzai/engine_regs.hpp`, and verify the Flash/SwiGLU LUTs:

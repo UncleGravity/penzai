@@ -2,7 +2,7 @@
 
 Penzai is a C++20 inference runtime for two systems built around the AMD KR260.
 The **resident FPGA engine** executes a supported transformer graph in programmable
-logic. The **ASIC bridge** sends matrix tiles to the external GF180 accelerator.
+logic. The **ASIC bridge** sends matrix tiles to Shohin, a GF180MCU accelerator.
 They use different FPGA images. You can exercise the ASIC path locally with
 generated data, without a board or a model download.
 
@@ -20,7 +20,9 @@ The polling image drives J21.11 low even when disarmed. Never load it with R80 f
 
 Use a C++20 compiler, CMake 3.22 or newer and Verilator. The Nix development
 shell provides the build tools. For RTL simulation, place `penzai/` and
-`waferspace/` beside each other or set `-DPENZAI_WAFERSPACE_DIR=/path/to/waferspace`.
+`penzai-silicon/` beside each other. For a different checkout location, use
+`-DPENZAI_WAFERSPACE_DIR=/path/to/penzai-silicon`. If you moved an existing
+checkout, pass this option once to update its cached path.
 Run from the Penzai root.
 
 ```sh
@@ -55,7 +57,7 @@ Use a [larger projection](docs/cli.md) to observe overlapping transfers.
 
 ## Reviewed source pair
 
-The Lean engineering review paired Penzai `3eb6c0a5f793e982fabd90eebc1da6063ae7050f`
-with Waferspace `d2e01fed153ee4df17d7598537768aab918e07ab`.
-The ASIC has been tested in simulation. See `docs/project-status.md` in Waferspace
-for physical checks and remaining limits.
+The physical review paired Penzai `3eb6c0a5f793e982fabd90eebc1da6063ae7050f`
+with Shohin development commit `d2e01fed153ee4df17d7598537768aab918e07ab`.
+The `shohin-mask05` tag in `penzai-silicon` includes the layout records and
+`docs/project-status.md` describes the simulations and operating limits.

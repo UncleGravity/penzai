@@ -6,7 +6,7 @@ the host to an external GF180 accelerator. The two images occupy the same FPGA.
 
 **Keep the motherboard physically DISARMED during power changes and FPGA
 configuration. Never load the polling image with R80 fitted.** Read the
-[bridge checks](#polling-bridge) and Waferspace's `hardware/boards/bringup.md`
+[bridge checks](#polling-bridge) and `penzai-silicon/hardware/boards/bringup.md`
 before connecting a carrier.
 
 ## Software and firmware
@@ -52,9 +52,9 @@ ssh "$BOARD" "sudo PENZAI_BACKEND=fpga GGML_BACKEND_PATH=/opt/penzai/bin/libggml
 
 ## Polling bridge
 
-The `f100` build needs a sibling `waferspace` checkout. It combines two
+The `f100` build needs a sibling `penzai-silicon` checkout. It combines two
 local RTL files with two shared KR260 host modules. Review the paired +1/+4 ns
-launches and +7.5 ns return sample against the matching Waferspace board and
+launches and +7.5 ns return sample against the matching Shohin board and
 ASIC before deploying. The 25 MHz link clock stays high for 23 ns and low
 for 17 ns. The bridge uses a separate firmware directory (`BRIDGE_APP`).
 

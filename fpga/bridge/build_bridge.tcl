@@ -24,11 +24,11 @@ set script_dir [file dirname [file normalize [info script]]]
 # build.sh stages a flat rtl/ on the VM. Direct Vivado runs use sibling checkouts.
 if {[file isfile [file join $script_dir build.bat]]} {
     set local_rtl [file join $script_dir rtl]
-    set waferspace_rtl $local_rtl
+    set host_rtl $local_rtl
     set metrics [file join $script_dir metrics.tcl]
 } else {
     set local_rtl $script_dir
-    set waferspace_rtl [file normalize [file join $script_dir ../../../waferspace/hardware/targets/kr260-host/rtl]]
+    set host_rtl [file normalize [file join $script_dir ../../../penzai-silicon/hardware/targets/kr260-host/rtl]]
     set metrics [file join $script_dir ../build/metrics.tcl]
 }
 if {$build_mode ne "clean"} {error "The physical bridge requires a clean build"}
@@ -56,8 +56,8 @@ set_property verilog_define {HOST_PHASE_SWEEP HOST_DELAYED_CLOCK HOST_DUTY_CLOCK
 add_files -norecurse [list \
     [file join $local_rtl axi_asic_bridge.sv] \
     [file join $local_rtl kr260_asic_bridge_top.v] \
-    [file join $waferspace_rtl kr260_sample_clock.sv] \
-    [file join $waferspace_rtl stream_link_host.sv] \
+    [file join $host_rtl kr260_sample_clock.sv] \
+    [file join $host_rtl stream_link_host.sv] \
 ]
 add_files -fileset constrs_1 -norecurse [file join $script_dir kr260_asic_bridge.xdc]
 update_compile_order -fileset sources_1

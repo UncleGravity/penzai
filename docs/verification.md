@@ -1,7 +1,7 @@
 # Verification
 
 Start with the [local tile example](../README.md#run-one-tile). The optional
-Verilator build needs Waferspace RTL. Check that `test_asic_bridge_cosim`
+Verilator build needs the Shohin RTL from `penzai-silicon`. Check that `test_asic_bridge_cosim`
 appears in `ctest --test-dir build/quick -N`. Without the RTL, CMake can
 still produce a working software build.
 

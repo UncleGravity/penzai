@@ -11,8 +11,8 @@ option(PENZAI_WITH_VERILATOR "Compile live GF180 Profile 2 Rev 3 RTL via Verilat
 option(PENZAI_WITH_GGML "Build zero-patch libggml-penzai plugin" OFF)
 option(PENZAI_BUILD_TESTS "Build unit and co-simulation tests" ON)
 
-set(PENZAI_WAFERSPACE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../waferspace"
-    CACHE PATH "Path to sibling waferspace repository for Profile 2 Rev 3 RTL")
+set(PENZAI_WAFERSPACE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../penzai-silicon"
+    CACHE PATH "Path to penzai-silicon for Shohin RTL")
 set(PENZAI_LLAMA_SRC_DIR "" CACHE PATH "Path to stock upstream llama.cpp v1.1.0+ source tree")
 set(PENZAI_GGML_INCLUDE_DIR "" CACHE PATH "Path to upstream llama.cpp ggml/include directory")
 set(PENZAI_GGML_SRC_DIR "" CACHE PATH "Path to upstream llama.cpp ggml/src directory (for ggml-backend-impl.h)")
@@ -49,8 +49,8 @@ endif()
 set(PENZAI_RTL_TARGET "")
 if(PENZAI_WITH_VERILATOR)
     find_program(VERILATOR_BIN verilator)
-    set(WAFERSPACE_ACCEL_DIR "${PENZAI_WAFERSPACE_DIR}/hardware/ip/accelerator")
-    if(VERILATOR_BIN AND EXISTS "${WAFERSPACE_ACCEL_DIR}/platform/fp32_matmul_endpoint.sv")
+    set(SHOHIN_ACCEL_DIR "${PENZAI_WAFERSPACE_DIR}/hardware/ip/accelerator")
+    if(VERILATOR_BIN AND EXISTS "${SHOHIN_ACCEL_DIR}/platform/fp32_matmul_endpoint.sv")
         execute_process(
             COMMAND "${VERILATOR_BIN}" --getenv VERILATOR_ROOT
             OUTPUT_VARIABLE VERILATOR_ROOT
@@ -59,17 +59,17 @@ if(PENZAI_WITH_VERILATOR)
         )
         if(VERILATOR_ROOT_RC EQUAL 0 AND EXISTS "${VERILATOR_ROOT}/include/verilated.cpp")
             set(RTL_SOURCES
-                "${WAFERSPACE_ACCEL_DIR}/core/fp32_weight_unpack.sv"
-                "${WAFERSPACE_ACCEL_DIR}/core/fp32_block_scaler.sv"
-                "${WAFERSPACE_ACCEL_DIR}/core/fp32_matmul_engine.sv"
-                "${WAFERSPACE_ACCEL_DIR}/core/fp32_memory_controller.sv"
-                "${WAFERSPACE_ACCEL_DIR}/platform/link_frontend.sv"
-                "${WAFERSPACE_ACCEL_DIR}/platform/fp32_bank_arbiter.sv"
-                "${WAFERSPACE_ACCEL_DIR}/platform/matmul_scratchpad.sv"
-                "${WAFERSPACE_ACCEL_DIR}/platform/fp32_matmul_endpoint.sv"
+                "${SHOHIN_ACCEL_DIR}/core/fp32_weight_unpack.sv"
+                "${SHOHIN_ACCEL_DIR}/core/fp32_block_scaler.sv"
+                "${SHOHIN_ACCEL_DIR}/core/fp32_matmul_engine.sv"
+                "${SHOHIN_ACCEL_DIR}/core/fp32_memory_controller.sv"
+                "${SHOHIN_ACCEL_DIR}/platform/link_frontend.sv"
+                "${SHOHIN_ACCEL_DIR}/platform/fp32_bank_arbiter.sv"
+                "${SHOHIN_ACCEL_DIR}/platform/matmul_scratchpad.sv"
+                "${SHOHIN_ACCEL_DIR}/platform/fp32_matmul_endpoint.sv"
             )
-            if(EXISTS "${WAFERSPACE_ACCEL_DIR}/core/fp32_epilogue.sv")
-                list(INSERT RTL_SOURCES 2 "${WAFERSPACE_ACCEL_DIR}/core/fp32_epilogue.sv")
+            if(EXISTS "${SHOHIN_ACCEL_DIR}/core/fp32_epilogue.sv")
+                list(INSERT RTL_SOURCES 2 "${SHOHIN_ACCEL_DIR}/core/fp32_epilogue.sv")
             endif()
             find_package(verilator REQUIRED HINTS "${VERILATOR_ROOT}")
             add_library(penzai_asic_rtl STATIC)
@@ -96,13 +96,13 @@ if(PENZAI_WITH_VERILATOR)
                 COMPILE_OPTIONS "-frtti"
             )
             set(PENZAI_RTL_TARGET penzai_asic_rtl)
-            message(STATUS "Penzai Verilator RTL enabled: ${WAFERSPACE_ACCEL_DIR}")
+            message(STATUS "Penzai Verilator RTL enabled: ${SHOHIN_ACCEL_DIR}")
         else()
             message(WARNING "Verilator found but VERILATOR_ROOT invalid; disabling PENZAI_WITH_VERILATOR")
             set(PENZAI_WITH_VERILATOR OFF)
         endif()
     else()
-        message(STATUS "Verilator or waferspace RTL not found; building without PENZAI_WITH_VERILATOR")
+        message(STATUS "Verilator or Shohin RTL not found; building without PENZAI_WITH_VERILATOR")
         set(PENZAI_WITH_VERILATOR OFF)
     endif()
 endif()

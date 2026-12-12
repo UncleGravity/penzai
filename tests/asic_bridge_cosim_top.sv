@@ -3,7 +3,7 @@
 
 // End-to-end Verilator co-simulation top connecting the KR260 AXI4-Lite FIFO bridge
 // (fpga/bridge/axi_asic_bridge.sv) directly to the GF180 Profile-2 ASIC endpoint
-// (waferspace/hardware/ip/accelerator/platform/fp32_matmul_endpoint.sv).
+// (penzai-silicon/hardware/ip/accelerator/platform/fp32_matmul_endpoint.sv).
 module asic_bridge_cosim_top (
     input  wire        aclk,
     input  wire        aresetn,
