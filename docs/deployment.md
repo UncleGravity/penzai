@@ -5,8 +5,7 @@ supported transformer graph. The polling bridge (`asic-bridge f100`) connects
 the host to an external GF180 accelerator. The two images occupy the same FPGA.
 
 **Keep the motherboard physically DISARMED during power changes and FPGA
-configuration. Never load the polling image with R80 fitted.** Read the
-[bridge checks](#polling-bridge) and `penzai-silicon/hardware/boards/bringup.md`
+configuration.** Identify the board in the [bridge checks](#polling-bridge)
 before connecting a carrier.
 
 ## Software and firmware
@@ -52,9 +51,19 @@ ssh "$BOARD" "sudo PENZAI_BACKEND=fpga GGML_BACKEND_PATH=/opt/penzai/bin/libggml
 
 ## Polling bridge
 
+**Shohin carrier** — Keep R80 fitted on D14. With power off, verify J7.11
+is isolated from J1.26. The carrier swaps the outer write bytes and requires
+a matching FPGA wrapper. Run `make host-check` in the sibling `penzai-silicon`
+checkout to simulate the 12.5 and 25 MHz profiles. See
+`penzai-silicon/hardware/boards/shohin/host.md` for the pin map and first
+tests. Staging produces no approved programming image. Skip the fixture
+commands below.
+
+### Historical single-supply fixture only
+
 The `f100` build needs a sibling `penzai-silicon` checkout. It combines two
 local RTL files with two shared KR260 host modules. Review the paired +1/+4 ns
-launches and +7.5 ns return sample against the matching Shohin board and
+launches and +7.5 ns return sample against the matching historical fixture and
 ASIC before deploying. The 25 MHz link clock stays high for 23 ns and low
 for 17 ns. The bridge uses a separate firmware directory (`BRIDGE_APP`).
 

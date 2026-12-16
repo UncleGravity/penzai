@@ -14,7 +14,9 @@ generated data, without a board or a model download.
 | `fpga` | Resident transformer engine with weights and command plan in DDR | KR260 |
 
 **Before loading a bridge image**, check the [board and reset procedure](docs/deployment.md#polling-bridge).
-The polling image drives J21.11 low even when disarmed. Never load it with R80 fitted.
+The bridge drives J21.11 low even when disarmed. On the Shohin carrier
+**keep R80 fitted** and use the four-byte bridge staged by `penzai-silicon`.
+This repository's direct FPGA build targets the historical fixture only.
 
 ## Run one tile
 
@@ -39,10 +41,11 @@ to a software build if Verilator or its RTL inputs are missing. For CPU-only use
 set `-DPENZAI_WITH_VERILATOR=OFF` and skip the last command.
 
 The example maps one row of 64 inputs to 16 outputs. Two K32 dots per output
-share a weight scale. Expect `layout=2 rev=3`, `tiles=1` and `bit_exact=YES`.
-The benchmark compares sequential and alternating-bank schedules **within**
-each backend. The `test_asic_wire` test compares RTL against the C++ reference.
-Use a [larger projection](docs/cli.md) to observe overlapping transfers.
+share a weight scale. Expect `layout=2 rev=3`, `tiles=1` and a `Sequential`
+timing row. The host waits for completion before uploading the next weight
+tile. The `test_asic_wire` test compares RTL against the C++ reference.
+Use [a larger simulated projection with `--overlap`](docs/cli.md) to compare
+the two schedules.
 
 ## Where to look
 

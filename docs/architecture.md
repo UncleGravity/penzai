@@ -15,10 +15,10 @@ Follow a projection through the Profile 2 Rev 3 accelerator.
    jobs that fit four 4 KiB banks. It writes weights to Bank 0 or 1 and inputs
    and scales to Bank 2. The accelerator accumulates in FP32 in Bank 3.
 3. [AsicClient](../runtime/drivers/asic_wire.cpp) sends V3 frames protected by
-   CRC-32C. `RUN` acknowledges launch. While the engine works, the host can put
-   the next tile's weights in the idle weight bank. The arbiter grants at most
-   one SRAM bank per clock.
-4. The tiler checks `WAIT` for successful completion before reusing Bank 2.
+   CRC-32C. `RUN` acknowledges launch. The tiler waits for a successful
+   `WAIT` before writing the next weight tile to the other bank. The benchmark
+   can opt into concurrent uploads with `--overlap`.
+4. The tiler reuses Bank 2 only after completion in either schedule.
    It refreshes inputs and scales as required and preserves partial sums across
    K chunks. It applies a requested activation on the last chunk and reads back
    the finished outputs.

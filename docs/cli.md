@@ -5,8 +5,13 @@ Both applications work without `llama.cpp`.
 
 ## Compare tile schedules
 
+The benchmark, audio example and ggml plugin wait for each tile to finish
+before sending the next weights. This keeps upload current separate from
+compute current. Both schedules alternate weight banks. Use `--overlap` to
+run the additional benchmark in simulation. Keep it off during board bring-up.
+
 ```sh
-./build/quick/penzai_bench --backend asic-sim --format sherry --m 4 --n 128 --k 256
+./build/quick/penzai_bench --backend asic-sim --format sherry --m 4 --n 128 --k 256 --overlap
 ```
 
 The generated projection spans multiple tiles. Compare the two `rtl_cycles`

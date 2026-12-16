@@ -275,7 +275,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::vector<float> h1(static_cast<size_t>(frames) * layer.d_ff, 0.0f);
-    auto m1 = AsicTiler(client, true).execute_projection(*p1, *qx1, h1);
+    auto m1 = AsicTiler(client).execute_projection(*p1, *qx1, h1);
     if (!m1) {
         std::fprintf(stderr, "ERROR: linear1 failed: %s\n", m1.error().message.c_str());
         return 1;
@@ -293,7 +293,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::vector<float> y_hw(static_cast<size_t>(frames) * layer.d_model, 0.0f);
-    auto m2 = AsicTiler(client, true).execute_projection(*p2, *qx2, y_hw);
+    auto m2 = AsicTiler(client).execute_projection(*p2, *qx2, y_hw);
     if (!m2) {
         std::fprintf(stderr, "ERROR: linear2 failed: %s\n", m2.error().message.c_str());
         return 1;

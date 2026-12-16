@@ -23,7 +23,7 @@ namespace {
 void print_usage(const char* argv0) {
     std::fprintf(stderr,
                  "Usage: %s [--backend cpu-ref|asic-sim|asic|fpga] [--mmio 0xA0010000] "
-                 "[--format q1|q2|sherry|q4|q8] [--m 4] [--n 128] [--k 512] "
+                 "[--format q1|q2|sherry|q4|q8] [--m 4] [--n 128] [--k 512] [--overlap] "
                  "[--model <path.gguf>] [--tokens 64] [--prefill 8] [--kv 4096] [--metrics]\n",
                  argv0);
 }
@@ -280,12 +280,15 @@ int main(int argc, char** argv) {
     uint32_t prefill_tokens = 8;
     uint32_t kv_cap = 4096;
     bool show_metrics = false;
+    bool compare_overlap = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
+        } else if (arg == "--overlap") {
+            compare_overlap = true;
         } else if (arg == "--metrics") {
             show_metrics = true;
         } else if (arg == "--backend" && i + 1 < argc) {
@@ -392,12 +395,11 @@ int main(int argc, char** argv) {
     }
 
     std::vector<float> out_seq(static_cast<size_t>(m) * n, 0.0f);
-    std::vector<float> out_pp(static_cast<size_t>(m) * n, 0.0f);
 
     // 1. Sequential mode
     const uint64_t cyc_seq_0 = client.transport().total_cycles();
     const auto t0 = std::chrono::steady_clock::now();
-    auto m_seq = AsicTiler(client, /*enable_ping_pong=*/false).execute_projection(*proj, *qacts, out_seq);
+    auto m_seq = AsicTiler(client).execute_projection(*proj, *qacts, out_seq);
     const auto t1 = std::chrono::steady_clock::now();
     const uint64_t cyc_seq = client.transport().total_cycles() - cyc_seq_0;
     if (!m_seq) {
@@ -405,10 +407,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 2. Concurrent ping-pong mode
+    const double seq_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::printf("Projection    fmt=%s  shape=(%u x %u x %u)  tiles=%zu\n",
+                format_name(fmt), m, n, k, proj->tiles.size());
+    std::printf("Sequential    wall=%.2f ms  rtl_cycles=%llu  eng_compute=%llu  eng_wait=%llu  sram_ops=%llu\n",
+                seq_ms, static_cast<unsigned long long>(cyc_seq),
+                static_cast<unsigned long long>(m_seq->engine_cycles_compute),
+                static_cast<unsigned long long>(m_seq->engine_cycles_wait),
+                static_cast<unsigned long long>(m_seq->sram_ops));
+    if (!compare_overlap) return client.transport().max_active_banks() <= 1 ? 0 : 1;
+
+    std::vector<float> out_pp(out_seq.size(), 0.0f);
     const uint64_t cyc_pp_0 = client.transport().total_cycles();
     const auto t2 = std::chrono::steady_clock::now();
-    auto m_pp = AsicTiler(client, /*enable_ping_pong=*/true).execute_projection(*proj, *qacts, out_pp);
+    auto m_pp = AsicTiler(client, /*overlap_weights=*/true).execute_projection(*proj, *qacts, out_pp);
     const auto t3 = std::chrono::steady_clock::now();
     const uint64_t cyc_pp = client.transport().total_cycles() - cyc_pp_0;
     if (!m_pp) {
@@ -421,19 +433,12 @@ int main(int argc, char** argv) {
         if (f32_to_bits(out_seq[i]) != f32_to_bits(out_pp[i])) ++mismatches;
     }
 
-    const double seq_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const double pp_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
     const double cycles_saved_pct = (cyc_seq > 0)
         ? 100.0 * (static_cast<double>(cyc_seq) - static_cast<double>(cyc_pp)) / static_cast<double>(cyc_seq)
         : 0.0;
 
-    std::printf("Projection    fmt=%s  shape=(%u x %u x %u)  tiles=%zu  bit_exact=%s\n",
-                format_name(fmt), m, n, k, proj->tiles.size(), (mismatches == 0 ? "YES" : "NO"));
-    std::printf("Sequential    wall=%.2f ms  rtl_cycles=%llu  eng_compute=%llu  eng_wait=%llu  sram_ops=%llu\n",
-                seq_ms, static_cast<unsigned long long>(cyc_seq),
-                static_cast<unsigned long long>(m_seq->engine_cycles_compute),
-                static_cast<unsigned long long>(m_seq->engine_cycles_wait),
-                static_cast<unsigned long long>(m_seq->sram_ops));
+    std::printf("Overlap comparison  bit_exact=%s\n", mismatches == 0 ? "YES" : "NO");
     std::printf("Ping-Pong     wall=%.2f ms  rtl_cycles=%llu  cycles_saved=%.1f%%  max_active_banks=%u\n",
                 pp_ms, static_cast<unsigned long long>(cyc_pp), cycles_saved_pct,
                 client.transport().max_active_banks());

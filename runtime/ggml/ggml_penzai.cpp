@@ -160,7 +160,7 @@ enum ggml_status run_asic_mul_mat(PenzaiBackendContext& ctx, ggml_tensor* dst) {
     }
 
     auto* dst_ptr = static_cast<float*>(dst->data);
-    AsicTiler tiler(*ctx.asic_client, /*enable_ping_pong=*/true, /*collect_stats=*/false);
+    AsicTiler tiler(*ctx.asic_client, /*overlap_weights=*/false, /*collect_stats=*/false);
     auto metrics = tiler.execute_projection(*proj, *qacts, std::span<float>(dst_ptr, static_cast<size_t>(m) * n_out));
     if (!metrics) {
         std::fprintf(stderr, "penzai: execute_projection failed: %s\n", metrics.error().message.c_str());

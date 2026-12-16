@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #include "penzai/device.hpp"
@@ -102,6 +103,60 @@ std::vector<float> run_projection_on(
     return out;
 }
 
+// Observe the actual V3 commands accepted by the reference device. A RUN
+// descriptor selects bank A/B, 0/1 marks a weight upload, W marks WAIT.
+class ScheduleTrace final : public WireTransport {
+public:
+    std::string events;
+    Status reset() override { return cpu_->reset(); }
+    Status recv_bytes(std::span<uint8_t> bytes) override { return cpu_->recv_bytes(bytes); }
+    Status send_words(std::span<const uint32_t> words) override {
+        PENZAI_TRY_STATUS(cpu_->send_words(words));
+        if (payload_ == kOpRun) {
+            events += (words[0] & (1u << 14u)) ? 'B' : 'A';
+        } else if (payload_ != kOpWrite) {
+            const auto op = static_cast<uint8_t>(words[0] >> 8u);
+            if (op == kOpWait) events += 'W';
+            if (op == kOpWrite && words[1] == kBank0Base) events += '0';
+            if (op == kOpWrite && words[1] == kBank1Base) events += '1';
+            payload_ = op;
+            return Ok{};
+        }
+        payload_ = kOpInfo;
+        return Ok{};
+    }
+
+private:
+    std::unique_ptr<WireTransport> cpu_ = make_cpu_ref_transport();
+    uint8_t payload_ = kOpInfo;
+};
+
+TEST(default_schedule_waits_before_writing_the_alternate_bank) {
+    constexpr uint32_t n = 32, k = 256;
+    const auto w = make_synthetic_weights(n, k, WeightFormat::Q8_0, ScaleGroup::K32);
+    // One row accumulates two K128 tiles. Nine rows split each K256 tile into 8+1.
+    for (const uint32_t m : {1u, 9u}) {
+        const auto proj = pack_dense_projection(w.q, w.sw, n, k, WeightFormat::Q8_0,
+                                                ScaleGroup::K32, m == 1u ? 128u : 256u);
+        CHECK(proj.ok() && proj->tiles.size() == 2u);
+        if (!proj) continue;
+        const auto acts = quantize_activations_k32(std::vector<float>(m * k, 1.0f), m, k);
+        CHECK(acts.ok());
+        if (!acts) continue;
+        auto trace = std::make_unique<ScheduleTrace>();
+        auto& events = trace->events;
+        AsicClient client(std::move(trace));
+        CHECK(client.reset().ok());
+        std::vector<float> seq(m * n), overlap(m * n);
+        CHECK(AsicTiler(client).execute_projection(*proj, *acts, seq).ok());
+        CHECK_EQ(events, (m == 1u ? "0AW1BW" : "0AWAW1BWBW"));
+        events.clear();
+        CHECK(AsicTiler(client, true).execute_projection(*proj, *acts, overlap).ok());
+        CHECK_EQ(events, (m == 1u ? "0A1WBW" : "0AWA1WBWBW"));
+        CHECK(seq == overlap);
+    }
+}
+
 TEST(all_formats_cpu_ref_vs_verilator) {
     AsicClient ref_client(make_cpu_ref_transport());
     verify_info_and_4k_burst(ref_client, "cpu-ref");
@@ -143,7 +198,7 @@ TEST(all_formats_cpu_ref_vs_verilator) {
         if (!proj || !qacts) continue;
 
         ProjectionMetrics ref_m{};
-        const auto ref_out = run_projection_on(ref_client, *proj, *qacts, true, &ref_m);
+        const auto ref_out = run_projection_on(ref_client, *proj, *qacts, false, &ref_m);
 
         // Verify numerical agreement against FP32 golden matmul.
         double dot_sum = 0.0, ref_sq = 0.0, gold_sq = 0.0;
@@ -166,7 +221,7 @@ TEST(all_formats_cpu_ref_vs_verilator) {
 #if defined(PENZAI_WITH_VERILATOR)
         const uint64_t cyc_before = rtl_client.transport().total_cycles();
         ProjectionMetrics rtl_m{};
-        const auto rtl_out = run_projection_on(rtl_client, *proj, *qacts, true, &rtl_m);
+        const auto rtl_out = run_projection_on(rtl_client, *proj, *qacts, false, &rtl_m);
         const uint64_t wall_cyc = rtl_client.transport().total_cycles() - cyc_before;
         CHECK(rtl_out.size() == ref_out.size());
         size_t bit_mismatches = 0;
