@@ -34,6 +34,12 @@ Result<ProjectionMetrics> AsicTiler::execute_projection(
     if (acts.k != proj.k_in) {
         return make_error(ErrorCode::InvalidArgument, "Activation K does not match projection K");
     }
+    // Callers can supply their own quantized bytes without using the K32 packer.
+    if (acts.m == 0 || acts.k == 0 || acts.k % 32u != 0 ||
+        acts.q8.size() != static_cast<size_t>(acts.m) * acts.k ||
+        acts.sx.size() != static_cast<size_t>(acts.m) * (acts.k / 32u)) {
+        return make_error(ErrorCode::InvalidArgument, "Invalid K32 activation or scale dimensions");
+    }
     if (out_mn.size() != static_cast<size_t>(acts.m) * proj.n_out) {
         return make_error(ErrorCode::InvalidArgument, "Output span size mismatch");
     }

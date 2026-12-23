@@ -131,6 +131,30 @@ private:
     uint8_t payload_ = kOpInfo;
 };
 
+TEST(reject_malformed_activation_buffers_before_upload) {
+    constexpr uint32_t n = 16, k = 64;
+    const auto w = make_synthetic_weights(n, k, WeightFormat::Q2_0, ScaleGroup::K64);
+    const auto proj = pack_dense_projection(w.q, w.sw, n, k, WeightFormat::Q2_0, ScaleGroup::K64, 64);
+    CHECK(proj.ok());
+    if (!proj) return;
+    auto trace = std::make_unique<ScheduleTrace>();
+    auto& events = trace->events;
+    AsicClient client(std::move(trace));
+    CHECK(client.reset().ok());
+    std::vector<float> out(n);
+    QuantizedActivations x{1, k, std::vector<int8_t>(k), std::vector<uint16_t>(2)};
+    for (auto size : {k - 1, k + 1}) {
+        x.q8.resize(size);
+        const auto result = AsicTiler(client).execute_projection(*proj, x, out);
+        CHECK(!result && result.error().code == ErrorCode::InvalidArgument);
+    }
+    x.q8.resize(k);
+    x.sx.pop_back();
+    const auto result = AsicTiler(client).execute_projection(*proj, x, out);
+    CHECK(!result && result.error().code == ErrorCode::InvalidArgument);
+    CHECK(events.empty());
+}
+
 TEST(default_schedule_never_overlaps_uploads_with_compute) {
     constexpr uint32_t n = 32, k = 256;
     const auto w = make_synthetic_weights(n, k, WeightFormat::Q8_0, ScaleGroup::K32);

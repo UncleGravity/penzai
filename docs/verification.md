@@ -37,6 +37,12 @@ ctest --test-dir build/dev -L rtl-sim -R attention --output-on-failure
 ctest --test-dir build/dev -L rtl-formal -R math --output-on-failure
 ```
 
+## Check the runtime against Shohin
+
+The [hardware job](../.github/workflows/ci.yml) checks out an exact revision of [penzai-silicon](https://github.com/UncleGravity/penzai-silicon) next to this repository. Run the same command from that checkout with `nix develop .#accord --command make accord-quick`. Accord checks host quantization, compares CPU and simulated chip outputs, and checks tile schedules in Lean. No model files or board are required.
+
+The packing tests cover the two FP32 neighbors of each FP16 scale midpoint as well as the midpoint, including zero and overflow. The tiler checks the lengths of both buffers even when a caller supplies prequantized inputs.
+
 ## Plugin
 
 `make test-plugin` builds the upstream ggml libraries, the Penzai backend and

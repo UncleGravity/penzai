@@ -41,33 +41,31 @@ jobs:
             CMAKE_FLAGS="-G Ninja -DCMAKE_CXX_COMPILER=clang++ -DPENZAI_SANITIZERS=ON -DPENZAI_WITH_VERILATOR=OFF" \
             test-plugin
 
-  rtl-lint:
-    name: FPGA RTL Lint & Regmap Check
+  hardware:
+    name: Accord and FPGA verification
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Verilator & CMake
+      - uses: actions/checkout@v6
+        with:
+          path: penzai
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: UncleGravity/penzai-silicon
+          ref: bc5224568c423d1b1ece9458e5c19be0d4571332
+          path: penzai-silicon
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@v21
+        with:
+          determinate: false
+      - name: Check this runtime against Shohin
+        working-directory: penzai-silicon
+        run: nix develop .#accord --accept-flake-config --no-update-lock-file --command make accord-quick
+      - if: always()
+        run: cat penzai-silicon/build/verification/accord/report.json
+      - name: Run FPGA lint and simulations with the same Verilator
+        working-directory: penzai
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build verilator python3
-
-      - name: Run rtl-lint suite
-        run: |
-          make CMAKE_FLAGS="-G Ninja -DPENZAI_SANITIZERS=OFF -DPENZAI_WITH_VERILATOR=OFF" rtl-lint
-
-  rtl-sim:
-    name: FPGA RTL Verilator Simulations
-    runs-on: ubuntu-24.04
-    needs: rtl-lint
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Verilator & build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build verilator g++ python3
-
-      - name: Run full rtl-sim suite
-        run: |
-          make CMAKE_FLAGS="-G Ninja -DPENZAI_SANITIZERS=OFF -DPENZAI_WITH_VERILATOR=OFF" rtl-sim
+          nix develop ../penzai-silicon#accord --accept-flake-config --no-update-lock-file --command \
+            make CMAKE_FLAGS="-DPENZAI_SANITIZERS=OFF -DPENZAI_WITH_VERILATOR=OFF" rtl-lint rtl-sim

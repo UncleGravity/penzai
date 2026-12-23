@@ -236,6 +236,26 @@ TEST(activation_nonfinite_and_scale_overflow) {
     CHECK(!bad && bad.error().code == ErrorCode::OutOfRange);
 }
 
+TEST(activation_scale_midpoints_round_to_even) {
+    // Each midpoint and its two FP32 neighbors, from zero through overflow.
+    // The virtual successor of the largest finite half is 65536.
+    for (uint16_t lo = 0; lo < 0x7c00u; ++lo) {
+        const auto hi = static_cast<uint16_t>(lo + 1u);
+        const float next = hi == 0x7c00u ? 65536.0f : f16_bits_to_f32(hi);
+        const float peak = (f16_bits_to_f32(lo) + next) * 0.5f * 127.0f;
+        for (float v : {std::nextafter(peak, 0.0f), peak, std::nextafter(peak, std::numeric_limits<float>::infinity())}) {
+            const auto expected = v < peak || (v == peak && !(lo & 1u)) ? lo : hi;
+            float block[32] = {-v};
+            const auto q = quantize_activations_k32(block, 1, 32);
+            if (expected == 0x7c00u) {
+                CHECK(!q && q.error().code == ErrorCode::OutOfRange);
+            } else {
+                CHECK(q && q->sx[0] == expected);
+            }
+        }
+    }
+}
+
 TEST(activation_half_steps_round_away_from_zero) {
     // Probe both neighbors of every positive INT8 half-step at each finite
     // positive FP16 scale. The first value in each K32 block fixes its scale.
