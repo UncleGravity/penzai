@@ -51,8 +51,8 @@ private:
     std::unique_ptr<WireTransport> transport_;
 };
 
-// Both schedules alternate weight banks. Wait for tile completion before uploading
-// the next tile unless the caller explicitly opts into concurrent transfers.
+// By default both weight banks may be preloaded, but uploads never overlap compute.
+// Only the experimental schedule writes the idle bank while a tile is running.
 class AsicTiler {
 public:
     explicit AsicTiler(AsicClient& client, bool overlap_weights = false, bool collect_stats = true);

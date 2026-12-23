@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "penzai/packing.hpp"
@@ -27,6 +29,33 @@ TEST(fp16_roundtrip) {
             CHECK(rel < 1e-3f);
         }
     }
+}
+
+TEST(projection_depth_depends_on_weights_and_device) {
+    DeviceInfo device{.capabilities = kProfile2Rev3Capabilities, .max_dims = kProfile2Rev3MaxDims};
+    const auto depth = [&](uint32_t n, uint32_t k) {
+        return projection_tile_k(device, n, k, WeightFormat::Q2_0, ScaleGroup::K64);
+    };
+    CHECK_EQ(depth(704, 192), 192u);
+    CHECK_EQ(depth(176, 704), 192u);
+    CHECK_EQ(depth(512, 2048), 256u);
+    CHECK_EQ(depth(64, 128), 128u);
+    CHECK_EQ(depth(16, 256), 256u);  // One slice, reusable across row batches.
+    CHECK_EQ(depth(16, 320), 128u);
+    CHECK_EQ(projection_tile_k(device, 64, 704, WeightFormat::Sherry34, ScaleGroup::K64), 192u);
+    CHECK_EQ(projection_tile_k(device, 64, 704, WeightFormat::Sherry34, ScaleGroup::K32), 128u);
+    CHECK_EQ(projection_tile_k(device, 64, 704, WeightFormat::Q2_0, ScaleGroup::K32), 128u);
+
+    const std::vector<uint8_t> raw(64u * 11u * 18u);
+    const auto cached = repack_gguf_tensor(raw, 64, 704, WeightFormat::Q2_0, device);
+    const auto legacy = repack_gguf_tensor(raw, 64, 704, WeightFormat::Q2_0);
+    CHECK(cached && cached->tile_k == 192 && cached->tiles.size() == 4 && cached->tiles.back().k == 128);
+    CHECK(legacy && legacy->tile_k == 128 && legacy->tiles.size() == 6);
+    device.max_dims = kProfile2MaxDims;
+    CHECK_EQ(depth(64, 704), 128u);
+    device.max_dims = kProfile2Rev3MaxDims;
+    device.capabilities = kProfile2Capabilities;
+    CHECK_EQ(depth(64, 704), 128u);
 }
 
 TEST(weight_tile_roundtrip_all_formats) {
@@ -170,6 +199,98 @@ TEST(gguf_zero_intermediate_repack) {
             CHECK((*unpacked)[0 * n_out + 0] == -1);
             CHECK((*unpacked)[1 * n_out + 0] == 1);
         }
+    }
+}
+
+TEST(activation_scale_underflow) {
+    // Exactly halfway rounds to zero. Just above rounds to the smallest subnormal.
+    constexpr float half = 0x1p-25f;
+    CHECK_EQ(f32_to_f16_bits(half), 0u);
+    CHECK_EQ(f32_to_f16_bits(std::nextafter(half, 1.0f)), 1u);
+    CHECK_EQ(f32_to_f16_bits(-1.5f * half), 0x8001u);
+
+    float x[64] = {127.0f * half, -127.0f * half};
+    x[32] = 128.0f * half;
+    const auto q = quantize_activations_k32(x, 1, 64);
+    CHECK(q.ok());
+    if (!q) return;
+    CHECK_EQ(q->sx[0], 0u);
+    for (size_t j = 0; j < 32; ++j) CHECK_EQ(q->q8[j], 0);
+    CHECK_EQ(q->sx[1], 1u);
+    CHECK_EQ(q->q8[32], 64);
+}
+
+TEST(activation_nonfinite_and_scale_overflow) {
+    float x[32] = {1.0f};
+    using Limits = std::numeric_limits<float>;
+    for (float bad : {Limits::quiet_NaN(), Limits::infinity(), -Limits::infinity()}) {
+        x[31] = bad;
+        const auto q = quantize_activations_k32(x, 1, 32);
+        CHECK(!q && q.error().code == ErrorCode::InvalidArgument);
+    }
+    x[31] = 65504.0f * 127.0f;
+    const auto good = quantize_activations_k32(x, 1, 32);
+    CHECK(good && good->sx[0] == 0x7bffu && good->q8[31] == 127);
+    x[31] = 65520.0f * 127.0f;
+    const auto bad = quantize_activations_k32(x, 1, 32);
+    CHECK(!bad && bad.error().code == ErrorCode::OutOfRange);
+}
+
+TEST(activation_half_steps_round_away_from_zero) {
+    // Probe both neighbors of every positive INT8 half-step at each finite
+    // positive FP16 scale. The first value in each K32 block fixes its scale.
+    // A rounded reciprocal can turn a tie into a value just below the tie.
+    for (uint16_t bits = 1; bits <= 0x7bffu; ++bits) {
+        const float scale = f16_bits_to_f32(bits);
+        constexpr size_t blocks = (127 * 3 + 30) / 31;
+        std::array<float, blocks * 32> x{};
+        std::array<int8_t, blocks * 32> expected{};
+        size_t i = 0;
+        for (int j = 0; j < 127; ++j) {
+            const float tie = (static_cast<float>(j) + 0.5f) * scale;
+            for (float v : {std::nextafter(tie, 0.0f), tie, std::nextafter(tie, 128.0f * scale)}) {
+                if (i % 32 == 0) {
+                    x[i] = 127.0f * scale;
+                    expected[i++] = 127;
+                }
+                const int sign = j % 2 ? -1 : 1;
+                x[i] = static_cast<float>(sign) * v;
+                expected[i++] = static_cast<int8_t>(sign * (j + (v >= tie)));
+            }
+        }
+        const auto q = quantize_activations_k32(x, blocks, 32);
+        CHECK(q.ok());
+        if (!q) return;
+        for (auto stored : q->sx) CHECK_EQ(stored, bits);
+        for (size_t t = 0; t < x.size(); ++t) {
+            if (q->q8[t] != expected[t]) {
+                CHECK_EQ(q->q8[t], expected[t]);
+                return;
+            }
+        }
+    }
+}
+
+TEST(on_chip_requantization_has_a_distinct_scale_and_cutoff) {
+    uint32_t values[32] = {f32_to_bits(1.0f), f32_to_bits(3.0f / 512.0f)};
+    uint16_t sx = 0;
+    int8_t q[32]{};
+    requant_k32_block(values, sx, q);
+    CHECK_EQ(sx, 0x2049u);
+    CHECK_EQ(q[0], 119);
+    CHECK_EQ(q[1], 0);  // Exponent gap of eight.
+}
+
+TEST(activation_codes_use_the_stored_scale) {
+    // 8.5 / (17 / 127) rounds to 64. The actual FP16 scale gives 63.
+    const float block[32] = {17.0f, 8.5f, -8.5f};
+    const auto q = quantize_activations_k32(block, 1, 32);
+    CHECK(q.ok());
+    if (q) {
+        CHECK_EQ(q->sx[0], 0x3049u);
+        CHECK_EQ(q->q8[0], 127);
+        CHECK_EQ(q->q8[1], 63);
+        CHECK_EQ(q->q8[2], -63);
     }
 }
 

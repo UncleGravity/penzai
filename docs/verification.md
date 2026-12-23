@@ -7,14 +7,13 @@ still produce a working software build.
 
 | Check | What it establishes |
 | --- | --- |
-| `test_packing` | Weight formats, scales and numerical helpers |
+| `test_packing` | Weight formats, device limits, tile depth, scales and numerical helpers |
 | `test_asic_wire` | Commands, tiling, CPU and RTL agreement when enabled, including a Rev 3 chained layer |
 | `test_asic_bridge_cosim` | AXI bridge connected to the simulated accelerator |
 | `test_fpga_engine_v9` | Resident engine host routines |
 
-The Lean review passed these four checks and 42 FPGA checks with sanitizers
-and the ggml plugin disabled. The physical ASIC transport still needs a bench
-test. The [deployment guide](deployment.md) lists the board prerequisites.
+The physical ASIC transport still needs a bench test. The
+[deployment guide](deployment.md) lists the board prerequisites.
 
 ## Development checks
 
@@ -41,5 +40,7 @@ ctest --test-dir build/dev -L rtl-formal -R math --output-on-failure
 ## Plugin
 
 `make test-plugin` builds the upstream ggml libraries, the Penzai backend and
-the plugin test in separate build directories. The development shell sets
+the plugin test in separate build directories. The test varies the input
+length while reusing weights and checks exact outputs after a view write,
+a copy between views and a buffer clear. The development shell sets
 `LLAMA_CPP_SRC` to the pinned stock `llama.cpp` source.

@@ -78,6 +78,7 @@ bool map_ggml_weight_type(ggml_type t, WeightFormat& out_fmt, uint32_t& out_k_al
 struct PenzaiBackendContext {
     PenzaiDeviceContext* dev_ctx = nullptr;
     std::unique_ptr<AsicClient> asic_client;
+    DeviceInfo asic_info{};
     uint32_t fpga_kv_pos = 0;
 };
 
@@ -130,26 +131,10 @@ enum ggml_status run_asic_mul_mat(PenzaiBackendContext& ctx, ggml_tensor* dst) {
         return GGML_STATUS_FAILED;
     }
 
-    std::shared_ptr<PackedProjection> proj;
-    {
-        std::lock_guard<std::mutex> lk(ctx.dev_ctx->pack_cache_mu);
-        auto it = ctx.dev_ctx->pack_cache.find(src0->data);
-        if (it != ctx.dev_ctx->pack_cache.end() && it->second->n_out == n_out &&
-            it->second->k_in == k_in && it->second->wformat == fmt) {
-            proj = it->second;
-        }
-    }
+    auto proj = packed_weights(src0, fmt, ctx.asic_info);
     if (!proj) {
-        const size_t raw_bytes = ggml_nbytes(src0);
-        const auto* raw_ptr = static_cast<const uint8_t*>(src0->data);
-        auto packed = repack_gguf_tensor(std::span<const uint8_t>(raw_ptr, raw_bytes), n_out, k_in, fmt);
-        if (!packed) {
-            std::fprintf(stderr, "penzai: repack_gguf_tensor failed: %s\n", packed.error().message.c_str());
-            return GGML_STATUS_FAILED;
-        }
-        proj = std::make_shared<PackedProjection>(std::move(*packed));
-        std::lock_guard<std::mutex> lk(ctx.dev_ctx->pack_cache_mu);
-        ctx.dev_ctx->pack_cache[src0->data] = proj;
+        std::fprintf(stderr, "penzai: packing failed: %s\n", proj.error().message.c_str());
+        return GGML_STATUS_FAILED;
     }
 
     const auto* act_ptr = static_cast<const float*>(src1->data);
@@ -161,7 +146,7 @@ enum ggml_status run_asic_mul_mat(PenzaiBackendContext& ctx, ggml_tensor* dst) {
 
     auto* dst_ptr = static_cast<float*>(dst->data);
     AsicTiler tiler(*ctx.asic_client, /*overlap_weights=*/false, /*collect_stats=*/false);
-    auto metrics = tiler.execute_projection(*proj, *qacts, std::span<float>(dst_ptr, static_cast<size_t>(m) * n_out));
+    auto metrics = tiler.execute_projection(**proj, *qacts, std::span<float>(dst_ptr, static_cast<size_t>(m) * n_out));
     if (!metrics) {
         std::fprintf(stderr, "penzai: execute_projection failed: %s\n", metrics.error().message.c_str());
         return GGML_STATUS_FAILED;
@@ -424,6 +409,12 @@ enum ggml_status run_fpga_cgraph(PenzaiBackendContext& ctx, ggml_cgraph* cgraph)
     return GGML_STATUS_SUCCESS;
 }
 
+// The scheduler checks the owners of preallocated weights and their views.
+bool metadata_only(ggml_op op) {
+    return op == GGML_OP_NONE || op == GGML_OP_VIEW || op == GGML_OP_RESHAPE ||
+           op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+}
+
 enum ggml_status penzai_backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     auto* ctx = static_cast<PenzaiBackendContext*>(backend->context);
     if (ctx == nullptr || ctx->dev_ctx == nullptr || cgraph == nullptr) {
@@ -437,7 +428,7 @@ enum ggml_status penzai_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
     const int n_nodes = ggml_graph_n_nodes(cgraph);
     for (int i = 0; i < n_nodes; ++i) {
         ggml_tensor* node = ggml_graph_node(cgraph, i);
-        if (node == nullptr || node->op == GGML_OP_NONE) continue;
+        if (node == nullptr || metadata_only(node->op)) continue;
         if (node->op == GGML_OP_MUL_MAT) {
             const enum ggml_status st = run_asic_mul_mat(*ctx, node);
             if (st != GGML_STATUS_SUCCESS) return st;
@@ -544,6 +535,13 @@ ggml_backend_t penzai_dev_init_backend(ggml_backend_dev_t dev, const char*) {
             delete bctx;
             return nullptr;
         }
+        const auto info = bctx->asic_client->info();
+        if (!info) {
+            std::fprintf(stderr, "penzai: ASIC INFO failed: %s\n", info.error().message.c_str());
+            delete bctx;
+            return nullptr;
+        }
+        bctx->asic_info = *info;
     }
 
     auto* backend = new (std::nothrow) ggml_backend{};
@@ -575,6 +573,7 @@ bool penzai_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         return true;
     }
 
+    if (metadata_only(op->op)) return true;
     if (op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32) return false;
     const ggml_tensor* src0 = op->src[0];
     const ggml_tensor* src1 = op->src[1];

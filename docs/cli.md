@@ -5,14 +5,18 @@ Both applications work without `llama.cpp`.
 
 ## Compare tile schedules
 
-The benchmark, audio example and ggml plugin wait for each tile to finish
-before sending the next weights. This keeps upload current separate from
-compute current. Both schedules alternate weight banks. Use `--overlap` to
-run the additional benchmark in simulation. Keep it off during board bring-up.
+The benchmark, audio example and ggml plugin can preload both weight banks.
+After launching a tile they wait for it to finish before uploading anything
+else. This keeps upload current separate from compute current. Use
+`--overlap` for an extra simulation run. Keep it off during board bring-up.
 
 ```sh
 ./build/quick/penzai_bench --backend asic-sim --format sherry --m 4 --n 128 --k 256 --overlap
 ```
+
+For single-K projections with multiple row batches, the default keeps two
+panels resident while overlap uses one bank for prefetch. The comparison
+then includes a change in data reuse as well as transfer timing.
 
 The generated projection spans multiple tiles. Compare the two `rtl_cycles`
 counts to see the effect of overlapping transfers. `cycles_saved` is the
@@ -23,7 +27,10 @@ stay at or below one.
 
 Use `--backend cpu-ref` to run in software. For this benchmark choose K as a
 multiple of 128 for `q1`, 64 for `q2`, or 32 for `sherry`, `q4` and `q8`.
-The benchmark generates its own inputs and weights.
+The benchmark generates its own inputs and weights. Both applications print
+the selected [tile depth](architecture.md#choosing-a-tile-depth) as `tile_k`.
+The benchmark reads hardware counters after each tile. The audio example
+and ggml plugin skip those extra transfers.
 
 ## Run a FastConformer feed-forward layer
 
@@ -41,7 +48,15 @@ speech recognition or intent accuracy.
 The optional directory supplies `linear1` and `linear2` weights. Each needs
 `.codes_int8.npy`, `.scale_fp16.npy` and `.bias_fp32.npy` appended to its name.
 Each projection uses Sherry when every quartet has exactly one zero and
-ordinary ternary Q2 otherwise.
+ordinary ternary Q2 otherwise. It shares each per-output scale across 64
+weights when the padded width allows. A final unpaired group of 32 keeps
+the Sherry projection on K32 scales.
+
+The example exits unsuccessfully if cosine similarity is at most 0.99. The
+built-in weights have only four distinct rows per matrix. They are sensitive
+to input rounding and fall below that threshold for some lengths, including
+76 frames. Compare the CPU and RTL backends on identical inputs when
+investigating a low score.
 
 ## Use the optional ggml plugin
 

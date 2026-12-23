@@ -27,7 +27,7 @@ uint16_t f32_to_f16_bits(float value) noexcept {
     if (unbiased > 15) {
         return static_cast<uint16_t>(sign | 0x7C00u);  // Overflow -> Inf
     }
-    if (unbiased < -24) {
+    if (unbiased < -25) {
         return sign;  // Underflow -> signed zero
     }
     if (unbiased < -14) {
@@ -605,14 +605,21 @@ Result<QuantizedActivations> quantize_activations_k32(
             const size_t base = static_cast<size_t>(row) * k + static_cast<size_t>(b) * 32u;
             float amax = 0.0f;
             for (uint32_t j = 0; j < 32u; ++j) {
-                amax = std::max(amax, std::fabs(x_mk[base + j]));
+                const float x = x_mk[base + j];
+                if (!std::isfinite(x)) {
+                    return make_error(ErrorCode::InvalidArgument, "Non-finite activation");
+                }
+                amax = std::max(amax, std::fabs(x));
             }
-            const float d = amax / 127.0f;
-            const uint16_t d16 = f32_to_f16_bits(d);
+            const uint16_t d16 = f32_to_f16_bits(amax / 127.0f);
+            if (d16 == 0) continue;  // Rounded to zero. Both output vectors are zero-initialized.
+            const float scale = f16_bits_to_f32(d16);
+            if (!std::isfinite(scale)) {
+                return make_error(ErrorCode::OutOfRange, "Activation scale exceeds FP16 range");
+            }
             out.sx[static_cast<size_t>(row) * blocks + b] = d16;
-            const float inv = (d > 0.0f) ? (1.0f / f16_bits_to_f32(d16)) : 0.0f;
             for (uint32_t j = 0; j < 32u; ++j) {
-                const long q = std::lround(x_mk[base + j] * inv);
+                const long q = std::lround(x_mk[base + j] / scale);
                 out.q8[base + j] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
             }
         }
@@ -621,6 +628,27 @@ Result<QuantizedActivations> quantize_activations_k32(
 }
 
 // ==================== Whole-Matrix Tile Repacking ====================
+
+uint16_t projection_tile_k(
+    const DeviceInfo& device, uint32_t n_out, uint32_t k_in,
+    WeightFormat wformat, ScaleGroup wscale_group) noexcept {
+    const bool ternary = wformat == WeightFormat::Q2_0 || wformat == WeightFormat::Sherry34;
+    if (!ternary || wscale_group != ScaleGroup::K64 ||
+        k_in <= 128u || (device.capabilities & kCapKExt256) == 0u) {
+        return 128u;
+    }
+
+    // Deeper slices shrink the row batch in Bank 2. Prefer the shallowest depth
+    // that cuts at least a third of the K slices. Narrow outputs only benefit
+    // reliably when one slice lets every batch reuse its weights.
+    const auto slices = [k_in](uint32_t depth) { return 1u + (k_in - 1u) / depth; };
+    for (const auto depth : std::array<uint16_t, 2>{192, 256}) {
+        if (depth > (device.max_dims >> 16u)) continue;
+        if (n_out < 64u && k_in > depth) continue;
+        if (3u * slices(depth) <= 2u * slices(128u)) return depth;
+    }
+    return 128u;
+}
 
 Result<PackedProjection> pack_dense_projection(
     std::span<const int8_t> weights_nk,
@@ -714,7 +742,8 @@ Result<PackedProjection> repack_gguf_tensor(
     std::span<const uint8_t> raw_gguf,
     uint32_t n_out,
     uint32_t k_in,
-    WeightFormat wformat) {
+    WeightFormat wformat,
+    const DeviceInfo& device) {
     if (wformat == WeightFormat::Sherry34) {
         return make_error(ErrorCode::Unsupported, "SHERRY34 uses pack_dense_projection (not raw GGUF)");
     }
@@ -776,7 +805,8 @@ Result<PackedProjection> repack_gguf_tensor(
             }
         }
     }
-    return pack_dense_projection(weights_nk, scales_ng, n_out, k_in, wformat, grp);
+    const auto depth = projection_tile_k(device, n_out, k_in, wformat, grp);
+    return pack_dense_projection(weights_nk, scales_ng, n_out, k_in, wformat, grp, depth);
 }
 
 }  // namespace penzai

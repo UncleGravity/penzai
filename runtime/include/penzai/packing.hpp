@@ -38,12 +38,12 @@ struct QuantizedActivations {
     uint32_t k);
 
 // Pre-packed whole linear projection matrix W[N_out, K_in] stored as ready-to-stream
-// Profile-2 Rev 2 tiles (zero repacking during inference!).
+// Profile-2 tiles. The same projection works for any input row count.
 struct PackedProjection {
     uint32_t n_out = 0;
     uint32_t k_in = 0;
     uint8_t tile_n = 64;   // 64 for Q1/Q2/Sherry/Q4; 32 for Q8_0 at K=128
-    uint16_t tile_k = 128; // 128 (or 64 for Q8_0 with N=64)
+    uint16_t tile_k = 128; // Maximum K per tile, aligned to the weight scale group.
     WeightFormat wformat = WeightFormat::Q2_0;
     ScaleGroup wscale_group = ScaleGroup::K64;
 
@@ -60,8 +60,13 @@ struct PackedProjection {
     std::vector<Tile> tiles;
 };
 
+// Choose once from the device and weight shape. M varies across calls to the same projection.
+[[nodiscard]] uint16_t projection_tile_k(
+    const DeviceInfo& device, uint32_t n_out, uint32_t k_in,
+    WeightFormat wformat, ScaleGroup wscale_group) noexcept;
+
 // Repack full dense W[N_out, K_in] + FP16 scales Sw[N_out, K_in / group] into Profile-2 tiles.
-// max_tile_k defaults to 128 (Rev 2 compatible); set to 192 or 256 for Profile-2 Rev 3 single-K tiles.
+// The low-level packer keeps the Rev 2 default. Pass projection_tile_k(...) to use device capabilities.
 [[nodiscard]] Result<PackedProjection> pack_dense_projection(
     std::span<const int8_t> weights_nk,   // [N_out * K_in], row-major by output channel
     std::span<const uint16_t> scales_ng,  // [N_out * groups_per_row] FP16 bits
@@ -71,7 +76,7 @@ struct PackedProjection {
     ScaleGroup wscale_group,
     uint16_t max_tile_k = 128u);
 
-// Direct zero-intermediate GGUF repacking from raw GGUF tensor bytes:
+// Repack raw GGUF tensor bytes. Omitting device information preserves the K128 limit.
 //   - Q1_0 (GGUF type: 128 weights = 2B FP16 + 16B bits = 18 B / 128)
 //   - Q2_0 (GGUF type 42: 64 weights = 2B FP16 + 16B 2-bit codes = 18 B / 64)
 //   - Q4_0 (GGUF type 2:  32 weights = 2B FP16 + 16B nibbles = 18 B / 32)
@@ -80,6 +85,7 @@ struct PackedProjection {
     std::span<const uint8_t> raw_gguf,
     uint32_t n_out,
     uint32_t k_in,
-    WeightFormat wformat);
+    WeightFormat wformat,
+    const DeviceInfo& device = {});
 
 }  // namespace penzai

@@ -387,7 +387,8 @@ int main(int argc, char** argv) {
         acts[i] = std::cos(static_cast<float>(i) * 0.041f);
     }
 
-    auto proj = pack_dense_projection(weights, scales, n, k, fmt, sg);
+    const auto depth = projection_tile_k(*info, n, k, fmt, sg);
+    auto proj = pack_dense_projection(weights, scales, n, k, fmt, sg, depth);
     auto qacts = quantize_activations_k32(acts, m, k);
     if (!proj || !qacts) {
         std::fprintf(stderr, "ERROR: packing/quantization failed\n");
@@ -408,8 +409,8 @@ int main(int argc, char** argv) {
     }
 
     const double seq_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    std::printf("Projection    fmt=%s  shape=(%u x %u x %u)  tiles=%zu\n",
-                format_name(fmt), m, n, k, proj->tiles.size());
+    std::printf("Projection    fmt=%s  shape=(%u x %u x %u)  tile_k=%u  tiles=%zu\n",
+                format_name(fmt), m, n, k, proj->tile_k, proj->tiles.size());
     std::printf("Sequential    wall=%.2f ms  rtl_cycles=%llu  eng_compute=%llu  eng_wait=%llu  sram_ops=%llu\n",
                 seq_ms, static_cast<unsigned long long>(cyc_seq),
                 static_cast<unsigned long long>(m_seq->engine_cycles_compute),

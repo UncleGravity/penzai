@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Standalone FastConformer SHERRY34 Audio Classifier FFN Runner (zero llama.cpp dependency).
+// Standalone FastConformer ternary Audio Classifier FFN Runner (zero llama.cpp dependency).
 // Links directly to libpenzai_runtime and runs on cpu-ref, asic-sim (Verilator RTL), or asic (KR260).
 #include <cmath>
 #include <cstdint>
@@ -55,10 +55,10 @@ bool read_npy_bytes(const std::string& path, std::vector<uint8_t>& out_payload) 
 struct FfnLayer {
     uint32_t d_model = 176;
     uint32_t d_ff = 704;
-    std::vector<int8_t> w1;     // [d_ff, d_model] SHERRY34 {-1, 0, +1}
+    std::vector<int8_t> w1;     // [d_ff, d_model] ternary {-1, 0, +1}
     std::vector<uint16_t> s1;   // [d_ff] FP16 per-row scale
     std::vector<float> b1;      // [d_ff]
-    std::vector<int8_t> w2;     // [d_model, d_ff] SHERRY34 {-1, 0, +1}
+    std::vector<int8_t> w2;     // [d_model, d_ff] ternary {-1, 0, +1}
     std::vector<uint16_t> s2;   // [d_model] FP16 per-row scale
     std::vector<float> b2;      // [d_model]
 };
@@ -73,6 +73,7 @@ bool load_layer_from_dir(const std::string& dir, FfnLayer& layer) {
         !read_npy_bytes(dir + "/linear2.bias_fp32.npy", b2_raw)) {
         return false;
     }
+    if (b1_raw.size() % sizeof(float) != 0 || b2_raw.size() % sizeof(float) != 0) return false;
     layer.d_ff = static_cast<uint32_t>(b1_raw.size() / sizeof(float));
     layer.d_model = static_cast<uint32_t>(b2_raw.size() / sizeof(float));
     if (w1_raw.size() != static_cast<size_t>(layer.d_ff) * layer.d_model ||
@@ -125,7 +126,7 @@ FfnLayer make_synthetic_fastconformer_layer() {
 }
 
 // Auto-detects strict 3:4 SHERRY34 vs general ternary Q2_0 ({-1, 0, +1}),
-// padding K to a multiple of 32 (or 64 for Q2_0) with zero-activation tail columns.
+// padding only the tail columns with zero activations.
 bool is_strict_sherry34(std::span<const int8_t> w_nk, uint32_t n_out, uint32_t k_in) {
     if ((k_in % 4u) != 0u) return false;
     for (uint32_t r = 0; r < n_out; ++r) {
@@ -147,13 +148,15 @@ Result<PackedProjection> pack_ternary_linear(
     std::span<const uint16_t> s_n,
     uint32_t n_out,
     uint32_t k_in,
-    WeightFormat& chosen_fmt) {
+    const DeviceInfo& device) {
     const bool sherry = is_strict_sherry34(w_nk, n_out, k_in);
-    chosen_fmt = sherry ? WeightFormat::Sherry34 : WeightFormat::Q2_0;
-    const ScaleGroup sg = sherry ? ScaleGroup::K32 : ScaleGroup::K64;
-    const uint32_t k_align = sherry ? 32u : 64u;
-    const uint32_t k_pad = (k_in + k_align - 1u) & ~(k_align - 1u);
-    const uint32_t groups_per_row = k_pad / k_align;
+    const auto chosen_fmt = sherry ? WeightFormat::Sherry34 : WeightFormat::Q2_0;
+    const uint32_t align = sherry ? 32u : 64u;
+    const uint32_t k_pad = (k_in + align - 1u) & ~(align - 1u);
+    // Each output has one scale. Share it across two K32 blocks when possible.
+    const bool paired = k_pad % 64u == 0;
+    const ScaleGroup sg = paired ? ScaleGroup::K64 : ScaleGroup::K32;
+    const uint32_t groups_per_row = k_pad / (paired ? 64u : 32u);
 
     std::vector<int8_t> w_pad(static_cast<size_t>(n_out) * k_pad, 0);
     std::vector<uint16_t> s_pad(static_cast<size_t>(n_out) * groups_per_row, 0);
@@ -169,7 +172,8 @@ Result<PackedProjection> pack_ternary_linear(
             }
         }
     }
-    return pack_dense_projection(w_pad, s_pad, n_out, k_pad, chosen_fmt, sg);
+    const auto depth = projection_tile_k(device, n_out, k_pad, chosen_fmt, sg);
+    return pack_dense_projection(w_pad, s_pad, n_out, k_pad, chosen_fmt, sg, depth);
 }
 
 std::vector<float> pad_activations_k(std::span<const float> x_mk, uint32_t m, uint32_t k_in, uint32_t k_pad) {
@@ -250,10 +254,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    WeightFormat fmt1 = WeightFormat::Sherry34;
-    WeightFormat fmt2 = WeightFormat::Sherry34;
-    auto p1 = pack_ternary_linear(layer.w1, layer.s1, layer.d_ff, layer.d_model, fmt1);
-    auto p2 = pack_ternary_linear(layer.w2, layer.s2, layer.d_model, layer.d_ff, fmt2);
+    const auto info = client.info();
+    if (!info) {
+        std::fprintf(stderr, "ERROR: INFO failed: %s\n", info.error().message.c_str());
+        return 1;
+    }
+
+    auto p1 = pack_ternary_linear(layer.w1, layer.s1, layer.d_ff, layer.d_model, *info);
+    auto p2 = pack_ternary_linear(layer.w2, layer.s2, layer.d_model, layer.d_ff, *info);
     if (!p1 || !p2) {
         std::fprintf(stderr, "ERROR: ternary weight packing failed: %s\n",
                      (!p1 ? p1.error().message : p2.error().message).c_str());
@@ -267,6 +275,7 @@ int main(int argc, char** argv) {
     }
 
     // 1. Hardware execution: linear1 -> bias + SiLU -> linear2 + bias.
+    AsicTiler tiler(client, /*overlap_weights=*/false, /*collect_stats=*/false);
     const uint64_t cyc0 = client.transport().total_cycles();
     const auto x1_pad = pad_activations_k(x_in, frames, layer.d_model, p1->k_in);
     auto qx1 = quantize_activations_k32(x1_pad, frames, p1->k_in);
@@ -275,7 +284,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::vector<float> h1(static_cast<size_t>(frames) * layer.d_ff, 0.0f);
-    auto m1 = AsicTiler(client).execute_projection(*p1, *qx1, h1);
+    auto m1 = tiler.execute_projection(*p1, *qx1, h1);
     if (!m1) {
         std::fprintf(stderr, "ERROR: linear1 failed: %s\n", m1.error().message.c_str());
         return 1;
@@ -293,7 +302,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::vector<float> y_hw(static_cast<size_t>(frames) * layer.d_model, 0.0f);
-    auto m2 = AsicTiler(client).execute_projection(*p2, *qx2, y_hw);
+    auto m2 = tiler.execute_projection(*p2, *qx2, y_hw);
     if (!m2) {
         std::fprintf(stderr, "ERROR: linear2 failed: %s\n", m2.error().message.c_str());
         return 1;
@@ -338,14 +347,22 @@ int main(int argc, char** argv) {
     }
     const double cosine = dot / (std::sqrt(hw_sq * gold_sq) + 1e-12);
 
-    std::printf("FastConformer SHERRY34 FFN  backend=%s  source=%s  frames=%u  (%u->%u->%u)\n",
+    std::printf("FastConformer FFN  backend=%s  source=%s  frames=%u  (%u->%u->%u)\n",
                 backend.c_str(), layer_dir.empty() ? "synthetic" : layer_dir.c_str(),
                 frames, layer.d_model, layer.d_ff, layer.d_model);
+    std::printf("  weights=%s/%s  tile_k=%u/%u\n",
+                p1->wformat == WeightFormat::Sherry34 ? "SHERRY34" : "Q2_0",
+                p2->wformat == WeightFormat::Sherry34 ? "SHERRY34" : "Q2_0",
+                p1->tile_k, p2->tile_k);
     std::printf("  cosine=%.6f  rtl_cycles=%llu  tiles=%llu  max_active_banks=%u\n",
                 cosine,
                 static_cast<unsigned long long>(total_rtl_cycles),
                 static_cast<unsigned long long>(m1->tiles_executed + m2->tiles_executed),
                 client.transport().max_active_banks());
 
-    return (cosine > 0.99 && client.transport().max_active_banks() <= 1) ? 0 : 1;
+    if (!(cosine > 0.99)) {
+        std::fprintf(stderr, "Layer cosine did not exceed 0.99 against the floating-point reference.\n");
+        return 1;
+    }
+    return client.transport().max_active_banks() <= 1 ? 0 : 1;
 }

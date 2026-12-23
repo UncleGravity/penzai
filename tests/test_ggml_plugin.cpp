@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Loads libggml-penzai via ggml_backend_load() against stock upstream llama.cpp v1.1.0
 // and executes GGML_OP_MUL_MAT graphs across Q1_0, Q2_0, Q4_0, and Q8_0 on live Verilator RTL!
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 #include "ggml-backend.h"
@@ -161,6 +163,65 @@ void run_mul_mat_case(ggml_backend_dev_t dev, ggml_backend_t backend, ggml_type 
     ggml_free(ctx);
 }
 
+// Keep one weight buffer alive while graphs of different lengths come and go.
+// Signed constant inputs and unit scales give exact sums across every K slice.
+void check_weight_reuse(ggml_backend_t backend, uint32_t k, std::initializer_list<uint32_t> lengths) {
+    constexpr uint32_t n = 65;
+    auto* model = ggml_init({1u << 20, nullptr, true});
+    auto* w = ggml_new_tensor_2d(model, GGML_TYPE_Q2_0, k, n);
+    auto* first = ggml_view_1d(model, w, k, 0);
+    auto* second = ggml_view_1d(model, w, k, ggml_row_size(w->type, k));
+    auto* weights = ggml_backend_alloc_ctx_tensors(model, backend);
+    ggml_backend_buffer_set_usage(weights, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::vector<uint8_t> raw(ggml_nbytes(w), 0xaa);  // All +1 with unit FP16 scales.
+    for (size_t i = 0; i < raw.size(); i += 18) {
+        raw[i] = 0;
+        raw[i + 1] = 0x3c;
+    }
+    ggml_backend_tensor_set(w, raw.data(), 0, raw.size());
+
+    std::vector<float> sums(n, static_cast<float>(k));
+    const auto run = [&](uint32_t m) {
+        auto* ctx = ggml_init({2u << 20, nullptr, true});
+        auto* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        auto* y = ggml_mul_mat(ctx, w, x);
+        auto* buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        std::vector<float> in(m * k);
+        for (uint32_t r = 0; r < m; ++r) {
+            std::fill_n(in.data() + r * k, k, r % 2 ? 127.0f : -127.0f);
+        }
+        ggml_backend_tensor_set(x, in.data(), 0, ggml_nbytes(x));
+        auto* graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        CHECK(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        std::vector<float> out(m * n);
+        ggml_backend_tensor_get(y, out.data(), 0, ggml_nbytes(y));
+        for (uint32_t r = 0; r < m; ++r) {
+            for (uint32_t c = 0; c < n; ++c) {
+                CHECK_EQ(out[r * n + c], sums[c] * in[r * k]);
+            }
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    };
+    for (const auto m : lengths) run(m);
+    ggml_backend_tensor_memset(second, 0, 0, ggml_nbytes(second));
+    sums[1] = 0;
+    run(1);
+    // Non-host sources must go through the destination's invalidation hook.
+    CHECK(!ggml_backend_buffer_is_host(weights));
+    CHECK(ggml_backend_supports_op(backend, w));
+    CHECK(ggml_backend_supports_op(backend, second));
+    ggml_backend_tensor_copy(first, second);
+    sums[1] = sums[0];
+    run(1);
+    ggml_backend_buffer_clear(weights, 0);
+    std::fill(sums.begin(), sums.end(), 0.0f);
+    run(1);
+    ggml_backend_buffer_free(weights);
+    ggml_free(model);
+}
+
 TEST(dlopen_and_mul_mat_all_formats) {
     ggml_backend_reg_t reg = ggml_backend_load(PENZAI_PLUGIN_PATH);
     CHECK(reg != nullptr);
@@ -182,6 +243,8 @@ TEST(dlopen_and_mul_mat_all_formats) {
         run_mul_mat_case(dev, backend, GGML_TYPE_Q2_0, 2, 32, 128, "Q2_0");
         run_mul_mat_case(dev, backend, GGML_TYPE_Q4_0, 2, 32, 128, "Q4_0");
         run_mul_mat_case(dev, backend, GGML_TYPE_Q8_0, 2, 32, 128, "Q8_0");
+        check_weight_reuse(backend, 704, {1, 8, 16, 1});
+        check_weight_reuse(backend, 2048, {16, 8, 1, 16});
         ggml_backend_free(backend);
     }
 }

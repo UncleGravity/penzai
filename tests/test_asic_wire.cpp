@@ -131,7 +131,7 @@ private:
     uint8_t payload_ = kOpInfo;
 };
 
-TEST(default_schedule_waits_before_writing_the_alternate_bank) {
+TEST(default_schedule_never_overlaps_uploads_with_compute) {
     constexpr uint32_t n = 32, k = 256;
     const auto w = make_synthetic_weights(n, k, WeightFormat::Q8_0, ScaleGroup::K32);
     // One row accumulates two K128 tiles. Nine rows split each K256 tile into 8+1.
@@ -149,11 +149,89 @@ TEST(default_schedule_waits_before_writing_the_alternate_bank) {
         CHECK(client.reset().ok());
         std::vector<float> seq(m * n), overlap(m * n);
         CHECK(AsicTiler(client).execute_projection(*proj, *acts, seq).ok());
-        CHECK_EQ(events, (m == 1u ? "0AW1BW" : "0AWAW1BWBW"));
+        CHECK_EQ(events, (m == 1u ? "0AW1BW" : "01BWAWAWBW"));
         events.clear();
         CHECK(AsicTiler(client, true).execute_projection(*proj, *acts, overlap).ok());
         CHECK_EQ(events, (m == 1u ? "0A1WBW" : "0AWA1WBWBW"));
         CHECK(seq == overlap);
+    }
+}
+
+TEST(tiler_reuses_only_matching_scale_bytes) {
+    // Two 64-column panels with K128 + K64 each. The short second upload
+    // changes its last scale. The third tile matches that prefix but needs
+    // a different tail. Only the fourth can reuse the previous scale bytes.
+    constexpr uint32_t n = 128, k = 192;
+    constexpr uint16_t one = 0x3c00, two = 0x4000, three = 0x4200;
+    std::vector<uint16_t> sw(n * 3u, one);
+    sw[63u * 3u + 2u] = two;
+    sw[127u * 3u] = sw[127u * 3u + 2u] = two;
+    sw[127u * 3u + 1u] = three;
+    const auto proj = pack_dense_projection(std::vector<int8_t>(n * k, 1), sw, n, k,
+                                            WeightFormat::Q2_0, ScaleGroup::K64, 128);
+    CHECK(proj.ok());
+    if (!proj) return;
+    const QuantizedActivations acts{1, k, std::vector<int8_t>(k, 1), std::vector<uint16_t>(k / 32u, one)};
+    AsicClient client(make_cpu_ref_transport());
+    CHECK(client.reset().ok());
+    ProjectionMetrics metrics{};
+    const auto y = run_projection_on(client, *proj, acts, false, &metrics);
+    for (uint32_t j = 0; j < n; ++j) {
+        CHECK_EQ(y[j], j == 63u ? 256.0f : j == 127u ? 448.0f : 192.0f);
+    }
+    // All weights and both input panels, one Sx write, and three Sw writes.
+    CHECK_EQ(metrics.bytes_written, n * k / 4u + 2u * k + 8u + 256u + 128u + 256u);
+}
+
+// Compare schedules with identical quantized operands. Each case crosses
+// the row capacity of its deeper tile, and K704 also has a partial last slice.
+TEST(q2_extended_tiles_preserve_k128_output_bits) {
+    AsicClient ref(make_cpu_ref_transport());
+    CHECK(ref.reset().ok());
+#if defined(PENZAI_WITH_VERILATOR)
+    auto transport = make_verilator_asic_transport();
+    CHECK(transport.ok());
+    if (!transport) return;
+    AsicClient target(std::move(*transport));
+    CHECK(target.reset().ok());
+#else
+    auto& target = ref;
+#endif
+    const auto info = target.info();
+    CHECK(info.ok());
+    if (!info) return;
+    constexpr auto fmt = WeightFormat::Q2_0;
+    constexpr auto sg = ScaleGroup::K64;
+    struct Case {
+        uint32_t m, n, k, depth;
+    };
+    for (const auto& [m, n, k, expected_depth] :
+         {Case{11, 65, 512, 256}, Case{11, 65, 704, 192}, Case{21, 257, 192, 192}}) {
+        const auto w = make_synthetic_weights(n, k, fmt, sg);
+        const auto depth = projection_tile_k(*info, n, k, fmt, sg);
+        CHECK_EQ(depth, expected_depth);
+        const auto baseline = pack_dense_projection(w.q, w.sw, n, k, fmt, sg, 128u);
+        const auto selected = pack_dense_projection(w.q, w.sw, n, k, fmt, sg, depth);
+        std::vector<float> x(m * k);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::cos(static_cast<float>(i) * 0.11f - 0.2f);
+        const auto acts = quantize_activations_k32(x, m, k);
+        CHECK(baseline && selected && acts);
+        if (!baseline || !selected || !acts) continue;
+        const auto expected = run_projection_on(ref, *baseline, *acts, false, nullptr);
+        ProjectionMetrics metrics{};
+        const auto actual = run_projection_on(target, *selected, *acts, false, &metrics);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            CHECK_EQ(f32_to_bits(actual[i]), f32_to_bits(expected[i]));
+        }
+        if (k == 192) {
+            // Five panels and 10+10+1 rows. The turns reuse one short and one
+            // full batch. Each pair writes Sw four times, the last panel once.
+            size_t bytes = (3u * m - 1u - 10u) * (k + k / 16u);
+            for (const auto& t : selected->tiles) bytes += t.w_bytes.size();
+            bytes += 8u * selected->tiles.front().sw_bytes.size() + selected->tiles.back().sw_bytes.size();
+            CHECK_EQ(metrics.bytes_written, bytes);
+            CHECK_EQ(metrics.tiles_executed, 15u);
+        }
     }
 }
 

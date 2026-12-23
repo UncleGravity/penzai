@@ -44,10 +44,6 @@ struct PenzaiDeviceContext {
     std::mutex tensor_mu;
     std::unordered_map<std::string, RecordedTensor> model_tensors;
 
-    // Cache of pre-packed Profile-2 Rev 2 weight projections keyed by tensor data pointer.
-    std::mutex pack_cache_mu;
-    std::unordered_map<const void*, std::shared_ptr<PackedProjection>> pack_cache;
-
     void record_tensor(const ggml_tensor* tensor) {
         if (tensor == nullptr || tensor->data == nullptr) return;
         const char* nm = ggml_get_name(tensor);
@@ -61,12 +57,11 @@ struct PenzaiDeviceContext {
             tensor->ne[1],
         };
     }
-
-    void invalidate_packed(const void* data_ptr) {
-        std::lock_guard<std::mutex> lk(pack_cache_mu);
-        pack_cache.erase(data_ptr);
-    }
 };
+
+// Weight packing depends on the device and matrix, never on the activation batch.
+[[nodiscard]] Result<std::shared_ptr<const PackedProjection>> packed_weights(
+    const ggml_tensor* tensor, WeightFormat fmt, const DeviceInfo& info);
 
 // Returns the singleton Penzai buffer type bound to the given device.
 ggml_backend_buffer_type_t get_penzai_buffer_type(ggml_backend_dev_t dev);
