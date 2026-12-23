@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone FastConformer ternary Audio Classifier FFN Runner (zero llama.cpp dependency).
 // Links directly to libpenzai_runtime and runs on cpu-ref, asic-sim (Verilator RTL), or asic (KR260).
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -176,14 +178,6 @@ Result<PackedProjection> pack_ternary_linear(
     return pack_dense_projection(w_pad, s_pad, n_out, k_pad, chosen_fmt, sg, depth);
 }
 
-std::vector<float> pad_activations_k(std::span<const float> x_mk, uint32_t m, uint32_t k_in, uint32_t k_pad) {
-    std::vector<float> out(static_cast<size_t>(m) * k_pad, 0.0f);
-    for (uint32_t row = 0; row < m; ++row) {
-        std::memcpy(&out[row * k_pad], &x_mk[row * k_in], k_in * sizeof(float));
-    }
-    return out;
-}
-
 float silu(float x) noexcept {
     return x / (1.0f + std::exp(-x));
 }
@@ -276,43 +270,50 @@ int main(int argc, char** argv) {
 
     // 1. Hardware execution: linear1 -> bias + SiLU -> linear2 + bias.
     AsicTiler tiler(client, /*overlap_weights=*/false, /*collect_stats=*/false);
+    const auto start = std::chrono::steady_clock::now();
     const uint64_t cyc0 = client.transport().total_cycles();
-    const auto x1_pad = pad_activations_k(x_in, frames, layer.d_model, p1->k_in);
-    auto qx1 = quantize_activations_k32(x1_pad, frames, p1->k_in);
-    if (!qx1) {
-        std::fprintf(stderr, "ERROR: quantize x1 failed\n");
-        return 1;
-    }
-    std::vector<float> h1(static_cast<size_t>(frames) * layer.d_ff, 0.0f);
-    auto m1 = tiler.execute_projection(*p1, *qx1, h1);
+    // The tiler completes its reads before returning. Quantize the entire
+    // hidden tensor before letting the second projection overwrite it.
+    const size_t max_codes = static_cast<size_t>(frames) * std::max(p1->k_in, p2->k_in);
+    QuantizedActivations acts;
+    acts.q8.reserve(max_codes);
+    acts.sx.reserve(max_codes / 32u);
+    std::vector<float> y_hw;
+    y_hw.reserve(static_cast<size_t>(frames) * std::max(layer.d_ff, layer.d_model));
+
+    auto linear = [&](std::span<const float> input, uint32_t width,
+                      const PackedProjection& weights) -> Result<ProjectionMetrics> {
+        PENZAI_TRY_VOID(quantize_activations_k32_into(input, frames, width, weights.k_in, acts));
+        y_hw.resize(static_cast<size_t>(frames) * weights.n_out);
+        return tiler.execute_projection(weights, acts, y_hw);
+    };
+    const auto m1 = linear(x_in, layer.d_model, *p1);
     if (!m1) {
         std::fprintf(stderr, "ERROR: linear1 failed: %s\n", m1.error().message.c_str());
         return 1;
     }
     for (uint32_t f = 0; f < frames; ++f) {
         for (uint32_t c = 0; c < layer.d_ff; ++c) {
-            h1[f * layer.d_ff + c] = silu(h1[f * layer.d_ff + c] + layer.b1[c]);
+            const size_t i = static_cast<size_t>(f) * layer.d_ff + c;
+            y_hw[i] = silu(y_hw[i] + layer.b1[c]);
         }
     }
 
-    const auto x2_pad = pad_activations_k(h1, frames, layer.d_ff, p2->k_in);
-    auto qx2 = quantize_activations_k32(x2_pad, frames, p2->k_in);
-    if (!qx2) {
-        std::fprintf(stderr, "ERROR: quantize x2 failed\n");
-        return 1;
-    }
-    std::vector<float> y_hw(static_cast<size_t>(frames) * layer.d_model, 0.0f);
-    auto m2 = tiler.execute_projection(*p2, *qx2, y_hw);
+    const auto m2 = linear(y_hw, layer.d_ff, *p2);
     if (!m2) {
         std::fprintf(stderr, "ERROR: linear2 failed: %s\n", m2.error().message.c_str());
         return 1;
     }
     for (uint32_t f = 0; f < frames; ++f) {
         for (uint32_t c = 0; c < layer.d_model; ++c) {
-            y_hw[f * layer.d_model + c] += layer.b2[c];
+            y_hw[static_cast<size_t>(f) * layer.d_model + c] += layer.b2[c];
         }
     }
     const uint64_t total_rtl_cycles = client.transport().total_cycles() - cyc0;
+
+    const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const size_t workspace_bytes = acts.q8.capacity() * sizeof(int8_t) + acts.sx.capacity() * sizeof(uint16_t) +
+                                   y_hw.capacity() * sizeof(float);
 
     // 2. FP32 golden reference for end-to-end cosine accuracy verification.
     std::vector<float> h1_gold(static_cast<size_t>(frames) * layer.d_ff, 0.0f);
@@ -327,7 +328,6 @@ int main(int argc, char** argv) {
             h1_gold[f * layer.d_ff + r] = silu(static_cast<float>(acc) + layer.b1[r]);
         }
     }
-    std::vector<float> y_gold(static_cast<size_t>(frames) * layer.d_model, 0.0f);
     double dot = 0.0, hw_sq = 0.0, gold_sq = 0.0;
     for (uint32_t f = 0; f < frames; ++f) {
         for (uint32_t r = 0; r < layer.d_model; ++r) {
@@ -339,7 +339,6 @@ int main(int argc, char** argv) {
             }
             const float g = static_cast<float>(acc) + layer.b2[r];
             const float h = y_hw[f * layer.d_model + r];
-            y_gold[f * layer.d_model + r] = g;
             dot += static_cast<double>(h) * static_cast<double>(g);
             hw_sq += static_cast<double>(h) * static_cast<double>(h);
             gold_sq += static_cast<double>(g) * static_cast<double>(g);
@@ -354,6 +353,7 @@ int main(int argc, char** argv) {
                 p1->wformat == WeightFormat::Sherry34 ? "SHERRY34" : "Q2_0",
                 p2->wformat == WeightFormat::Sherry34 ? "SHERRY34" : "Q2_0",
                 p1->tile_k, p2->tile_k);
+    std::printf("  workspace_bytes=%zu  wall=%.3f ms\n", workspace_bytes, wall_ms);
     std::printf("  cosine=%.6f  rtl_cycles=%llu  tiles=%llu  max_active_banks=%u\n",
                 cosine,
                 static_cast<unsigned long long>(total_rtl_cycles),

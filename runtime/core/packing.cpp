@@ -586,45 +586,54 @@ Result<QuantizedActivations> quantize_activations_k32(
     std::span<const float> x_mk,
     uint32_t m,
     uint32_t k) {
-    if (m == 0 || k == 0 || (k % 32u) != 0u) {
-        return make_error(ErrorCode::InvalidArgument, "Activations require M >= 1 and K multiple of 32");
+    QuantizedActivations out;
+    PENZAI_TRY_VOID(quantize_activations_k32_into(x_mk, m, k, k, out));
+    return out;
+}
+
+Status quantize_activations_k32_into(
+    std::span<const float> x, uint32_t m, uint32_t width, uint32_t padded_k,
+    QuantizedActivations& out) {
+    if (m == 0 || width == 0 || padded_k < width || padded_k % 32u != 0u) {
+        return make_error(ErrorCode::InvalidArgument, "Invalid activation dimensions or K32 padding");
     }
-    if (x_mk.size() != static_cast<size_t>(m) * static_cast<size_t>(k)) {
+    if (x.size() != static_cast<size_t>(m) * width) {
         return make_error(ErrorCode::InvalidArgument, "x_mk span size mismatch");
     }
 
-    QuantizedActivations out;
+    // Clear reused bytes too. Zero-scale blocks and padded tails skip writes.
+    const size_t count = static_cast<size_t>(m) * padded_k;
+    out.q8.assign(count, 0);
+    out.sx.assign(count / 32u, 0);
     out.m = m;
-    out.k = k;
-    out.q8.resize(static_cast<size_t>(m) * static_cast<size_t>(k));
-    out.sx.resize(static_cast<size_t>(m) * static_cast<size_t>(k / 32u));
-
-    const uint32_t blocks = k / 32u;
+    out.k = padded_k;
     for (uint32_t row = 0; row < m; ++row) {
-        for (uint32_t b = 0; b < blocks; ++b) {
-            const size_t base = static_cast<size_t>(row) * k + static_cast<size_t>(b) * 32u;
+        const size_t src = static_cast<size_t>(row) * width;
+        const size_t dst = static_cast<size_t>(row) * padded_k;
+        for (uint32_t col = 0; col < width; col += 32u) {
+            const uint32_t len = std::min(32u, width - col);
             float amax = 0.0f;
-            for (uint32_t j = 0; j < 32u; ++j) {
-                const float x = x_mk[base + j];
-                if (!std::isfinite(x)) {
+            for (uint32_t j = 0; j < len; ++j) {
+                const float v = x[src + col + j];
+                if (!std::isfinite(v)) {
                     return make_error(ErrorCode::InvalidArgument, "Non-finite activation");
                 }
-                amax = std::max(amax, std::fabs(x));
+                amax = std::max(amax, std::fabs(v));
             }
             const uint16_t d16 = f32_to_f16_bits(amax / 127.0f);
-            if (d16 == 0) continue;  // Rounded to zero. Both output vectors are zero-initialized.
+            if (d16 == 0) continue;
             const float scale = f16_bits_to_f32(d16);
             if (!std::isfinite(scale)) {
                 return make_error(ErrorCode::OutOfRange, "Activation scale exceeds FP16 range");
             }
-            out.sx[static_cast<size_t>(row) * blocks + b] = d16;
-            for (uint32_t j = 0; j < 32u; ++j) {
-                const long q = std::lround(x_mk[base + j] / scale);
-                out.q8[base + j] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
+            out.sx[(dst + col) / 32u] = d16;
+            for (uint32_t j = 0; j < len; ++j) {
+                const long q = std::lround(x[src + col + j] / scale);
+                out.q8[dst + col + j] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
             }
         }
     }
-    return out;
+    return Ok{};
 }
 
 // ==================== Whole-Matrix Tile Repacking ====================

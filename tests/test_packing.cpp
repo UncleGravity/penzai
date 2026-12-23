@@ -202,6 +202,36 @@ TEST(gguf_zero_intermediate_repack) {
     }
 }
 
+TEST(reuse_k32_scratch_across_projections) {
+    QuantizedActivations q;
+    std::vector<float> dense(2 * 704, 1.0f);
+    CHECK(quantize_activations_k32_into(dense, 2, 704, 704, q));
+    const auto* codes = q.q8.data();
+    const auto* scales = q.sx.data();
+
+    // Reuse a dirty allocation for a partial K32, an underflowed scale,
+    // a silent second row and a complete padding block.
+    std::vector<float> rows(2 * 35);
+    rows[0] = 127.0f * 0x1p-25f;
+    rows[34] = -127.0f;
+    CHECK(quantize_activations_k32_into(rows, 2, 35, 96, q));
+    CHECK(q.q8.data() == codes && q.sx.data() == scales);
+    CHECK(q.m == 2 && q.k == 96);
+    std::vector<int8_t> expected(2 * 96);
+    expected[34] = -127;
+    CHECK(q.q8 == expected);
+    CHECK(q.sx == std::vector<uint16_t>({0, 0x3c00, 0, 0, 0, 0}));
+
+    CHECK(!quantize_activations_k32_into(rows, 2, 35, 32, q));
+    CHECK(!quantize_activations_k32_into(rows, 2, 35, 63, q));
+    CHECK(!quantize_activations_k32_into(rows, 1, 35, 64, q));
+    rows[69] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!quantize_activations_k32_into(rows, 2, 35, 64, q));
+    CHECK(quantize_activations_k32_into(dense, 2, 704, 704, q));
+    CHECK(q.q8.data() == codes && q.sx.data() == scales);
+    CHECK(q.q8 == std::vector<int8_t>(dense.size(), 127));
+}
+
 TEST(activation_scale_underflow) {
     // Exactly halfway rounds to zero. Just above rounds to the smallest subnormal.
     constexpr float half = 0x1p-25f;

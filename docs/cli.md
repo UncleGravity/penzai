@@ -45,6 +45,16 @@ SiLU and quantizes the intermediate result. The cosine score compares the
 output with a floating-point reference for this layer. It does not measure
 speech recognition or intent accuracy.
 
+The two projections share three buffers for INT8 codes, FP16 scales and FP32
+results. The second projection can overwrite the hidden values once the host
+has quantized them. The quantizer pads each row directly in the code buffer.
+
+`workspace_bytes` counts the reserved capacity of those three buffers, including
+the result. It excludes input features, weights, tiler and transport storage,
+and reference checks. `wall` measures the two projections and host processing
+after weight packing. On the simulator it includes the time spent running
+Verilator. Use `rtl_cycles` for the simulated device time.
+
 The optional directory supplies `linear1` and `linear2` weights. Each needs
 `.codes_int8.npy`, `.scale_fp16.npy` and `.bias_fp32.npy` appended to its name.
 Each projection uses Sherry when every quartet has exactly one zero and

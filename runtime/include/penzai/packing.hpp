@@ -37,6 +37,12 @@ struct QuantizedActivations {
     uint32_t m,
     uint32_t k);
 
+// Reuse caller-owned storage. Each row has width real values followed by
+// implicit zeros through padded_k. On failure the result must be discarded.
+[[nodiscard]] Status quantize_activations_k32_into(
+    std::span<const float> x, uint32_t m, uint32_t width, uint32_t padded_k,
+    QuantizedActivations& out);
+
 // Pre-packed whole linear projection matrix W[N_out, K_in] stored as ready-to-stream
 // Profile-2 tiles. The same projection works for any input row count.
 struct PackedProjection {

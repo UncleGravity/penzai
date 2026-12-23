@@ -190,6 +190,11 @@ endif()
 if(PENZAI_BUILD_TESTS)
     enable_testing()
 
+    if(TARGET audio_ffn)
+        add_test(NAME audio_ffn_reuse COMMAND audio_ffn --backend cpu-ref --frames 4)
+        set_tests_properties(audio_ffn_reuse PROPERTIES LABELS "cpp")
+    endif()
+
     add_executable(test_packing tests/test_packing.cpp)
     target_link_libraries(test_packing PRIVATE penzai_runtime penzai_warnings)
     add_test(NAME test_packing COMMAND test_packing)
