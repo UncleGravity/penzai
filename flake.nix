@@ -77,6 +77,7 @@
                })
                else pkgs.verilator)
               pkgs.python3 pkgs.yosys pkgs.sby pkgs.boolector
+              pkgs.python3Packages.click # yosys-witness decodes failed proofs
               pkgs.openssh pkgs.rsync pkgs.zig
             ];
           });

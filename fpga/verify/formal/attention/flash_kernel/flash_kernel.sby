@@ -14,7 +14,8 @@ pipeline_prove
 [options]
 prove: mode prove
 prove: depth 120
-prove: aigsmt boolector
+# Replay counterexamples on the original hierarchy to retain assertion locations.
+prove: vcd_sim on
 completion: mode bmc
 completion: depth 272
 completion: aigsmt boolector
