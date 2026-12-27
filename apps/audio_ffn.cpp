@@ -10,11 +10,12 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "penzai/device.hpp"
+#include "benchmark.hpp"
 #include "penzai/packing.hpp"
 #include "penzai/types.hpp"
 
@@ -25,12 +26,15 @@ namespace {
 void print_usage(const char* argv0) {
     std::fprintf(stderr,
                  "Usage: %s [--backend cpu-ref|asic-sim|asic] [--mmio 0xA0010000] "
-                 "[--frames 4] [--layer-dir <dir-with-npy-files>]\n",
+                 "[--repeat 1] [--warmup 0] [--json] [--frames 4] [--layer-dir <dir-with-npy-files>]\n",
                  argv0);
 }
 
-// Minimal NPY v1/v2 loader (zero third-party dependencies).
-bool read_npy_bytes(const std::string& path, std::vector<uint8_t>& out_payload) {
+// Accept the little-endian, C-order NPY v1/v2 files emitted by numpy.save.
+// Bias vectors establish the two dimensions before we read scales or weights.
+template <typename T>
+bool read_npy(const std::string& path, std::vector<T>& values, const std::string& dtype,
+              uint32_t rows = 0, uint32_t cols = 0) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
     uint8_t magic[10]{};
@@ -48,10 +52,27 @@ bool read_npy_bytes(const std::string& path, std::vector<uint8_t>& out_payload) 
     } else {
         return false;
     }
-    f.seekg(static_cast<std::streamoff>(hdr_len), std::ios::cur);
-    if (!f) return false;
-    out_payload.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    return !out_payload.empty();
+    if (hdr_len == 0 || hdr_len > 4096) return false;
+    std::string header(hdr_len, ' ');
+    if (!f.read(header.data(), hdr_len) || header.back() != '\n') return false;
+    header.erase(header.find_last_not_of(" \n") + 1);
+    const auto start = f.tellg();
+    f.seekg(0, std::ios::end);
+    const auto bytes = f.tellg() - start;
+    if (!f || bytes <= 0) return false;
+    if (!rows) {
+        if (bytes > 131072 * static_cast<std::streamoff>(sizeof(T))) return false;
+        rows = static_cast<uint32_t>(static_cast<size_t>(bytes) / sizeof(T));
+    }
+    const auto count = static_cast<size_t>(rows) * (cols ? cols : 1);
+    if (!rows || static_cast<size_t>(bytes) != count * sizeof(T)) return false;
+    std::string shape = std::to_string(rows) + ",";
+    if (cols) shape += " " + std::to_string(cols);
+    if (header != "{'descr': '" + dtype + "', 'fortran_order': False, 'shape': (" + shape + "), }")
+        return false;
+    values.resize(count);
+    f.seekg(start);
+    return static_cast<bool>(f.read(reinterpret_cast<char*>(values.data()), bytes));
 }
 
 struct FfnLayer {
@@ -66,38 +87,22 @@ struct FfnLayer {
 };
 
 bool load_layer_from_dir(const std::string& dir, FfnLayer& layer) {
-    std::vector<uint8_t> w1_raw, s1_raw, b1_raw, w2_raw, s2_raw, b2_raw;
-    if (!read_npy_bytes(dir + "/linear1.codes_int8.npy", w1_raw) ||
-        !read_npy_bytes(dir + "/linear1.scale_fp16.npy", s1_raw) ||
-        !read_npy_bytes(dir + "/linear1.bias_fp32.npy", b1_raw) ||
-        !read_npy_bytes(dir + "/linear2.codes_int8.npy", w2_raw) ||
-        !read_npy_bytes(dir + "/linear2.scale_fp16.npy", s2_raw) ||
-        !read_npy_bytes(dir + "/linear2.bias_fp32.npy", b2_raw)) {
+    if (!read_npy(dir + "/linear1.bias_fp32.npy", layer.b1, "<f4") ||
+        !read_npy(dir + "/linear2.bias_fp32.npy", layer.b2, "<f4")) return false;
+    layer.d_ff = static_cast<uint32_t>(layer.b1.size());
+    layer.d_model = static_cast<uint32_t>(layer.b2.size());
+    if (!bench::valid_shape(1, layer.d_ff, layer.d_model) ||
+        !read_npy(dir + "/linear1.scale_fp16.npy", layer.s1, "<f2", layer.d_ff) ||
+        !read_npy(dir + "/linear2.scale_fp16.npy", layer.s2, "<f2", layer.d_model) ||
+        !read_npy(dir + "/linear1.codes_int8.npy", layer.w1, "|i1", layer.d_ff, layer.d_model) ||
+        !read_npy(dir + "/linear2.codes_int8.npy", layer.w2, "|i1", layer.d_model, layer.d_ff))
         return false;
-    }
-    if (b1_raw.size() % sizeof(float) != 0 || b2_raw.size() % sizeof(float) != 0) return false;
-    layer.d_ff = static_cast<uint32_t>(b1_raw.size() / sizeof(float));
-    layer.d_model = static_cast<uint32_t>(b2_raw.size() / sizeof(float));
-    if (w1_raw.size() != static_cast<size_t>(layer.d_ff) * layer.d_model ||
-        w2_raw.size() != static_cast<size_t>(layer.d_model) * layer.d_ff ||
-        s1_raw.size() != static_cast<size_t>(layer.d_ff) * sizeof(uint16_t) ||
-        s2_raw.size() != static_cast<size_t>(layer.d_model) * sizeof(uint16_t)) {
-        return false;
-    }
-    layer.w1.resize(w1_raw.size());
-    std::memcpy(layer.w1.data(), w1_raw.data(), w1_raw.size());
-    layer.s1.resize(layer.d_ff);
-    std::memcpy(layer.s1.data(), s1_raw.data(), s1_raw.size());
-    layer.b1.resize(layer.d_ff);
-    std::memcpy(layer.b1.data(), b1_raw.data(), b1_raw.size());
-
-    layer.w2.resize(w2_raw.size());
-    std::memcpy(layer.w2.data(), w2_raw.data(), w2_raw.size());
-    layer.s2.resize(layer.d_model);
-    std::memcpy(layer.s2.data(), s2_raw.data(), s2_raw.size());
-    layer.b2.resize(layer.d_model);
-    std::memcpy(layer.b2.data(), b2_raw.data(), b2_raw.size());
-    return true;
+    const auto finite = [](float v) { return std::isfinite(v); };
+    const auto scale = [finite](uint16_t v) { return finite(f16_bits_to_f32(v)); };
+    const auto ternary = [](int8_t v) { return v >= -1 && v <= 1; };
+    return std::ranges::all_of(layer.s1, scale) && std::ranges::all_of(layer.s2, scale) &&
+           std::ranges::all_of(layer.b1, finite) && std::ranges::all_of(layer.b2, finite) &&
+           std::ranges::all_of(layer.w1, ternary) && std::ranges::all_of(layer.w2, ternary);
 }
 
 FfnLayer make_synthetic_fastconformer_layer() {
@@ -107,21 +112,17 @@ FfnLayer make_synthetic_fastconformer_layer() {
     l.w1.resize(static_cast<size_t>(l.d_ff) * l.d_model);
     l.s1.assign(l.d_ff, f32_to_f16_bits(0.0625f));
     l.b1.assign(l.d_ff, 0.01f);
-    for (uint32_t r = 0; r < l.d_ff; ++r) {
-        for (uint32_t c = 0; c < l.d_model; ++c) {
-            const uint32_t zpos = (r + c / 4u) % 4u;
-            l.w1[r * l.d_model + c] =
-                ((c % 4u) == zpos) ? int8_t{0} : (((r * 3u + c) % 2u) ? int8_t{1} : int8_t{-1});
-        }
-    }
     l.w2.resize(static_cast<size_t>(l.d_model) * l.d_ff);
     l.s2.assign(l.d_model, f32_to_f16_bits(0.0625f));
     l.b2.assign(l.d_model, -0.005f);
-    for (uint32_t r = 0; r < l.d_model; ++r) {
-        for (uint32_t c = 0; c < l.d_ff; ++c) {
-            const uint32_t zpos = (r + c / 4u) % 4u;
-            l.w2[r * l.d_ff + c] =
-                ((c % 4u) == zpos) ? int8_t{0} : (((r + c * 5u) % 2u) ? int8_t{1} : int8_t{-1});
+    // Vary the signs across rows instead of repeating just four nearly
+    // cancelling rows. Keep one zero per quartet and a reproducible input.
+    std::mt19937 random(803);
+    for (auto* weights : {&l.w1, &l.w2}) {
+        for (size_t i = 0; i < weights->size(); i += 4) {
+            const auto bits = random();
+            for (size_t j = 0; j < 4; ++j)
+                (*weights)[i + j] = j == (bits & 3u) ? 0 : (bits & (4u << j)) ? 1 : -1;
         }
     }
     return l;
@@ -185,6 +186,7 @@ float silu(float x) noexcept {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bench::Options opts;
     std::string backend = "asic-sim";
     std::string layer_dir;
     uint64_t mmio_base = 0xA0010000ULL;
@@ -200,15 +202,16 @@ int main(int argc, char** argv) {
         } else if (arg == "--mmio" && i + 1 < argc) {
             mmio_base = std::strtoull(argv[++i], nullptr, 0);
         } else if (arg == "--frames" && i + 1 < argc) {
-            frames = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+            if (!bench::number(argv[++i], frames)) return 2;
         } else if (arg == "--layer-dir" && i + 1 < argc) {
             layer_dir = argv[++i];
-        } else {
+        } else if (!opts.parse(i, argc, argv)) {
             print_usage(argv[0]);
             return 2;
         }
     }
 
+    if (opts.capture && (opts.warmup || opts.repeat != 1)) return 2;
     FfnLayer layer;
     if (!layer_dir.empty()) {
         if (!load_layer_from_dir(layer_dir, layer)) {
@@ -220,29 +223,15 @@ int main(int argc, char** argv) {
         layer = make_synthetic_fastconformer_layer();
     }
 
-    std::unique_ptr<WireTransport> tr;
-    if (backend == "cpu-ref") {
-        tr = make_cpu_ref_transport();
-    } else if (backend == "asic-sim") {
-        auto r = make_verilator_asic_transport();
-        if (!r) {
-            std::fprintf(stderr, "ERROR: asic-sim unavailable: %s\n", r.error().message.c_str());
-            return 1;
-        }
-        tr = std::move(*r);
-    } else if (backend == "asic") {
-        auto r = make_kr260_asic_transport(mmio_base);
-        if (!r) {
-            std::fprintf(stderr, "ERROR: KR260 ASIC open failed: %s\n", r.error().message.c_str());
-            return 1;
-        }
-        tr = std::move(*r);
-    } else {
-        std::fprintf(stderr, "ERROR: unknown backend '%s'\n", backend.c_str());
-        return 2;
+    if (!bench::valid_shape(frames, layer.d_ff, layer.d_model)) return 2;
+    auto transport = open_transport(backend, mmio_base);
+    if (!transport) {
+        std::fprintf(stderr, "Cannot open %s: %s\n", backend.c_str(), transport.error().message.c_str());
+        return 1;
     }
-
-    AsicClient client(std::move(tr));
+    auto recorder = std::make_unique<RecordingTransport>(std::move(*transport), opts.capture);
+    auto& tap = *recorder;
+    AsicClient client(std::move(recorder));
     if (auto r = client.reset(); !r) {
         std::fprintf(stderr, "ERROR: reset failed: %s\n", r.error().message.c_str());
         return 1;
@@ -270,8 +259,6 @@ int main(int argc, char** argv) {
 
     // 1. Hardware execution: linear1 -> bias + SiLU -> linear2 + bias.
     AsicTiler tiler(client, /*overlap_weights=*/false, /*collect_stats=*/false);
-    const auto start = std::chrono::steady_clock::now();
-    const uint64_t cyc0 = client.transport().total_cycles();
     // The tiler completes its reads before returning. Quantize the entire
     // hidden tensor before letting the second projection overwrite it.
     const size_t max_codes = static_cast<size_t>(frames) * std::max(p1->k_in, p2->k_in);
@@ -287,31 +274,23 @@ int main(int argc, char** argv) {
         y_hw.resize(static_cast<size_t>(frames) * weights.n_out);
         return tiler.execute_projection(weights, acts, y_hw);
     };
-    const auto m1 = linear(x_in, layer.d_model, *p1);
-    if (!m1) {
-        std::fprintf(stderr, "ERROR: linear1 failed: %s\n", m1.error().message.c_str());
-        return 1;
-    }
-    for (uint32_t f = 0; f < frames; ++f) {
-        for (uint32_t c = 0; c < layer.d_ff; ++c) {
-            const size_t i = static_cast<size_t>(f) * layer.d_ff + c;
-            y_hw[i] = silu(y_hw[i] + layer.b1[c]);
-        }
-    }
-
-    const auto m2 = linear(y_hw, layer.d_ff, *p2);
-    if (!m2) {
-        std::fprintf(stderr, "ERROR: linear2 failed: %s\n", m2.error().message.c_str());
-        return 1;
-    }
-    for (uint32_t f = 0; f < frames; ++f) {
-        for (uint32_t c = 0; c < layer.d_model; ++c) {
-            y_hw[static_cast<size_t>(f) * layer.d_model + c] += layer.b2[c];
-        }
-    }
-    const uint64_t total_rtl_cycles = client.transport().total_cycles() - cyc0;
-
-    const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    bench::Sample sample;
+    ProjectionMetrics m1, m2;
+    bool reused = false;
+    auto forward = [&]() -> Status {
+        PENZAI_TRY_ASSIGN(m1, linear(x_in, layer.d_model, *p1));
+        const auto* codes = acts.q8.data();
+        const auto* scales = acts.sx.data();
+        const auto* result = y_hw.data();
+        for (size_t i = 0; i < y_hw.size(); ++i)
+            y_hw[i] = silu(y_hw[i] + layer.b1[i % layer.d_ff]);
+        PENZAI_TRY_ASSIGN(m2, linear(y_hw, layer.d_ff, *p2));
+        reused = codes == acts.q8.data() && scales == acts.sx.data() && result == y_hw.data();
+        for (size_t i = 0; i < y_hw.size(); ++i)
+            y_hw[i] += layer.b2[i % layer.d_model];
+        return Ok{};
+    };
+    if (!sample.measure(tap, opts, forward) || !bench::finish(tap)) return 1;
     const size_t workspace_bytes = acts.q8.capacity() * sizeof(int8_t) + acts.sx.capacity() * sizeof(uint16_t) +
                                    y_hw.capacity() * sizeof(float);
 
@@ -346,23 +325,29 @@ int main(int argc, char** argv) {
     }
     const double cosine = dot / (std::sqrt(hw_sq * gold_sq) + 1e-12);
 
+    if (!std::isfinite(cosine) || cosine <= 0.99) {
+        std::fprintf(stderr, "Layer cosine %.6f did not exceed 0.99 against the floating-point reference.\n", cosine);
+        return 1;
+    }
+    const auto* fmt1 = p1->wformat == WeightFormat::Sherry34 ? "SHERRY34" : "Q2_0";
+    const auto* fmt2 = p2->wformat == WeightFormat::Sherry34 ? "SHERRY34" : "Q2_0";
+    const auto tiles = m1.tiles_executed + m2.tiles_executed;
+    if (opts.json) {
+        std::printf("{\"frames\":%u,\"width\":%u,\"hidden\":%u,\"formats\":[\"%s\",\"%s\"],"
+                    "\"tile_k\":[%u,%u],\"tiles\":%" PRIu64 ",\"cosine\":%.9g,\"workspace_bytes\":%zu,",
+                    frames, layer.d_model, layer.d_ff, fmt1, fmt2, p1->tile_k, p2->tile_k, tiles, cosine,
+                    workspace_bytes);
+        std::printf("\"reused_buffers\":%s,", reused ? "true" : "false");
+        sample.fields(backend == "asic-sim");
+        std::puts("}");
+        return !opts.capture || bench::capture(tap, y_hw) ? 0 : 1;
+    }
     std::printf("FastConformer FFN  backend=%s  source=%s  frames=%u  (%u->%u->%u)\n",
                 backend.c_str(), layer_dir.empty() ? "synthetic" : layer_dir.c_str(),
                 frames, layer.d_model, layer.d_ff, layer.d_model);
-    std::printf("  weights=%s/%s  tile_k=%u/%u\n",
-                p1->wformat == WeightFormat::Sherry34 ? "SHERRY34" : "Q2_0",
-                p2->wformat == WeightFormat::Sherry34 ? "SHERRY34" : "Q2_0",
-                p1->tile_k, p2->tile_k);
-    std::printf("  workspace_bytes=%zu  wall=%.3f ms\n", workspace_bytes, wall_ms);
-    std::printf("  cosine=%.6f  rtl_cycles=%llu  tiles=%llu  max_active_banks=%u\n",
-                cosine,
-                static_cast<unsigned long long>(total_rtl_cycles),
-                static_cast<unsigned long long>(m1->tiles_executed + m2->tiles_executed),
-                client.transport().max_active_banks());
-
-    if (!(cosine > 0.99)) {
-        std::fprintf(stderr, "Layer cosine did not exceed 0.99 against the floating-point reference.\n");
-        return 1;
-    }
-    return client.transport().max_active_banks() <= 1 ? 0 : 1;
+    std::printf("  weights=%s/%s  tile_k=%u/%u\n", fmt1, fmt2, p1->tile_k, p2->tile_k);
+    std::printf("  workspace_bytes=%zu  wall=%.3f ms\n", workspace_bytes, sample.wall_ms);
+    std::printf("  cosine=%.6f  cycles=%" PRIu64 "  tiles=%" PRIu64 "  max_active_banks=%u\n",
+                cosine, sample.cycles, tiles, tap.max_active_banks());
+    return 0;
 }

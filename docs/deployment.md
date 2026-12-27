@@ -1,8 +1,8 @@
 # KR260 deployment
 
 Choose which FPGA image to load. The resident engine (`engine f225`) runs a
-supported transformer graph. The polling bridge (`asic-bridge f100`) connects
-the host to an external GF180 accelerator. The two images occupy the same FPGA.
+supported transformer graph. The carrier-specific polling bridge connects
+the host to Shohin. The two images occupy the same FPGA.
 
 **Keep the motherboard physically DISARMED during power changes and FPGA
 configuration.** Identify the board in the [bridge checks](#polling-bridge)
@@ -20,6 +20,20 @@ export BOARD=ubuntu@your-kr260
 nix run .#deploy-kr260
 ```
 
+Use `./penzai info --board "$BOARD"` to inspect the installed runtime. The
+command uses SSH, and never loads a bitstream. The ARM bundle contains the
+native programs and Python source. Supply Python 3.11 with the packages pinned
+in [entry.py](../apps/entry.py), or install uv on the board's non-interactive
+PATH. Kernel benchmarks and discovery need only Python 3. Use
+`PENZAI_REMOTE_DIR` for a different installation prefix.
+
+For inference with `--board`, stage the model package and WAV on the board
+first. All input, report and capture paths are remote, including relative
+paths. Only a requested hardware backend uses `BOARD` automatically.
+Keep the model runner unprivileged. The native hardware process needs access
+to `/dev/mem` and uses non-interactive `sudo` if the device exists but is
+inaccessible. It fails if access is unavailable.
+
 The [Vivado scripts](../fpga/build/README.md) also require a local
 `fpga/build/config.env` based on `config.env.example`. Set the same `BOARD`
 there, configure the Vivado VM and choose a dedicated scratch directory for
@@ -34,7 +48,7 @@ and benchmark it. Adjust the model path for your installation.
 (cd fpga/build && ./build.sh --target engine f225 && ./deploy.sh --target engine f225)
 nix run .#sync-models -- ./models/Bonsai-1.7B/Bonsai-1.7B-Q1_0.gguf
 model=/opt/penzai/models/Bonsai-1.7B-Q1_0.gguf
-nix run .#bench-kr260 -- --backend fpga --model "$model" --prefill 8 --tokens 128
+./penzai bench fpga --board "$BOARD" --model "$model" --prefill 8 --tokens 128
 ```
 
 Choose either the server forwarded to `http://127.0.0.1:8080` or the
@@ -58,6 +72,21 @@ checkout to simulate the 12.5 and 25 MHz profiles. See
 `penzai-silicon/hardware/boards/shohin/host.md` for the pin map and first
 tests. Staging produces no approved programming image. Skip the fixture
 commands below.
+
+Keep the carrier disarmed while configuring the FPGA. Follow the
+[carrier-specific setup](https://github.com/UncleGravity/penzai-silicon/blob/research/accord/hardware/targets/kr260-host/README.md)
+and rehearse the [silicon diagnostic](https://github.com/UncleGravity/penzai-silicon/blob/research/accord/verification/silicon/README.md).
+Begin at 12.5 MHz with one row and separate uploads. Only after validating the
+physical link, supplies, reset and paired rows, use the following with an
+idle, armed board and an exclusively held device.
+
+```sh
+./penzai run /opt/penzai/models/tone /opt/penzai/models/tone/high.wav \
+    --backend asic --board "$BOARD" --profile
+```
+
+This command resets the endpoint and overwrites scratchpad memory. On a
+failure or interruption physically disarm before troubleshooting.
 
 ### Historical single-supply fixture only
 
@@ -111,5 +140,5 @@ benchmark resets the link and writes to scratchpad memory. Run it only on
 an idle, powered and armed test fixture.
 
 ```sh
-nix run .#bench-kr260 -- --backend asic --mmio 0xA0010000 --format q2 --m 1 --n 16 --k 64
+./penzai bench matmul --board "$BOARD" --backend asic --format q2 --m 1 --n 16 --k 64
 ```

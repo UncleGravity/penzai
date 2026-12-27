@@ -1,78 +1,142 @@
-# Applications and command line
+# Command line
 
-Run these examples from the Penzai root after the [local build](../README.md#run-one-tile).
-Both applications work without `llama.cpp`.
+Follow the [quickstart](../README.md) to create the tone example. These commands
+also accept the original and FastConformer car-intent packages. Use `--help` at
+each level. Add `--json` for a single JSON result. Errors exit nonzero.
 
-## Compare tile schedules
+## Models
 
-The benchmark, audio example and ggml plugin can preload both weight banks.
-After launching a tile they wait for it to finish before uploading anything
-else. This keeps upload current separate from compute current. Use
-`--overlap` for an extra simulation run. Keep it off during board bring-up.
-
-```sh
-./build/quick/penzai_bench --backend asic-sim --format sherry --m 4 --n 128 --k 256 --overlap
+```text
+penzai info [--board HOST]
+penzai inspect MODEL [--backend NAME] [--input WAV] [--layers]
+penzai run MODEL WAV [--backend NAME] [--board HOST]
+    [--warmup N] [--repeat N] [--profile] [--capture DIR]
+penzai eval MODEL... --dataset CSV [--backend NAME] [--board HOST]
+    [--limit N] [--output FILE]
 ```
 
-For single-K projections with multiple row batches, the default keeps two
-panels resident while overlap uses one bank for prefetch. The comparison
-then includes a change in data reuse as well as transfer timing.
+- `info` lists build support without accessing the device. It cannot establish
+  that an FPGA image, clock or physical connection is correct.
+- `inspect` checks the package, selecting the split graph when present. With a
+  WAV it measures the first projection's frame count. These encoders preserve
+  that length across all projections. A local CPU reference build also computes
+  tile and wire counts once per unique shape with the real tiler.
+- `run` and `eval` default to `cpu`. Choose `cpu-ref`, `asic-sim` or `asic`
+  explicitly for a split export. An unavailable backend fails. The FPGA-only
+  Bonsai engine uses a different image and is separate from speech inference.
+- `--board HOST` runs on the configured [KR260](deployment.md). All file paths
+  in that command refer to the remote filesystem. Files are never synced implicitly.
 
-The generated projection spans multiple tiles. Compare the two `rtl_cycles`
-counts to see the effect of overlapping transfers. `cycles_saved` is the
-percentage reduction relative to sequential execution. `wall` measures
-elapsed time on the machine running the program. `bit_exact=YES` checks
-identical FP32 output bits for the two schedules. `max_active_banks` should
-stay at or below one.
-
-Use `--backend cpu-ref` to run in software. For this benchmark choose K as a
-multiple of 128 for `q1`, 64 for `q2`, or 32 for `sherry`, `q4` and `q8`.
-The benchmark generates its own inputs and weights. Both applications print
-the selected [tile depth](architecture.md#choosing-a-tile-depth) as `tile_k`.
-The benchmark reads hardware counters after each tile. The audio example
-and ggml plugin skip those extra transfers.
-
-## Run a FastConformer feed-forward layer
+The input is mixed to mono, resampled to 16 kHz and cropped to the first three
+seconds. Use at least 20 ms. The model decides whether to accept the top class.
 
 ```sh
-./build/quick/audio_ffn --backend asic-sim --frames 4
-./build/quick/audio_ffn --backend asic-sim --frames 4 --layer-dir /path/to/layer
+./penzai eval models/teacher models/original-native models/fast-native \
+    --dataset clips.csv --output comparison.json
 ```
 
-[The example](../apps/audio_ffn.cpp) uses synthetic frame features. It sends
-two linear projections to the selected backend. The host adds biases, applies
-SiLU and quantizes the intermediate result. The cosine score compares the
-output with a floating-point reference for this layer. It does not measure
-speech recognition or intent accuracy.
+```csv
+id,wav,label
+command,clips/brakes.wav,braking_squeal
+other,clips/appointment.wav,unrelated
+```
 
-The two projections share three buffers for INT8 codes, FP16 scales and FP32
-results. The second projection can overwrite the hidden values once the host
-has quantized them. The quantizer pads each row directly in the code buffer.
+IDs must be unique. WAV paths are relative to the manifest. Optional `sha256`
+values are checked. Correct, wrong and rejected use known commands as their
+denominator. False triggers count decisions on `unrelated` clips. Reports keep
+each model's own rejection policy and list decisions in model argument order.
 
-`workspace_bytes` counts the reserved capacity of those three buffers, including
-the result. It excludes input features, weights, tiler and transport storage,
-and reference checks. `wall` measures the two projections and host processing
-after weight packing. On the simulator it includes the time spent running
-Verilator. Use `rtl_cycles` for the simulated device time.
+## Export contract
 
-The optional directory supplies `linear1` and `linear2` weights. Each needs
-`.codes_int8.npy`, `.scale_fp16.npy` and `.bias_fp32.npy` appended to its name.
-Each projection uses Sherry when every quartet has exactly one zero and
-ordinary ternary Q2 otherwise. It shares each per-output scale across 64
-weights when the padded width allows. A final unpaired group of 32 keeps
-the Sherry projection on K32 scales.
+A model is a directory. The [public generator](../examples/tone.py) builds a
+minimal example of the same interface as the speech exports. Only use trusted
+packages. Checksums establish consistency with the supplied manifest.
 
-The example exits unsuccessfully if cosine similarity is at most 0.99. The
-built-in weights have only four distinct rows per matrix. They are sensitive
-to input rounding and fall below that threshold for some lengths, including
-76 frames. Compare the CPU and RTL backends on identical inputs when
-investigating a low score.
+| File | Role |
+| --- | --- |
+| `package.json` | Ordered `intents`, `policy.kind`, `model_metadata.native_ffns` (number of projections), and `artifacts` mapping file names to SHA-256 |
+| `frontend.onnx` | Waveform to features and lengths |
+| `full.onnx` | Entire classifier, including probabilities, gate and action |
+| `host.onnx` | Split classifier with INT8 `a8_i` outputs and INT32 `rawi` inputs |
+| `native-ffns.npz` | Ordered `layer_names` and each layer's `.codes_int8` ternary matrix in output-major order |
 
-## Use the optional ggml plugin
+The last two files are required for offload. Host operations include quantization,
+bias, scaling, nonlinearities, attention and the final decision. Each selected
+projection uses the preceding live readback. A CPU-only teacher stays on CPU.
+An arbitrary ONNX file needs a compatible export.
 
-Set `GGML_BACKEND_PATH` to the built `libggml-penzai.so` or `.dylib`.
-`PENZAI_BACKEND` selects `cpu-ref`, `asic-sim`, `asic` or `fpga`.
-The first three expose `PenzaiASIC0`, and `fpga` exposes `PenzaiFPGA0`.
-See [plugin verification](verification.md#plugin) and the
-[board procedure](deployment.md) for the matching bitstream, physical bridge
-checks, stock CLI, server and hardware benchmark.
+## Kernels
+
+```text
+penzai bench matmul [--m M] [--n N] [--k K] [--format q1|q2|sherry|q4|q8] [--overlap]
+penzai bench ffn [--frames N] [--layer-dir DIR]
+penzai bench fpga --model FILE.gguf [--tokens N] [--prefill N] [--kv N]
+```
+
+All three support `--board`, `--profile` and `--json`. Matmul and FFN also
+support `--backend cpu-ref|asic-sim|asic`, `--warmup`, `--repeat` and `--capture`.
+Their default is `cpu-ref`. The matmul benchmark pads K to the format's group
+size. `--overlap` compares a second upload schedule in simulation only.
+
+```sh
+./penzai bench matmul --m 8 --n 704 --k 176 --format q2 --profile
+./penzai bench ffn --frames 64 --backend asic-sim --profile
+```
+
+The FFN kernel uses generated frame features, K32 activation scales and seeded
+Sherry weights. A layer directory can replace the weights with `linear1` and
+`linear2` files ending in `.codes_int8.npy`, `.scale_fp16.npy` and
+`.bias_fp32.npy`. Use `numpy.save` with little-endian, C-order arrays.
+Each weight matrix is shaped `(outputs, inputs)`. Scales and biases each have
+shape `(outputs,)`. The output must exceed 0.99 cosine similarity with the
+floating-point layer. This kernel differs from the speech export's per-row
+quantization. Use `run` with a recording to check a model decision.
+
+The optional ggml plugin works with stock `llama-cli` and `llama-server`.
+See [plugin verification](verification.md#plugin) and the [board procedure](deployment.md).
+
+## Batch measurements
+
+Send independent projections as JSON Lines to one native process. Replace `-`
+with a filename to read a file. With `--board`, filenames refer to the remote
+host and stdin still comes from the caller.
+
+```sh
+./penzai bench matmul --backend asic-sim --batch - <<'EOF'
+{"id":"up","m":28,"n":704,"k":176,"format":"q2"}
+{"id":"down","m":28,"n":176,"k":704,"format":"q2"}
+EOF
+```
+
+Each line needs an integer or string `id` and positive integer `m`, `n`, `k`
+for `[M,K] × [N,K]ᵀ`. Optional `format` defaults to `q2` and accepts `q1`, `q2`,
+`sherry`, `q4` or `q8`. Set shapes and formats in the input only. Use one
+measurement per request. Repetition, warmup, capture, profiling and overlapping
+uploads belong to the single-kernel command.
+
+The CLI flushes one `penzai.matmul.v1` JSON object per request in order. It
+echoes the request and adds the following fields.
+
+| Fields | Meaning |
+|---|---|
+| `backend`, `worker_sha256`, `layout_profile`, `revision` | Backend, native executable digest and endpoint identity from INFO |
+| `padded_k`, `tile_k`, `tile_n`, `tiles` | Padded depth, chosen tile limits and actual job count |
+| `cycles` | Verilated clocks on `asic-sim`, `null` on `cpu-ref` (default) and `asic` |
+| `sent`, `received` | V3 wire bytes in each direction, including framing |
+| `execute_ms` | Wall time in the native projection call, excluding packing and startup |
+
+Close stdin and require a zero exit code before accepting a batch. Invalid
+requests stop at the first failing line. Earlier output can already be visible.
+On hardware the final check includes software disarm. See the
+[architecture search guide](architecture-search.md) for aggregation.
+
+## Captures
+
+Use a new directory for each capture. Speech runs write a manifest and an NPZ
+with the waveform, model outputs and, for offload, actual input codes, raw sums
+and both wire directions for every projection. Retain the matching model and
+WAV for `accord check`. Kernel captures have no source model. Use `accord diff`
+for a comparison of their transmitted bytes and final FP32 bits. Captures can
+contain private audio and recoverable weights. Keep them outside version control.
+
+See [measurements](metrics.md) for timing boundaries.

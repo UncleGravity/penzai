@@ -3,15 +3,18 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
+#include <iostream>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "penzai/device.hpp"
+#include "benchmark.hpp"
 #include "penzai/fpga_engine_v9.hpp"
 #include "penzai/packing.hpp"
 #include "penzai/types.hpp"
@@ -23,12 +26,12 @@ namespace {
 void print_usage(const char* argv0) {
     std::fprintf(stderr,
                  "Usage: %s [--backend cpu-ref|asic-sim|asic|fpga] [--mmio 0xA0010000] "
-                 "[--format q1|q2|sherry|q4|q8] [--m 4] [--n 128] [--k 512] [--overlap] "
+                 "[--batch] [--format q1|q2|sherry|q4|q8] [--m 4] [--n 128] [--k 512] [--overlap] [--repeat 1] [--warmup 0] [--json] "
                  "[--model <path.gguf>] [--tokens 64] [--prefill 8] [--kv 4096] [--metrics]\n",
                  argv0);
 }
 
-WeightFormat parse_format(std::string_view s, ScaleGroup& out_sg) {
+std::optional<WeightFormat> parse_format(std::string_view s, ScaleGroup& out_sg) {
     if (s == "q1" || s == "q1_0") {
         out_sg = ScaleGroup::K128;
         return WeightFormat::Q1_0;
@@ -45,6 +48,7 @@ WeightFormat parse_format(std::string_view s, ScaleGroup& out_sg) {
         out_sg = ScaleGroup::K32;
         return WeightFormat::Q8_0;
     }
+    if (s != "q4" && s != "q4_0") return std::nullopt;
     out_sg = ScaleGroup::K32;
     return WeightFormat::Q4_0;
 }
@@ -130,7 +134,7 @@ void print_fpga_metrics(const char* label, const EngineMetricsSnapshot& m, uint3
 
 int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t decode_tokens,
                    uint32_t prefill_tokens, uint32_t kv_cap, std::string_view fmt_str,
-                   bool show_metrics) {
+                   bool show_metrics, bool json) {
     if (model_path.empty()) {
         std::fprintf(stderr, "ERROR: --backend fpga requires --model <path.gguf>\n");
         return 2;
@@ -164,7 +168,7 @@ int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t d
     const auto t_load1 = std::chrono::steady_clock::now();
     const double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
     const double clk_mhz = static_cast<double>((*eng)->clk_hz()) / 1e6;
-    std::printf("Penzai FPGA v%u  clk=%.2f MHz  fmt=%s  ddr_used=%.1f MiB  load+seal=%.2f s\n",
+    if (!json) std::printf("Penzai FPGA v%u  clk=%.2f MHz  fmt=%s  ddr_used=%.1f MiB  load+seal=%.2f s\n",
                 (*eng)->hw_version() & 0xFFFFu,
                 clk_mhz, wfmt == EngineWeightFormat::Q1_0 ? "Q1_0" : "Q2_0",
                 static_cast<double>((*eng)->ddr_bytes_used()) / (1024.0 * 1024.0), load_s);
@@ -200,7 +204,7 @@ int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t d
     const auto tp1 = std::chrono::steady_clock::now();
     const double prefill_s = std::chrono::duration<double>(tp1 - tp0).count();
     const double prefill_hw_s = static_cast<double>(prefill_cycles) / static_cast<double>((*eng)->clk_hz());
-    std::printf("Prefill (%u tok)  wall=%.2f ms (%.2f tok/s)  hw=%.2f ms (%.2f tok/s)  first_tok=%u\n",
+    if (!json) std::printf("Prefill (%u tok)  wall=%.2f ms (%.2f tok/s)  hw=%.2f ms (%.2f tok/s)  first_tok=%u\n",
                 static_cast<uint32_t>(prompt.size()),
                 prefill_s * 1e3, static_cast<double>(prompt.size()) / prefill_s,
                 prefill_hw_s * 1e3, static_cast<double>(prompt.size()) / prefill_hw_s,
@@ -243,6 +247,28 @@ int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t d
     const double decode_hw_s = static_cast<double>(decode_cycles) / static_cast<double>((*eng)->clk_hz());
     const double avg_cyc = static_cast<double>(decode_cycles) / static_cast<double>(decode_tokens);
 
+    if (json) {
+        std::printf("{\"clock_hz\":%u,\"ddr_bytes\":%" PRIu64 ",\"load_ms\":%.9g,"
+                    "\"prefill_ms\":%.9g,\"prefill_cycles\":%" PRIu64 ",\"first_token\":%u,"
+                    "\"decode_ms\":%.9g,\"decode_cycles\":%" PRIu64 ",\"tokens_per_s\":%.9g",
+                    (*eng)->clk_hz(), static_cast<uint64_t>((*eng)->ddr_bytes_used()), load_s * 1e3,
+                    prefill_s * 1e3, prefill_cycles, generated.front(), decode_s * 1e3, decode_cycles,
+                    static_cast<double>(decode_tokens) / decode_s);
+        if (show_metrics) {
+            const auto counters = [](const char* name, const EngineMetricsSnapshot& metrics) {
+                if (!metrics.valid) return;
+                std::printf(",\"%s\":{\"overflow_mask\":%" PRIu64 ",\"counters\":[", name, metrics.overflow_mask);
+                for (size_t i = 0; i < metrics.counters.size(); ++i)
+                    std::printf("%s%" PRIu64, i ? "," : "", metrics.counters[i]);
+                std::printf("]}");
+            };
+            counters("prefill_last", last_prefill_metrics);
+            counters("decode_first", first_decode_metrics);
+            counters("decode_last", last_decode_metrics);
+        }
+        std::puts("}");
+        return 0;
+    }
     std::printf("Decode  (%u tok)  wall=%.2f ms (%.2f tok/s)  hw=%.2f ms (%.2f tok/s)  avg=%.0f cyc/tok (%.2f ms/tok)\n",
                 decode_tokens,
                 decode_s * 1e3, static_cast<double>(decode_tokens) / decode_s,
@@ -268,104 +294,31 @@ int run_fpga_bench(const std::string& model_path, uint64_t mmio_base, uint32_t d
     return 0;
 }
 
-int main(int argc, char** argv) {
-    std::string backend = "asic-sim";
-    std::string fmt_str = "q4";
-    std::string model_path;
-    uint64_t mmio_base = 0xA0010000ULL;
-    uint32_t m = 4;
-    uint32_t n = 128;
-    uint32_t k = 512;
-    uint32_t decode_tokens = 64;
-    uint32_t prefill_tokens = 8;
-    uint32_t kv_cap = 4096;
-    bool show_metrics = false;
-    bool compare_overlap = false;
+namespace {
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg(argv[i]);
-        if (arg == "--help" || arg == "-h") {
-            print_usage(argv[0]);
-            return 0;
-        } else if (arg == "--overlap") {
-            compare_overlap = true;
-        } else if (arg == "--metrics") {
-            show_metrics = true;
-        } else if (arg == "--backend" && i + 1 < argc) {
-            backend = argv[++i];
-        } else if (arg == "--format" && i + 1 < argc) {
-            fmt_str = argv[++i];
-        } else if (arg == "--mmio" && i + 1 < argc) {
-            mmio_base = std::strtoull(argv[++i], nullptr, 0);
-        } else if (arg == "--model" && i + 1 < argc) {
-            model_path = argv[++i];
-        } else if (arg == "--tokens" && i + 1 < argc) {
-            decode_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
-        } else if (arg == "--prefill" && i + 1 < argc) {
-            prefill_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
-        } else if (arg == "--kv" && i + 1 < argc) {
-            kv_cap = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
-        } else if (arg == "--m" && i + 1 < argc) {
-            m = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
-        } else if (arg == "--n" && i + 1 < argc) {
-            n = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
-        } else if (arg == "--k" && i + 1 < argc) {
-            k = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
-        } else {
-            print_usage(argv[0]);
-            return 2;
-        }
-    }
-
-    if (backend == "fpga") {
-        return run_fpga_bench(model_path, mmio_base, decode_tokens, prefill_tokens, kv_cap, fmt_str, show_metrics);
-    }
-
-    std::unique_ptr<WireTransport> tr;
-    if (backend == "cpu-ref") {
-        tr = make_cpu_ref_transport();
-    } else if (backend == "asic-sim") {
-        auto r = make_verilator_asic_transport();
-        if (!r) {
-            std::fprintf(stderr, "ERROR: asic-sim unavailable: %s\n", r.error().message.c_str());
-            return 1;
-        }
-        tr = std::move(*r);
-    } else if (backend == "asic") {
-        auto r = make_kr260_asic_transport(mmio_base);
-        if (!r) {
-            std::fprintf(stderr, "ERROR: KR260 ASIC bridge open failed: %s\n", r.error().message.c_str());
-            return 1;
-        }
-        tr = std::move(*r);
-    } else {
-        std::fprintf(stderr, "ERROR: unknown backend '%s'\n", backend.c_str());
-        return 2;
-    }
-
-    AsicClient client(std::move(tr));
-    if (auto r = client.reset(); !r) {
-        std::fprintf(stderr, "ERROR: reset failed: %s\n", r.error().message.c_str());
-        return 1;
-    }
-    auto info = client.info();
-    if (!info) {
-        std::fprintf(stderr, "ERROR: INFO failed: %s\n", info.error().message.c_str());
-        return 1;
-    }
-
-    std::printf("Penzai Bench  backend=%s  layout=%u rev=%u  sram=%uB  burst=%uB  lanes=%u  caps=0x%03X\n",
-                backend.c_str(), info->layout_profile, info->revision,
-                info->capacity_bytes, info->max_transfer_bytes, info->lanes, info->capabilities);
-
+struct Matmul {
+    uint32_t m = 4, n = 128, width = 512;
+    uint32_t k = 0, gpr = 0;
     ScaleGroup sg = ScaleGroup::K32;
-    const WeightFormat fmt = parse_format(fmt_str, sg);
-    const uint32_t gsize = (sg == ScaleGroup::K32) ? 32U : (sg == ScaleGroup::K64 ? 64U : 128U);
-    const uint32_t gpr = k / gsize;
+    WeightFormat fmt = WeightFormat::Q4_0;
 
+    bool prepare(std::string_view name) {
+        const auto format = parse_format(name, sg);
+        if (!format) return false;
+        fmt = *format;
+        const uint32_t group = sg == ScaleGroup::K32 ? 32u : sg == ScaleGroup::K64 ? 64u : 128u;
+        if (!width || width > UINT32_MAX - group + 1) return false;
+        gpr = (width + group - 1) / group;
+        k = gpr * group;
+        return bench::valid_shape(m, n, k);
+    }
+};
+
+int measure(const Matmul& job, AsicClient& client, RecordingTransport& tap, const DeviceInfo& info,
+            const std::string& backend, const bench::Options& opts, bool compare_overlap, bool batch) {
+    const auto [m, n, width, k, gpr, sg, fmt] = job;
     std::vector<int8_t> weights(static_cast<size_t>(n) * k);
-    std::vector<uint16_t> scales(static_cast<size_t>(n) * gpr, f32_to_f16_bits(0.125f));
-    std::vector<float> acts(static_cast<size_t>(m) * k);
+    std::vector<uint16_t> scales(static_cast<size_t>(n) * gpr, f32_to_f16_bits(batch ? 1.f : 0.125f));
     for (uint32_t r = 0; r < n; ++r) {
         for (uint32_t col = 0; col < k; ++col) {
             const size_t i = static_cast<size_t>(r) * k + col;
@@ -383,66 +336,183 @@ int main(int argc, char** argv) {
             }
         }
     }
-    for (size_t i = 0; i < acts.size(); ++i) {
-        acts[i] = std::cos(static_cast<float>(i) * 0.041f);
-    }
-
-    const auto depth = projection_tile_k(*info, n, k, fmt, sg);
+    const auto depth = projection_tile_k(info, n, k, fmt, sg);
     auto proj = pack_dense_projection(weights, scales, n, k, fmt, sg, depth);
-    auto qacts = quantize_activations_k32(acts, m, k);
-    if (!proj || !qacts) {
-        std::fprintf(stderr, "ERROR: packing/quantization failed\n");
+    if (!proj) {
+        std::fprintf(stderr, "Packing failed: %s\n", proj.error().message.c_str());
+        return 1;
+    }
+    QuantizedActivations qacts;
+    if (batch) {
+        // Match the unit scales used by project.cpp. Repeated scale bytes
+        // reduce SRAM uploads, which changes both traffic and cycle counts.
+        qacts = {m, k, std::vector<int8_t>(m * k), std::vector<uint16_t>(m * k / 32, f32_to_f16_bits(1.f))};
+        for (uint32_t r = 0; r < m; ++r)
+            for (uint32_t c = 0; c < width; ++c)
+                qacts.q8[r * k + c] = static_cast<int8_t>(static_cast<int>((r + c) % 255) - 127);
+    } else {
+        std::vector<float> acts(static_cast<size_t>(m) * width);
+        for (size_t i = 0; i < acts.size(); ++i) acts[i] = std::cos(static_cast<float>(i) * 0.041f);
+        if (!quantize_activations_k32_into(acts, m, width, k, qacts)) return 1;
+    }
+
+    std::vector<float> out(static_cast<size_t>(m) * n);
+    bench::Sample seq, overlap;
+    ProjectionMetrics metrics;
+    auto sequential = [&]() -> Status {
+        AsicTiler tiler(client, /*overlap_weights=*/false, /*collect_stats=*/!batch);
+        PENZAI_TRY_ASSIGN(metrics, tiler.execute_projection(*proj, qacts, out));
+        return Ok{};
+    };
+    if (!seq.measure(tap, opts, sequential)) return 1;
+    if (compare_overlap) {
+        std::vector<float> other(out.size());
+        auto overlapped = [&]() -> Status {
+            PENZAI_TRY_STATUS(AsicTiler(client, true).execute_projection(*proj, qacts, other));
+            return Ok{};
+        };
+        if (!overlap.measure(tap, opts, overlapped)) return 1;
+        if (std::memcmp(out.data(), other.data(), out.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "Overlapping uploads changed the output bits\n");
+            return 1;
+        }
+    }
+
+    if (opts.json) {
+        std::printf("{\"m\":%u,\"n\":%u,\"k\":%u,\"padded_k\":%u,\"tile_k\":%u,\"tiles\":%" PRIu64 ",",
+                    m, n, width, k, proj->tile_k, metrics.tiles_executed);
+        seq.fields(backend == "asic-sim");
+        if (batch)
+            std::printf(",\"tile_n\":%u,\"layout_profile\":%u,\"revision\":%u",
+                        proj->tile_n, info.layout_profile, info.revision);
+        else if (backend != "cpu-ref")
+            std::printf(",\"eng_compute\":%" PRIu64 ",\"eng_wait\":%" PRIu64 ",\"sram_ops\":%" PRIu64,
+                        metrics.engine_cycles_compute, metrics.engine_cycles_wait, metrics.sram_ops);
+        if (compare_overlap) {
+            std::printf(",\"overlap\":{\"bit_exact\":true,");
+            overlap.fields(backend == "asic-sim");
+            std::printf("}");
+        }
+        std::puts("}");
+        return !opts.capture || bench::capture(tap, out) ? 0 : 1;
+    }
+    std::printf("Penzai Bench  backend=%s  layout=%u rev=%u  sram=%uB  lanes=%u\n",
+                backend.c_str(), info.layout_profile, info.revision, info.capacity_bytes, info.lanes);
+    std::printf("Projection    fmt=%s  shape=(%u x %u x %u)  padded_k=%u  tile_k=%u  tiles=%" PRIu64 "\n",
+                format_name(fmt), m, n, width, k, proj->tile_k, metrics.tiles_executed);
+    std::printf("Sequential    wall=%.4f ms  rtl_cycles=%" PRIu64 "  eng_compute=%" PRIu64 "  eng_wait=%" PRIu64
+                "  sram_ops=%" PRIu64 "\n", seq.wall_ms, seq.cycles, metrics.engine_cycles_compute,
+                metrics.engine_cycles_wait, metrics.sram_ops);
+    if (compare_overlap)
+        std::printf("Ping-Pong     bit_exact=YES  wall=%.4f ms  rtl_cycles=%" PRIu64 "  max_active_banks=%u\n",
+                    overlap.wall_ms, overlap.cycles, tap.max_active_banks());
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bench::Options opts;
+    std::string backend = "asic-sim";
+    std::string fmt_str;
+    std::string model_path;
+    uint64_t mmio_base = 0xA0010000ULL;
+    Matmul job;
+    uint32_t decode_tokens = 64;
+    uint32_t prefill_tokens = 8;
+    uint32_t kv_cap = 4096;
+    bool batch = false;
+    bool show_metrics = false;
+    bool compare_overlap = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--help" || arg == "-h") {
+            print_usage(argv[0]);
+            return 0;
+        } else if (arg == "--overlap") {
+            compare_overlap = true;
+        } else if (arg == "--batch") {
+            batch = opts.json = true;
+        } else if (arg == "--metrics") {
+            show_metrics = true;
+        } else if (arg == "--backend" && i + 1 < argc) {
+            backend = argv[++i];
+        } else if (arg == "--format" && i + 1 < argc) {
+            fmt_str = argv[++i];
+        } else if (arg == "--mmio" && i + 1 < argc) {
+            mmio_base = std::strtoull(argv[++i], nullptr, 0);
+        } else if (arg == "--model" && i + 1 < argc) {
+            model_path = argv[++i];
+        } else if (arg == "--tokens" && i + 1 < argc) {
+            if (!bench::number(argv[++i], decode_tokens)) return 2;
+        } else if (arg == "--prefill" && i + 1 < argc) {
+            if (!bench::number(argv[++i], prefill_tokens)) return 2;
+        } else if (arg == "--kv" && i + 1 < argc) {
+            if (!bench::number(argv[++i], kv_cap)) return 2;
+        } else if (arg == "--m" && i + 1 < argc) {
+            if (!bench::number(argv[++i], job.m)) return 2;
+        } else if (arg == "--n" && i + 1 < argc) {
+            if (!bench::number(argv[++i], job.n)) return 2;
+        } else if (arg == "--k" && i + 1 < argc) {
+            if (!bench::number(argv[++i], job.width)) return 2;
+        } else if (!opts.parse(i, argc, argv)) {
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (backend == "fpga") {
+        if (batch || opts.capture || compare_overlap || opts.repeat != 1 || opts.warmup ||
+            uint64_t{prefill_tokens} + decode_tokens > kv_cap) return 2;
+        return run_fpga_bench(model_path, mmio_base, decode_tokens, prefill_tokens, kv_cap, fmt_str, show_metrics, opts.json);
+    }
+    if ((backend == "asic" && compare_overlap) ||
+        (opts.capture && (compare_overlap || opts.warmup || opts.repeat != 1)) ||
+        (batch && (opts.capture || compare_overlap || opts.warmup || opts.repeat != 1))) {
+        std::fprintf(stderr, "Incompatible benchmark options\n");
+        return 2;
+    }
+
+    // The CLI handles JSON and IDs. Only validated dimensions and format cross this pipe.
+    auto next = [&]() {
+        if (batch && !(std::cin >> job.m >> job.n >> job.width >> fmt_str)) return false;
+        return job.prepare(fmt_str.empty() ? "q4" : fmt_str);
+    };
+    if (batch) {
+        std::signal(SIGPIPE, SIG_IGN);
+        if ((std::cin >> std::ws).eof()) return 0;
+    }
+    if (!next()) {
+        std::fprintf(stderr, "Invalid format or benchmark shape\n");
+        return 2;
+    }
+
+    auto transport = open_transport(backend, mmio_base);
+    if (!transport) {
+        std::fprintf(stderr, "Cannot open %s: %s\n", backend.c_str(), transport.error().message.c_str());
+        return 1;
+    }
+    auto recorder = std::make_unique<RecordingTransport>(std::move(*transport), opts.capture);
+    auto& tap = *recorder;
+    AsicClient client(std::move(recorder));
+    if (auto r = client.reset(); !r) {
+        std::fprintf(stderr, "ERROR: reset failed: %s\n", r.error().message.c_str());
+        return 1;
+    }
+    auto info = client.info();
+    if (!info) {
+        std::fprintf(stderr, "ERROR: INFO failed: %s\n", info.error().message.c_str());
         return 1;
     }
 
-    std::vector<float> out_seq(static_cast<size_t>(m) * n, 0.0f);
-
-    // 1. Sequential mode
-    const uint64_t cyc_seq_0 = client.transport().total_cycles();
-    const auto t0 = std::chrono::steady_clock::now();
-    auto m_seq = AsicTiler(client).execute_projection(*proj, *qacts, out_seq);
-    const auto t1 = std::chrono::steady_clock::now();
-    const uint64_t cyc_seq = client.transport().total_cycles() - cyc_seq_0;
-    if (!m_seq) {
-        std::fprintf(stderr, "ERROR: sequential execute failed: %s\n", m_seq.error().message.c_str());
-        return 1;
+    int rc = 0;
+    while (true) {
+        rc = measure(job, client, tap, *info, backend, opts, compare_overlap, batch);
+        if (rc || !batch) break;
+        if (std::fflush(stdout)) { rc = 1; break; }
+        if ((std::cin >> std::ws).eof()) break;
+        if (!next()) { rc = 2; break; }
     }
-
-    const double seq_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    std::printf("Projection    fmt=%s  shape=(%u x %u x %u)  tile_k=%u  tiles=%zu\n",
-                format_name(fmt), m, n, k, proj->tile_k, proj->tiles.size());
-    std::printf("Sequential    wall=%.2f ms  rtl_cycles=%llu  eng_compute=%llu  eng_wait=%llu  sram_ops=%llu\n",
-                seq_ms, static_cast<unsigned long long>(cyc_seq),
-                static_cast<unsigned long long>(m_seq->engine_cycles_compute),
-                static_cast<unsigned long long>(m_seq->engine_cycles_wait),
-                static_cast<unsigned long long>(m_seq->sram_ops));
-    if (!compare_overlap) return client.transport().max_active_banks() <= 1 ? 0 : 1;
-
-    std::vector<float> out_pp(out_seq.size(), 0.0f);
-    const uint64_t cyc_pp_0 = client.transport().total_cycles();
-    const auto t2 = std::chrono::steady_clock::now();
-    auto m_pp = AsicTiler(client, /*overlap_weights=*/true).execute_projection(*proj, *qacts, out_pp);
-    const auto t3 = std::chrono::steady_clock::now();
-    const uint64_t cyc_pp = client.transport().total_cycles() - cyc_pp_0;
-    if (!m_pp) {
-        std::fprintf(stderr, "ERROR: ping-pong execute failed: %s\n", m_pp.error().message.c_str());
-        return 1;
-    }
-
-    size_t mismatches = 0;
-    for (size_t i = 0; i < out_seq.size(); ++i) {
-        if (f32_to_bits(out_seq[i]) != f32_to_bits(out_pp[i])) ++mismatches;
-    }
-
-    const double pp_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    const double cycles_saved_pct = (cyc_seq > 0)
-        ? 100.0 * (static_cast<double>(cyc_seq) - static_cast<double>(cyc_pp)) / static_cast<double>(cyc_seq)
-        : 0.0;
-
-    std::printf("Overlap comparison  bit_exact=%s\n", mismatches == 0 ? "YES" : "NO");
-    std::printf("Ping-Pong     wall=%.2f ms  rtl_cycles=%llu  cycles_saved=%.1f%%  max_active_banks=%u\n",
-                pp_ms, static_cast<unsigned long long>(cyc_pp), cycles_saved_pct,
-                client.transport().max_active_banks());
-
-    return (mismatches == 0 && client.transport().max_active_banks() <= 1) ? 0 : 1;
+    return bench::finish(tap) ? rc : 1;
 }

@@ -112,7 +112,7 @@ if (( ! PENZAI_ONLY )) || [[ ! -f "$LLAMA_BUILD/bin/libggml-base.so" ]]; then
   cp -P "$LLAMA_BUILD"/bin/libggml*.so* "$BUNDLE/"
 fi
 
-echo "== Cross-compiling Penzai v2 (penzai_bench, audio_ffn, libggml-penzai.so) for KR260 =="
+echo "== Cross-compiling Penzai v2 (penzai, native helpers, libggml-penzai.so) for KR260 =="
 cmake -S "$REPO_ROOT" -B "$PENZAI_BUILD" -G Ninja \
   -DCMAKE_SYSTEM_NAME=Linux \
   -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
@@ -128,8 +128,9 @@ cmake -S "$REPO_ROOT" -B "$PENZAI_BUILD" -G Ninja \
   -DPENZAI_WITH_GGML=ON \
   -DPENZAI_LLAMA_SRC_DIR="$LLAMA_SRC" \
   -DPENZAI_GGML_LIB_DIR="$LLAMA_BUILD/bin"
-cmake --build "$PENZAI_BUILD" --target penzai_bench audio_ffn ggml-penzai -j
-cp -P "$PENZAI_BUILD/penzai_bench" "$PENZAI_BUILD/audio_ffn" "$PENZAI_BUILD/libggml-penzai.so" "$BUNDLE/"
+cmake --build "$PENZAI_BUILD" --target penzai_project penzai_bench audio_ffn ggml-penzai -j
+cmake --install "$PENZAI_BUILD" --prefix "$REPO_ROOT/build/kr260-bundle"
+cp -P "$PENZAI_BUILD/libggml-penzai.so" "$BUNDLE/"
 ls -lh "$BUNDLE/"
 
 if (( DEPLOY )); then

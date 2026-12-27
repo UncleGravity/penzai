@@ -75,6 +75,7 @@
               ./CMakeLists.txt
               ./runtime
               ./apps
+              ./penzai
               ./tests
             ];
           };
@@ -111,7 +112,9 @@
             installPhase = ''
               runHook preInstall
               mkdir -p "$out/bin" "$out/lib"
-              cp penzai_bench audio_ffn "$out/bin/"
+              cmake --install . --prefix "$out"
+              substituteInPlace "$out/bin/penzai" --replace-fail 'set -eu' 'set -eu
+              export PATH="${pkgs.lib.makeBinPath [ pkgs.python3 pkgs.uv pkgs.coreutils pkgs.openssh ]}:$PATH"'
               cp libggml-penzai.${soExt} libpenzai_runtime.a "$out/lib/"
               runHook postInstall
             '';
@@ -169,25 +172,18 @@
               REMOTE_DIR="''${PENZAI_REMOTE_DIR:-/opt/penzai}"
               PORT="''${PENZAI_PORT:-8080}"
               BACKEND="''${PENZAI_BACKEND:-fpga}"
+              case "$BACKEND" in
+                fpga) DEVICE=PenzaiFPGA0 ;;
+                cpu-ref|asic) DEVICE=PenzaiASIC0 ;;
+                *) echo "Expected PENZAI_BACKEND=fpga, cpu-ref or asic" >&2; exit 2 ;;
+              esac
               echo "== forwarding http://127.0.0.1:$PORT -> $BOARD (PENZAI_BACKEND=$BACKEND) =="
               exec ssh "''${SSH_ARGS[@]}" -o ServerAliveInterval=15 \
                 -L "127.0.0.1:$PORT:127.0.0.1:$PORT" "$BOARD" \
                 "sudo PENZAI_BACKEND='$BACKEND' GGML_BACKEND_PATH='$REMOTE_DIR/bin/libggml-penzai.so' \
-                 '$REMOTE_DIR/bin/llama-server' --device PenzaiFPGA0 -ngl 999 --temp 0 --no-warmup \
+                 '$REMOTE_DIR/bin/llama-server' --device '$DEVICE' -ngl 999 --temp 0 --no-warmup \
                  --parallel 1 --no-context-shift --cache-ram 0 \
                  --host 127.0.0.1 --port '$PORT' $*"
-            '';
-          };
-
-          bench-kr260 = pkgs.writeShellApplication {
-            name = "bench-kr260";
-            runtimeInputs = [ pkgs.openssh ];
-            text = ''
-              set -euo pipefail
-              ${sshHelper}
-              BOARD="''${BOARD:-ubuntu@192.168.1.50}"
-              REMOTE_DIR="''${PENZAI_REMOTE_DIR:-/opt/penzai}"
-              exec ssh "''${SSH_ARGS[@]}" "$BOARD" "sudo '$REMOTE_DIR/bin/penzai_bench' $*"
             '';
           };
 
@@ -199,20 +195,17 @@
         in
         {
           packages = {
-            inherit llama-cpp penzai deploy-kr260 sync-models serve-kr260 bench-kr260;
+            inherit llama-cpp penzai deploy-kr260 sync-models serve-kr260;
             llama-cli = llama-cli-local;
             default = penzai;
           };
 
           apps = {
-            default = mkApp penzai "penzai_bench" "Run standalone Penzai hardware/emulator benchmark";
-            penzai-bench = mkApp penzai "penzai_bench" "Run standalone Penzai hardware/emulator benchmark";
-            audio-ffn = mkApp penzai "audio_ffn" "Run standalone FastConformer ternary audio FFN";
+            default = mkApp penzai "penzai" "Run Penzai models and benchmark Shohin";
             llama-cli = mkApp llama-cli-local "llama-cli" "Stock llama.cpp v1.1.0 CLI with libggml-penzai";
             deploy-kr260 = mkApp deploy-kr260 "deploy-kr260" "Sync and build Penzai v2 on KR260 over SSH";
             sync-models = mkApp sync-models "sync-models" "Rsync GGUF models to KR260";
             serve-kr260 = mkApp serve-kr260 "serve-kr260" "Run stock llama-server on KR260 with SSH port forward";
-            bench-kr260 = mkApp bench-kr260 "bench-kr260" "Run penzai_bench on KR260 over SSH";
           };
 
           devShells.default = pkgs.mkShell {
@@ -230,6 +223,7 @@
                })
                else pkgs.verilator)
               pkgs.python3
+              pkgs.uv
               pkgs.yosys
               pkgs.sby
               pkgs.boolector

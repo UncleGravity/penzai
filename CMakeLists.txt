@@ -176,6 +176,11 @@ if(PENZAI_WITH_GGML AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/ggml/ggml_pe
 endif()
 
 # ==================== Standalone Apps (Zero llama.cpp Dependency) ====================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/apps/project.cpp")
+    add_executable(penzai_project apps/project.cpp)
+    target_link_libraries(penzai_project PRIVATE penzai_runtime penzai_warnings)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/apps/penzai_bench.cpp")
     add_executable(penzai_bench apps/penzai_bench.cpp)
     target_link_libraries(penzai_bench PRIVATE penzai_runtime penzai_warnings)
@@ -185,6 +190,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/apps/audio_ffn.cpp")
     add_executable(audio_ffn apps/audio_ffn.cpp)
     target_link_libraries(audio_ffn PRIVATE penzai_runtime penzai_warnings)
 endif()
+
+install(PROGRAMS penzai DESTINATION bin)
+install(TARGETS penzai_project penzai_bench audio_ffn RUNTIME DESTINATION bin/_penzai)
+install(FILES apps/entry.py DESTINATION bin/_penzai)
+install(DIRECTORY apps/cli DESTINATION bin/_penzai FILES_MATCHING PATTERN "*.py" PATTERN "__pycache__" EXCLUDE)
 
 # ==================== Unit & Co-Simulation Tests ====================
 if(PENZAI_BUILD_TESTS)

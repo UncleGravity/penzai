@@ -1,66 +1,83 @@
-# Penzai v2
+# Penzai
 
-Penzai is a C++20 inference runtime for two systems built around the AMD KR260.
-The **resident FPGA engine** executes a supported transformer graph in programmable
-logic. The **ASIC bridge** sends matrix tiles to Shohin, a GF180MCU accelerator.
-They use different FPGA images. You can exercise the ASIC path locally with
-generated data, without a board or a model download.
+Penzai runs inference on a CPU, a simulated [Shohin](https://github.com/UncleGravity/penzai-silicon)
+accelerator or a chip connected to an AMD KR260. The same C++20 runtime packs weights,
+splits a layer across 16 KiB of SRAM and submits the commands. A separate FPGA image
+runs a supported Bonsai graph directly on the KR260.
 
-| Backend | What runs | Hardware |
-| --- | --- | --- |
-| `cpu-ref` | C++ reference for the ASIC command protocol and arithmetic | None |
-| `asic-sim` | Profile 2 Rev 3 endpoint RTL in Verilator, with behavioral SRAM | None |
-| `asic` | Same host commands over the polling AXI-Lite bridge | KR260, compatible carrier and chip |
-| `fpga` | Resident transformer engine with weights and command plan in DDR | KR260 |
+## Run an audio classifier
 
-**Before loading a bridge image**, check the [board and reset procedure](docs/deployment.md#polling-bridge).
-The bridge drives J21.11 low even when disarmed. On the Shohin carrier
-**keep R80 fitted** and use the four-byte bridge staged by `penzai-silicon`.
-This repository's direct FPGA build targets the historical fixture only.
+From the repository root with [uv](https://docs.astral.sh/uv/) installed, generate a
+small model, three WAVs and labels. This deterministic example distinguishes low
+and high tones and rejects silence. It needs no private weights or hardware.
+Generate the example once in a fresh directory.
+
+```sh
+uv run examples/tone.py
+./penzai run build/tone build/tone/high.wav
+./penzai eval build/tone --dataset build/tone/clips.csv
+```
+
+Expect `high`, two correct tones and zero false triggers on one silent clip.
+This checks the inference path. It says nothing about speech accuracy.
 
 ## Run one tile
 
-Use a C++20 compiler, CMake 3.22 or newer and Verilator. The Nix development
-shell provides the build tools. For RTL simulation, place `penzai/` and
-`penzai-silicon/` beside each other. For a different checkout location, use
-`-DPENZAI_WAFERSPACE_DIR=/path/to/penzai-silicon`. If you moved an existing
-checkout, pass this option once to update its cached path.
-Run from the Penzai root.
+For simulated hardware put this checkout beside `penzai-silicon/`. With flakes
+enabled, run `nix develop` in Penzai, then build the native helpers.
 
 ```sh
-nix develop
-cmake -S . -B build/quick -DPENZAI_WITH_VERILATOR=ON -DPENZAI_SANITIZERS=OFF
+cmake -S . -B build/quick -DCMAKE_BUILD_TYPE=Release -DPENZAI_WITH_VERILATOR=ON -DPENZAI_SANITIZERS=OFF
 cmake --build build/quick --parallel 3
 ctest --test-dir build/quick -L cpp --output-on-failure
-./build/quick/penzai_bench --backend cpu-ref  --format q2 --m 1 --n 16 --k 64
-./build/quick/penzai_bench --backend asic-sim --format q2 --m 1 --n 16 --k 64
+./penzai info
+./penzai bench matmul --m 1 --n 16 --k 64 --format q2 --backend cpu-ref
+./penzai bench matmul --m 1 --n 16 --k 64 --format q2 --backend asic-sim
 ```
 
-Look for `Penzai Verilator RTL enabled` during configuration. CMake can fall back
-to a software build if Verilator or its RTL inputs are missing. For CPU-only use,
-set `-DPENZAI_WITH_VERILATOR=OFF` and skip the last command.
+Without Nix, use CMake 3.22+, a C++20 compiler, Python 3.11+ and Verilator.
+Set `-DPENZAI_WAFERSPACE_DIR=/path/to/penzai-silicon` for another RTL location.
+If CMake cannot find the RTL or Verilator it can still build the reference backend.
+Check `./penzai info` for `asic-sim`. Use `PENZAI_BIN` to select another build.
 
-The example maps one row of 64 inputs to 16 outputs. Two K32 dots per output
-share a weight scale. Expect `layout=2 rev=3`, `tiles=1` and a `Sequential`
-timing row. The host waits for completion before uploading the next weight
-tile. The `test_asic_wire` test compares RTL against the C++ reference.
-Use [a larger simulated projection with `--overlap`](docs/cli.md) to compare
-the two schedules.
+## Compare architectures before training
 
-## Where to look
+With the simulator built, run `python3 examples/measure.py` to compare 20 pairs
+of encoder and hidden widths. The CSV reports measured RTL cycles, tiles and
+traffic for the feed-forward projections. See the [architecture search guide](docs/architecture-search.md)
+to adapt the example to another model.
 
-| Goal | Entry point |
+## Check a complete decision
+
+```sh
+./penzai inspect build/tone --input build/tone/high.wav --layers
+./penzai run build/tone build/tone/high.wav --backend asic-sim --profile
+./penzai run build/tone build/tone/high.wav --backend cpu-ref --capture build/ref
+./penzai run build/tone build/tone/high.wav --backend asic-sim --capture build/rtl
+../penzai-silicon/accord check build/rtl
+../penzai-silicon/accord diff build/ref build/rtl
+```
+
+Choose fresh directories for captures. The last two commands require the companion
+checkout with the Accord CLI. Ordinary inference has no Accord dependency.
+
+| Backend | What runs |
 | --- | --- |
-| Trace a projection from the application to SRAM | [Architecture](docs/architecture.md), [packing](runtime/core/packing.cpp), [tiler](runtime/core/asic_tiler.cpp) |
-| Run the benchmark or audio feed-forward example | [Applications and CLI](docs/cli.md), [apps](apps/) |
-| Integrate stock `llama.cpp` | [ggml plugin](runtime/ggml/), [plugin test](docs/verification.md#plugin) |
-| Inspect the hardware interface | [Drivers](runtime/drivers/), [ASIC bridge](fpga/bridge/), [resident engine](fpga/rtl/) |
-| Check a change | [Verification](docs/verification.md), [tests](tests/) |
-| Build firmware or deploy software | [KR260 deployment](docs/deployment.md), [Vivado setup](fpga/build/README.md) |
+| `cpu` | Original ONNX graph, including the model's own quantization |
+| `cpu-ref` | Split model with Penzai's software implementation of Shohin commands |
+| `asic-sim` | Split model with the Verilated endpoint and behavioral SRAM |
+| `asic` | Split model with physical Shohin over the KR260 polling bridge |
 
-## Reviewed source pair
+Read the [deployment guide](docs/deployment.md) before connecting hardware.
+The Shohin carrier requires its own four-byte bridge and R80 fitted. Physical
+execution still needs bench validation.
 
-The physical review paired Penzai `3eb6c0a5f793e982fabd90eebc1da6063ae7050f`
-with Shohin development commit `d2e01fed153ee4df17d7598537768aab918e07ab`.
-The `shohin-mask05` tag in `penzai-silicon` includes the layout records and
-`docs/project-status.md` describes the simulations and operating limits.
+## Reference
+
+- [CLI and model packages](docs/cli.md) · [Interpreting measurements](docs/metrics.md)
+- [Runtime architecture](docs/architecture.md) · [Verification](docs/verification.md)
+- [ggml plugin](runtime/ggml/) · [FPGA build and deployment](fpga/build/README.md)
+
+The [reviewed physical pairing](https://github.com/UncleGravity/penzai-silicon/tree/shohin-mask05)
+used Penzai `3eb6c0a5f793e982fabd90eebc1da6063ae7050f` and Shohin
+`d2e01fed153ee4df17d7598537768aab918e07ab`. New software needs its own tests.

@@ -4,7 +4,7 @@
 #
 # Verifies:
 #   1. Expected FPGA app ('penzai') is loaded in xmutil slot 0.
-#   2. Standalone penzai_bench --backend fpga achieves deterministic first token (271)
+#   2. Standalone penzai bench fpga achieves deterministic first token (271)
 #      and decode throughput >= MIN_DECODE_TPS (default 19.0 tok/s).
 #   3. Stock unpatched llama-server v1.1.0 + libggml-penzai.so answers two sequential
 #      /v1/chat/completions HTTP requests accurately ('4' and 'Tokyo') with KV reuse.
@@ -33,26 +33,22 @@ ssh "${SSH_ARGS[@]}" "$BOARD" "sudo xmutil listapps | awk '\$1 == \"penzai\" && 
   exit 1
 }
 
-echo "== [2/3] Running standalone penzai_bench --backend fpga =="
+echo "== [2/3] Running penzai bench fpga =="
 BENCH_OUT="$(ssh "${SSH_ARGS[@]}" "$BOARD" \
-  "sudo '$REMOTE_DIR/bin/penzai_bench' --backend fpga --model '$MODEL' --prefill 8 --tokens 64")"
+  "'$REMOTE_DIR/bin/penzai' bench fpga --json --model '$MODEL' --prefill 8 --tokens 64")"
 echo "$BENCH_OUT"
 
 python3 - "$BENCH_OUT" "$EXPECTED_FIRST_TOK" "$MIN_DECODE_TPS" <<'PY'
-import re, sys
+import json, sys
 
-out, exp_tok, min_tps = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
-m_tok = re.search(r"first_tok=(\d+)", out)
-m_dec = re.search(r"Decode\s*\(\d+\s*tok\)\s*wall=[\d.]+\s*ms\s*\(([\d.]+)\s*tok/s", out)
-if not m_tok or not m_dec:
-    sys.exit("FAIL: could not parse first_tok or decode tok/s from penzai_bench output")
-got_tok = int(m_tok.group(1))
-got_tps = float(m_dec.group(1))
+out, exp_tok, min_tps = json.loads(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
+got_tok = out["first_token"]
+got_tps = out["tokens_per_s"]
 if got_tok != exp_tok:
-    sys.exit(f"FAIL: penzai_bench first_tok={got_tok}, expected {exp_tok}")
+    sys.exit(f"FAIL: penzai bench fpga first_tok={got_tok}, expected {exp_tok}")
 if got_tps < min_tps:
-    sys.exit(f"FAIL: penzai_bench decode={got_tps:.2f} tok/s < threshold {min_tps:.2f} tok/s")
-print(f"OK: penzai_bench deterministic first_tok={got_tok}, decode={got_tps:.2f} tok/s (>= {min_tps:.2f})")
+    sys.exit(f"FAIL: penzai bench fpga decode={got_tps:.2f} tok/s < threshold {min_tps:.2f} tok/s")
+print(f"OK: penzai bench fpga deterministic first_tok={got_tok}, decode={got_tps:.2f} tok/s (>= {min_tps:.2f})")
 PY
 
 echo "== [3/3] Running stock llama-server v1.1.0 + libggml-penzai.so HTTP check =="

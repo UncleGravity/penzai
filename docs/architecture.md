@@ -6,7 +6,11 @@ the device.
 
 ## ASIC matrix engine
 
-Follow a projection through the Profile 2 Rev 3 accelerator.
+The [speech runner](../apps/cli/speech.py) uses the exported graph's per-row
+quantizer with ties to even. The [native worker](../apps/project.cpp) sends
+INT8 activations and Q2 weights with unit scales. It returns exact integer
+sums and the host graph applies the original scales and bias. The standalone
+FFN kernel and ggml use a different input convention, described below.
 
 1. [Packing](../runtime/core/packing.cpp) groups output columns into panels of 16
    and separates packed weights from FP16 scales. The host quantizes each group

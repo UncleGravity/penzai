@@ -10,6 +10,7 @@ BOARD ?= ubuntu@192.168.1.50
 help:
 	@echo "Penzai v2 targets:"
 	@echo "  make test              Build & run C++20 + Verilator ASIC/bridge co-sim tests (ASan+UBSan)"
+	@echo "  make test-cli          Run the public audio and kernel regressions (requires uv)"
 	@echo "  make test-plugin       Build stock llama.cpp ggml + libggml-penzai and run test_ggml_plugin"
 	@echo "  make regmap            Regenerate engine_regs.{hpp,vh}, address map, and Flash LUTs"
 	@echo "  make rtl-lint          Run regmap check, source closure, engine & ASIC bridge Verilator lint"
@@ -18,7 +19,7 @@ help:
 	@echo "  make rtl-qor           Run Yosys synthesis QoR checks in parallel"
 	@echo "  make kr260-deploy      Cross-compile Penzai v2 on host (~3s) and rsync to $(BOARD)"
 	@echo "  make kr260-deploy-all  Cross-compile stock llama.cpp v1.1.0 + Penzai v2 and rsync to $(BOARD)"
-	@echo "  make kr260-smoke       Run live KR260 HIL smoke test (penzai_bench + llama-server HTTP)"
+	@echo "  make kr260-smoke       Run live KR260 HIL smoke test (penzai bench fpga + llama-server HTTP)"
 	@echo "  make clean             Remove local build/ directory"
 
 configure:
@@ -29,6 +30,12 @@ build: configure
 
 test: build
 	ctest --test-dir $(BUILD_DIR) -L cpp --output-on-failure -j
+
+.PHONY: test-cli
+test-cli: build
+	@PENZAI_BIN="$(abspath $(BUILD_DIR))" ./penzai info | grep -q asic-sim || { echo "test-cli requires Verilator and Shohin RTL"; exit 1; }
+	PENZAI_BIN="$(abspath $(BUILD_DIR))" uv run --python 3.11 --with numpy==2.4.6 \
+		python -B -m unittest discover -s tests -p 'test_*.py'
 
 test-plugin:
 	@test -n "$(LLAMA_CPP_SRC)" || { echo "Set LLAMA_CPP_SRC=/path/to/llama.cpp (stock v1.1.0+)" >&2; exit 2; }

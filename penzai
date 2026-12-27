@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export PYTHONDONTWRITEBYTECODE=1
+if [ -f "$root/apps/entry.py" ]; then
+    entry=$root/apps/entry.py
+else
+    entry=$root/_penzai/entry.py
+    export PENZAI_BIN="${PENZAI_BIN:-$root/_penzai}"
+fi
+# Kernel tools and discovery work with the system Python alone.
+cmd=${1:-}
+if [ "$cmd" = --json ]; then cmd=${2:-}; fi
+case "$cmd" in
+    run|eval|inspect)
+        if [ -z "${PENZAI_PYTHON:-}" ] && command -v uv >/dev/null; then
+            exec uv run --script "$entry" "$@"
+        fi ;;
+esac
+exec "${PENZAI_PYTHON:-python3}" -B "$entry" "$@"

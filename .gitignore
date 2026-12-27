@@ -8,3 +8,5 @@ result
 result-*
 obj_dir/
 compile_commands.json
+__pycache__/
+/runs/

@@ -1,63 +1,48 @@
-# Metrics
+# Interpreting measurements
 
-Metrics are selected for runs and benchmarks with `--metrics
-none|summary|full`. The selection changes recorder readout and transport only;
-it does not change the compiled datapath counters.
+Use `--profile` for detail and `--json` for the complete record. The defaults
+are zero warmups and one timed sample. Use several repeats on the same host
+when comparing optimizations. Record a separate untimed capture for Accord.
 
-| Level | Production behavior |
+| Field | Meaning |
 | --- | --- |
-| `none` | validate the frozen recorder envelope and acknowledge it without indexed counter reads |
-| `summary` | read and return the 40-counter lean production bank |
-| `full` | reserved until a versioned diagnostic-bank payload exists; reject |
+| `median_ms` | Median elapsed wall time of timed iterations on the executing host |
+| `rtl_cycles` | Clocks counted in simulated endpoint transactions |
+| `device_ms_at_25mhz` | RTL cycles divided by 25,000, a modeled device time |
+| `sent`, `received` | V3 bytes, including commands, payloads, replies and checksums during the measured work |
+| `tiles` | Number of jobs launched on the accelerator |
 
-`run` defaults to `none`. `serve` is fixed to `none` because llama-server has no
-current consumer for backend snapshots; server metrics require a future logging
-or HTTP endpoint. Both benchmark commands default to at least `summary`.
+## Complete inference
 
-## Output
+`run` measures the feature frontend through the final graph outputs. File I/O,
+resampling, ONNX session creation, worker startup, reset and device discovery
+are outside the timed interval. A remote run reports time on the KR260. SSH
+startup and copying files are outside it.
 
-Every completed `penzai run` or benchmark emits a stable `benchmark_result`
-record. Instrumented runs also emit `metrics_summary schema=1` with prompt and
-generation counts, prefill tiles, decode executions, host wall time, device
-time, first-token time, output first-token time, and total engine cycles.
+The profile shows the actual sample nearest the median. Each projection reports
+the logical shape, padded depth, native packing time, native execution time,
+wire bytes and total call time including Python and pipe overhead. These times
+overlap in scope. Do not add wall time to the modeled device time.
 
-`benchmark hardware` additionally emits one `hardware_metric schema=1` record
-per metric for each `prefill` and `decode` phase:
+The split export is evaluated up to each requested activation and then once
+for its outputs. Its host time includes repeated ONNX work. The reported host
+buffer bytes count the retained INT32 projection results only. Neither this
+count nor the standalone kernel's workspace measures process peak memory.
 
-```text
-hardware_metric schema=1 phase=prefill id=33 name=projection_drain_cycles value=123 overflow=false
-```
+## Kernel benchmarks
 
-The stable IDs cover:
+`bench` prepares weights before timing. Matmul reads device counters. FFN skips
+those extra transfers, includes host quantization, bias and SiLU, and checks
+the result against a floating-point layer after timing. `workspace_bytes`
+counts reserved INT8 codes, FP16 scales and FP32 results. `reused_buffers`
+compares the storage addresses used by both projections without exporting them.
 
-- total and control cycles
-- cycles and call counts for embedding, normalization, QKV/RoPE, KV append,
-  attention, residual projections, feed-forward work, final normalization, and
-  the LM head
-- projection weight beats, source starvation, consumer blocking, selector
-  fullness and high-water mark, Q8 request/response waits, drain, and bank waits
-- weight and history AXI reads, weight-port gaps and skew, and KV AXI writes
+Batch matmul uses synthetic INT8 inputs, constant unit scales and sequential
+execution without per-tile STATS reads. This matches the speech offload schedule
+for Q2. The single matmul benchmark quantizes generated floating-point inputs
+and reads hardware counters. Its traffic and cycles can differ. Scale uploads
+depend on repeated values, so recheck workloads that use varying scales. Every
+batch request starts with fresh tiler state in the same device session.
 
-The exact ID-to-name mapping is defined in `shared/engine/metrics.zig` and is
-part of metrics schema 1.
-
-## Recorder contract
-
-The production recorder exposes schema `0x00010000`, capability word
-`0x00280B1D`, 11 stages, and 40 stable metrics. Each execution freezes one
-snapshot tagged with its command. The driver validates schema, capabilities,
-tag, status, and outcome before acknowledging it. With instrumentation enabled,
-it also reads every indexed metric and checks overflow state. Total cycles is
-u64, stage-call metrics 13 through 23 are saturating u8, selector high-water
-metric 28 is u3, and the remaining metrics are saturating u32.
-
-The daemon advertises metrics schema 1 and summary support in `inspect device`.
-`full` is reserved until a versioned diagnostic-bank payload and selector are
-defined; current software does not advertise it, even if an experimental image
-sets the reserved hardware capability bit. Any schema, count, tag, outcome, or
-capability mismatch fails the request instead of returning partial measurements.
-
-Host wall time includes software, TCP, and output work. Device time converts
-engine cycles using the clock reported by the daemon. Keep both: their
-difference is the fastest way to separate datapath limits from host or transport
-overhead. Qualification should also reject counter overflow.
+The independent FPGA benchmark reports prefill time, decode throughput and
+the first token. `--profile --json` includes the available engine snapshots.

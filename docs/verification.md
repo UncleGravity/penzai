@@ -15,6 +15,20 @@ still produce a working software build.
 The physical ASIC transport still needs a bench test. The
 [deployment guide](deployment.md) lists the board prerequisites.
 
+## Public CLI regression
+
+Run `make test-cli` with uv and the sibling RTL checkout. It requires Verilator
+and checks the generated tone model, rejection, packing, traffic estimates,
+CLI argument handling and CPU versus RTL execution. SSH is mocked.
+
+With the companion Accord CLI, use the following to also check each capture
+and reject a corrupted payload. The public model and WAVs are regenerated
+in a temporary directory. No board or private recordings are needed.
+
+```sh
+ACCORD="$PWD/../penzai-silicon/accord" make test-cli
+```
+
 ## Development checks
 
 Run from the root in `nix develop`. These Make targets use `build/dev` by
