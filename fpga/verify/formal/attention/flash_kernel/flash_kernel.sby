@@ -40,7 +40,8 @@ pipeline_prove: mode prove
 pipeline_prove: depth 4
 
 [engines]
-prove: abc pdr
+# Prove that no assertion can fail. Combining the bad outputs lets PDR share one invariant.
+prove: abc scorr; dc2; orpos; pdr -t
 completion: abc bmc3
 bmc: smtbmc boolector
 liveness: abc bmc3
