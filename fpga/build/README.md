@@ -13,8 +13,9 @@ cp config.env.example config.env
 ```
 
 Edit `config.env` to set the Windows Vivado host (`VM`, `VM_DIR`) and the KR260
-(`BOARD`, `BOARD_TMP`). Use dedicated directories. The scripts clear the VM's
-`rtl/` directory and the board's scratch directory. Both hosts need working
+(`BOARD`, `BOARD_TMP`). Use a dedicated VM directory as the build clears its
+`rtl/` subdirectory. Deployment uses a fresh temporary directory under
+`BOARD_TMP` and only replaces the `penzai` firmware. Both hosts need working
 non-interactive SSH with known host keys. Set `PENZAI_SSH_IDENTITY` to select
 a private key. Check the Vivado settings path in [build.bat](build.bat).
 

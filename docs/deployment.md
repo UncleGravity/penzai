@@ -24,10 +24,13 @@ make smoke
 
 `make bundle` cross-compiles the CLI, ggml plugin and stock llama.cpp tools
 for the Cortex-A53 using Zig. `make deploy` builds the same bundle and
-copies the files from `build/kr260-bundle/bin/` to `/opt/penzai/bin/`.
+refreshes `build/kr260-bundle/bin/` and copies its contents to `/opt/penzai/bin/`.
 The server exposes the HTTP API without downloading or embedding a web UI.
-Deployment leaves the loaded FPGA image and models alone. Set `PENZAI_REMOTE_DIR`
-to change the prefix for deployment and smoke tests.
+Deployment leaves the loaded FPGA image, models and unrelated files on the
+board alone. Set `PENZAI_REMOTE_DIR` to a dedicated absolute path to change
+the prefix for deployment and smoke tests. Use plain path components without
+spaces, symlinks or trailing slashes. Existing `bin/` and `models/` directories
+must be writable by the SSH user. Deployment preserves their ownership.
 
 ## Measure the engine
 

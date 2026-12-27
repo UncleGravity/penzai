@@ -6,6 +6,8 @@ set -euo pipefail
 
 : "${BOARD:?Set BOARD to the SSH destination, e.g. BOARD=ubuntu@kria}"
 REMOTE_DIR="${PENZAI_REMOTE_DIR:-/opt/penzai}"
+name='[a-zA-Z0-9_-][a-zA-Z0-9._-]*'
+[[ "$REMOTE_DIR" =~ ^/$name(/$name)*$ ]] || { echo "Invalid remote directory" >&2; exit 2; }
 MODEL="${PENZAI_MODEL:-$REMOTE_DIR/models/Bonsai-1.7B-Q1_0.gguf}"
 SMOKE_PORT="${SMOKE_PORT:-8081}"
 if ! [[ "$SMOKE_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( SMOKE_PORT > 65535 )); then

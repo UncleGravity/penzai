@@ -10,6 +10,9 @@ if (( $# > 1 )) || [[ -n "${1:-}" && $1 != --deploy ]]; then
 fi
 if [[ "${1:-}" == --deploy ]]; then
   : "${BOARD:?Set BOARD to your KR260 SSH destination}"
+  REMOTE_DIR="${PENZAI_REMOTE_DIR:-/opt/penzai}"
+  name='[a-zA-Z0-9_-][a-zA-Z0-9._-]*'
+  [[ "$REMOTE_DIR" =~ ^/$name(/$name)*$ ]] || { echo "Invalid remote directory" >&2; exit 2; }
 fi
 
 LLAMA_SRC="${LLAMA_CPP_SRC:?Use nix develop or set LLAMA_CPP_SRC}"
@@ -17,9 +20,13 @@ ZIG_BIN="$(command -v zig)"
 WRAP="$REPO_ROOT/build/kr260-wrap"
 LLAMA_BUILD="$REPO_ROOT/build/kr260-llama"
 PENZAI_BUILD="$REPO_ROOT/build/kr260-penzai"
-BUNDLE="$REPO_ROOT/build/kr260-bundle/bin"
-mkdir -p "$WRAP" "$BUNDLE"
-
+OUTPUT="$REPO_ROOT/build/kr260-bundle"
+[[ ! -L "$OUTPUT" ]] || { echo "Refusing symlinked bundle directory" >&2; exit 1; }
+mkdir -p "$WRAP"
+stage="$(mktemp -d "$REPO_ROOT/build/.kr260.XXXXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+BUNDLE="$stage/bin"
+mkdir "$BUNDLE"
 
 # Zig already targets the A53. Drop host -march flags from upstream CMake.
 for compiler in cc cxx; do
@@ -62,7 +69,15 @@ cmake --build "$LLAMA_BUILD" --target llama-cli llama-server ggml ggml-base ggml
     "$WRAP/cxx" -O3 -Wl,-s -Wl,-rpath,\$ORIGIN @common.rsp "@$app.rsp" \
       -Lbin -lggml -lggml-base -lpthread -lm -ldl -o "$BUNDLE/llama-$app"
   done
-  cp -P bin/libggml*.so* "$BUNDLE/"
+  # Follow the current SONAME links only, ignoring stale versions in the build.
+  for lib in bin/libggml{,-base,-cpu}.so; do
+    [[ -f "$lib" ]] || { echo "Missing $lib" >&2; exit 1; }
+    cp -P "$lib" "$BUNDLE/"
+    while [[ -L "$lib" ]]; do
+      lib="bin/$(readlink "$lib")"
+      cp -P "$lib" "$BUNDLE/"
+    done
+  done
 )
 
 cmake -S . -B "$PENZAI_BUILD" "${cross[@]}" -DBUILD_TESTING=OFF \
@@ -71,17 +86,27 @@ cmake -S . -B "$PENZAI_BUILD" "${cross[@]}" -DBUILD_TESTING=OFF \
   -DPENZAI_LLAMA_SRC_DIR="$LLAMA_SRC" -DPENZAI_GGML_LIB_DIR="$LLAMA_BUILD/bin"
 cmake --build "$PENZAI_BUILD" -j "${JOBS:-6}"
 cp "$PENZAI_BUILD"/{penzai,libggml-penzai.so} "$BUNDLE/"
+# Replace only the generated bin tree. Old builds can contain retired tools.
+mkdir -p "$OUTPUT"
+if [[ -e "$OUTPUT/bin" || -L "$OUTPUT/bin" ]]; then mv "$OUTPUT/bin" "$stage/old"; fi
+mv "$BUNDLE" "$OUTPUT/bin"
+BUNDLE="$OUTPUT/bin"
 echo "KR260 binaries in $BUNDLE"
 
 if [[ "${1:-}" == --deploy ]]; then
-  REMOTE_DIR="${PENZAI_REMOTE_DIR:-/opt/penzai}"
-  [[ "$REMOTE_DIR" =~ ^/[a-zA-Z0-9._/-]+$ && "$REMOTE_DIR" != *..* ]] || { echo "Invalid remote directory" >&2; exit 2; }
   SSH_ARGS=(-o BatchMode=yes -o ConnectTimeout=10)
   if [[ -n "${PENZAI_SSH_IDENTITY:-}" ]]; then
     SSH_ARGS+=(-o IdentityAgent=none -o IdentitiesOnly=yes -i "$PENZAI_SSH_IDENTITY")
   fi
-  ssh "${SSH_ARGS[@]}" -- "$BOARD" \
-    "sudo -n mkdir -p '$REMOTE_DIR/bin' '$REMOTE_DIR/models' && sudo -n chown \$(id -u):\$(id -g) '$REMOTE_DIR/bin' '$REMOTE_DIR/models'"
-  cd "$BUNDLE"
-  rsync -avz -e "ssh ${SSH_ARGS[*]}" -- penzai llama-cli llama-server libggml*.so* "$BOARD:$REMOTE_DIR/bin/"
+  ssh "${SSH_ARGS[@]}" -- "$BOARD" "bash -s -- '$REMOTE_DIR'" <<'REMOTE'
+set -euo pipefail
+for dir in "$1/bin" "$1/models"; do
+  [[ "$(readlink -m "$dir")" == "$dir" ]] || { echo "Refusing symlinked path $dir" >&2; exit 1; }
+  if [[ ! -e "$dir" ]]; then
+    sudo -n install -d -o "$(id -u)" -g "$(id -g)" "$dir"
+  fi
+  [[ -d "$dir" && -w "$dir" ]] || { echo "Need a writable directory at $dir" >&2; exit 1; }
+done
+REMOTE
+  rsync -avz -e "ssh ${SSH_ARGS[*]}" -- "$BUNDLE"/* "$BOARD:$REMOTE_DIR/bin/"
 fi

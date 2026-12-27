@@ -18,7 +18,7 @@ VARIANT="${1:-${VARIANT:-$QUALIFIED_VARIANT}}"
   exit 1
 }
 name='[a-zA-Z0-9_-][a-zA-Z0-9._-]*'
-[[ "$APP" =~ ^$name$ ]] || { echo "ERROR: invalid APP" >&2; exit 1; }
+[[ "$APP" == penzai ]] || { echo "ERROR: only the penzai app may be replaced" >&2; exit 1; }
 [[ "$BOARD_TMP" =~ ^/tmp/$name(/$name)*/?$ ]] || {
   echo "ERROR: BOARD_TMP must be a dedicated directory under /tmp" >&2
   exit 1
@@ -104,8 +104,16 @@ STABLE_BIT_HASH="$(sha256_file "$BIT")"
 }
 MANIFEST_HASH="$(sha256_file "$MANIFEST")"
 
-RECEIPT_TMP="$RECEIPT.tmp.$$"
-trap 'rm -f "$RECEIPT_TMP"' EXIT
+BOARD_TMP="${BOARD_TMP%/}"
+stage=""
+cleanup() {
+  rm -f "$RECEIPT_TMP"
+  if [[ -n "$stage" ]]; then
+    ssh "${SSH_ARGS[@]}" -- "$BOARD" "rm -rf -- '$stage'" || echo "Could not remove $stage on $BOARD" >&2
+  fi
+}
+RECEIPT_TMP="$(mktemp "$RECEIPT.XXXXXXXXXX")"
+trap cleanup EXIT
 {
   printf 'key\tvalue\n'
   printf 'receipt_schema_version\t1\n'
@@ -124,13 +132,18 @@ trap 'rm -f "$RECEIPT_TMP"' EXIT
 } > "$RECEIPT_TMP"
 
 echo "== copy run $RUN_ID -> $BOARD:$BOARD_TMP =="
-ssh "${SSH_ARGS[@]}" "$BOARD" "rm -rf '$BOARD_TMP' && mkdir -p '$BOARD_TMP'"
-scp "${SSH_ARGS[@]}" "$RUN_BIT" "$DTS_TEMPLATE" "$BOARD:$BOARD_TMP/"
-scp "${SSH_ARGS[@]}" "$RECEIPT_TMP" "$BOARD:$BOARD_TMP/deployment_receipt.tsv"
+scratch=$(ssh "${SSH_ARGS[@]}" -- "$BOARD" "mkdir -p '$BOARD_TMP' && mktemp -d '$BOARD_TMP/run.XXXXXXXXXX'")
+[[ "${scratch%/*}" == "$BOARD_TMP" && "${scratch##*/}" =~ ^run\.[a-zA-Z0-9]{10}$ ]] || {
+  echo "ERROR: unexpected staging directory" >&2
+  exit 1
+}
+stage="$scratch"
+scp "${SSH_ARGS[@]}" -- "$RUN_BIT" "$DTS_TEMPLATE" "$BOARD:$stage/"
+scp "${SSH_ARGS[@]}" -- "$RECEIPT_TMP" "$BOARD:$stage/deployment_receipt.tsv"
 
 echo "== package + load app $APP (variant=$VARIANT) =="
 rm -f "$RECEIPT"
-ssh "${SSH_ARGS[@]}" "$BOARD" "APP='$APP' BOARD_TMP='$BOARD_TMP' BIT_NAME='$BIT_NAME' EXPECTED_BIT_HASH='$BIT_HASH' bash -s" <<'REMOTE'
+ssh "${SSH_ARGS[@]}" -- "$BOARD" "APP='$APP' BOARD_TMP='$stage' BIT_NAME='$BIT_NAME' EXPECTED_BIT_HASH='$BIT_HASH' bash -s" <<'REMOTE'
 set -euo pipefail
 FW="/lib/firmware/xilinx/$APP"
 cd "$BOARD_TMP"
@@ -180,5 +193,4 @@ sudo cp deployment_receipt.tsv "$FW/deployment_receipt.tsv"
 printf '%s\n' "$listapps_after_load"
 REMOTE
 mv "$RECEIPT_TMP" "$RECEIPT"
-trap - EXIT
 echo "Done. Deployed run=$RUN_ID bitstream_sha256=$BIT_HASH"

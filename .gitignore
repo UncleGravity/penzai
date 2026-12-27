@@ -2,6 +2,7 @@
 /build/
 build-*/
 models/
+*.gguf
 config.env
 
 result
