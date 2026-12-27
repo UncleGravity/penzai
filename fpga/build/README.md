@@ -4,6 +4,9 @@ Parameterized Vivado build and `xmutil` deployment scripts supporting both KR260
 - `--target engine` (default, `f225`, `0xA0000000`): full resident LLM inference engine (`fpga/rtl/`).
 - `--target asic-bridge` (`f100`, `0xA0010000`): minimal AXI-Lite TX/RX FIFO bridge (`fpga/bridge/axi_asic_bridge.sv`) for the GF180 Profile-2 Rev 3 polling motherboard. The post-route check verifies the AB14 buffer has a ground driver and saves `irq-guard.tsv` in the run directory.
 
+**For the Shohin P4 carrier, keep R80 fitted.** Use the [carrier-specific bridge](../../docs/deployment.md#polling-bridge).
+The `asic-bridge` target below is for the older single-supply fixture only.
+
 ## Setup
 
 ```sh
@@ -32,8 +35,8 @@ python3 ../scripts/gen_rtl_tables.py
 ./build.sh --target engine f225
 ./deploy.sh --target engine f225
 
-# Only after checking that R80 is absent and U2 isolated. AB14 drives low even when disarmed.
-# Minimal GF180 ASIC bridge (f100)
+# Legacy fixture only. Verify R80 is absent and U2 isolated.
+# AB14 drives low even when disarmed.
 ./build.sh --target asic-bridge f100
 ./deploy.sh --target asic-bridge f100 --r80-removed
 ```

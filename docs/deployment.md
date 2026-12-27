@@ -10,6 +10,11 @@ before connecting a carrier.
 
 ## Software and firmware
 
+If you used the Zig runtime, rebuild the host tools with [CMake](../README.md#run-one-tile)
+and redeploy the ARM bundle. The C++ runtime accesses the device on the KR260
+directly. It no longer needs the `penzaid` daemon. Use the [ggml plugin](verification.md#plugin)
+with stock `llama.cpp` for GGUF models.
+
 Run from the Penzai root. Replace the host below with your KR260 SSH destination.
 The Nix app cross-compiles on the development machine and copies the runtime,
 plugin and stock `llama.cpp` binaries to `/opt/penzai/bin`. Use
@@ -74,8 +79,8 @@ tests. Staging produces no approved programming image. Skip the fixture
 commands below.
 
 Keep the carrier disarmed while configuring the FPGA. Follow the
-[carrier-specific setup](https://github.com/UncleGravity/penzai-silicon/blob/research/accord/hardware/targets/kr260-host/README.md)
-and rehearse the [silicon diagnostic](https://github.com/UncleGravity/penzai-silicon/blob/research/accord/verification/silicon/README.md).
+[carrier-specific setup](https://github.com/UncleGravity/penzai-silicon/blob/main/hardware/targets/kr260-host/README.md)
+and rehearse the [silicon diagnostic](https://github.com/UncleGravity/penzai-silicon/blob/main/verification/silicon/README.md).
 Begin at 12.5 MHz with one row and separate uploads. Only after validating the
 physical link, supplies, reset and paired rows, use the following with an
 idle, armed board and an exclusively held device.

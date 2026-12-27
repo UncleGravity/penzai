@@ -182,7 +182,7 @@ EXPECTED_RTL_HASHES="$({
 
 ENGINE_ADDR="$REGMAP_ROOT/engine_address_map.tcl"
 [[ "$TARGET" != engine || -f "$ENGINE_ADDR" ]] || {
-  echo "ERROR: missing $ENGINE_ADDR (run 'zig build regmap')" >&2
+  echo "ERROR: missing $ENGINE_ADDR (run 'make regmap' from the repository root)" >&2
   exit 1
 }
 

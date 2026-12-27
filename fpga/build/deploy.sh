@@ -2,11 +2,11 @@
 # deploy.sh - load the production Penzai bitstream onto the KR260 via xmutil.
 #
 # Packages one exact successful run bundle into /lib/firmware/xilinx/<APP>, records
-# its hash-verified deployment receipt, and runs `xmutil loadapp`. penzaid is
-# deployed separately.
+# its hash-verified deployment receipt, and runs `xmutil loadapp`. Install the
+# Penzai runtime separately.
 #
 #   ./deploy.sh                             # uses VARIANT from config.env (engine)
-#   ./deploy.sh --target asic-bridge f100 --r80-removed   # polling motherboard only
+#   ./deploy.sh --target asic-bridge f100 --r80-removed   # legacy single-supply fixture only
 #   ./deploy.sh f225
 
 set -euo pipefail

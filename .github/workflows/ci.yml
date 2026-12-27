@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: UncleGravity/penzai-silicon
-          ref: bc5224568c423d1b1ece9458e5c19be0d4571332
+          ref: 0562b28b21e84066342593842946567a88e19980
           path: penzai-silicon
           persist-credentials: false
       - uses: DeterminateSystems/nix-installer-action@v21
@@ -64,12 +64,12 @@ jobs:
         run: nix develop .#accord --accept-flake-config --no-update-lock-file --command make accord-quick
       - if: always()
         run: cat penzai-silicon/build/verification/accord/report.json
-      - name: Exercise the public CLI on CPU and RTL
+      - name: Check CLI recordings on CPU and RTL with Accord
         working-directory: penzai
         run: |
-          python3 -m pip install uv
           nix develop ../penzai-silicon#accord --accept-flake-config --no-update-lock-file --command \
-            make test-cli BUILD_DIR=build/quick CMAKE_FLAGS="-DPENZAI_SANITIZERS=OFF -DPENZAI_WITH_VERILATOR=ON"
+            make test-cli BUILD_DIR=build/quick ACCORD="$PWD/../penzai-silicon/accord" \
+            CMAKE_FLAGS="-DPENZAI_SANITIZERS=OFF -DPENZAI_WITH_VERILATOR=ON"
       - name: Run FPGA lint and simulations with the same Verilator
         working-directory: penzai
         run: |

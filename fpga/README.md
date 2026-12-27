@@ -1,8 +1,8 @@
 # FPGA
 
 This tree contains the production FPGA implementation and its verification
-flow. The source manifest at `build/sources.f` is the design boundary: it lists
-all 55 Verilog modules and four headers admitted to the bitstream.
+flow. The [source manifest](build/sources.f) lists the Verilog modules and
+headers included in the resident engine bitstream.
 
 | Directory | Contents |
 |---|---|
@@ -16,17 +16,16 @@ all 55 Verilog modules and four headers admitted to the bitstream.
 | `build/` | Manifest, Vivado bitstream flow, overlay, and table generators |
 | `verify/` | Simulation, formal, lint, synthesis, and routed-checkpoint analysis |
 
-Run the complete local verification gate with:
+From the repository root, run lint and simulation first.
 
 ```sh
-zig build verify-rtl
+nix develop -c make rtl-lint rtl-sim
 ```
 
-Focused commands are `zig build lint-rtl`, `zig build test-rtl`,
-`zig build synth-rtl`, and `zig build formal`. Extended synthesis and formal
-suites are available as `zig build synth-rtl-all` and `zig build formal-all`.
+Use `make rtl-qor` for synthesis checks and `make rtl-formal` for the
+[formal proofs](verify/formal/README.md) inside the development shell.
 
 The qualified routed target is `f225`. Production and verification outputs are
 generated under `build/fpga/` and `build/fpga-verify/`; generated
-artifacts do not belong in this source tree. See `build/README.md` for bitstream
-and deployment details and `verify/README.md` for the test registry.
+artifacts do not belong in this source tree. See [build and deployment](build/README.md) and the
+[verification guide](verify/README.md).

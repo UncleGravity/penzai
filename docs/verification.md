@@ -21,9 +21,10 @@ Run `make test-cli` with uv and the sibling RTL checkout. It requires Verilator
 and checks the generated tone model, rejection, packing, traffic estimates,
 CLI argument handling and CPU versus RTL execution. SSH is mocked.
 
-With the companion Accord CLI, use the following to also check each capture
-and reject a corrupted payload. The public model and WAVs are regenerated
-in a temporary directory. No board or private recordings are needed.
+CI also runs the [Accord CLI](https://github.com/UncleGravity/penzai-silicon/tree/main/verification/accord)
+on each recording, compares CPU and RTL results and checks that a corrupted
+payload is rejected. Set `ACCORD` to run the same test locally. It generates
+a model and WAVs in a temporary directory and needs no board or private audio.
 
 ```sh
 ACCORD="$PWD/../penzai-silicon/accord" make test-cli
