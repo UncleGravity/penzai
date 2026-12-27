@@ -45,7 +45,7 @@ cross=(-G Ninja -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64
 cmake -S "$LLAMA_SRC" -B "$LLAMA_BUILD" "${cross[@]}" -DCMAKE_C_COMPILER="$WRAP/cc" \
   -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
   -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
-  -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF
+  -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
 cmake --build "$LLAMA_BUILD" --target llama-cli llama-server ggml ggml-base ggml-cpu -j "${JOBS:-6}"
 
 # Keep one copy of Zig's static libc++ per executable. Only the C ABI
@@ -59,7 +59,7 @@ cmake --build "$LLAMA_BUILD" --target llama-cli llama-server ggml ggml-base ggml
   for app in cli server; do
     objects "tools/$app/CMakeFiles/llama-$app.dir" > "$app.rsp"
     if [[ $app == cli ]]; then objects tools/cli/CMakeFiles/llama-cli-impl.dir >> cli.rsp; fi
-    "$WRAP/cxx" -O3 -Wl,-s -Wl,-rpath,'$ORIGIN' @common.rsp "@$app.rsp" \
+    "$WRAP/cxx" -O3 -Wl,-s -Wl,-rpath,\$ORIGIN @common.rsp "@$app.rsp" \
       -Lbin -lggml -lggml-base -lpthread -lm -ldl -o "$BUNDLE/llama-$app"
   done
   cp -P bin/libggml*.so* "$BUNDLE/"
