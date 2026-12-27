@@ -1,145 +1,87 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Cross-compiles Penzai v2 (and optionally stock llama.cpp v1.1.0) on macOS/Linux
-# for the KR260 (aarch64-linux-gnu.2.39, Cortex-A53) using `zig cc/c++` as a
-# hermetic LLVM cross-compiler — zero compilation on the KR260.
-#
-# Usage:
-#   ./scripts/build-kr260.sh                  # cross-compile Penzai v2 + llama.cpp v1.1.0
-#   ./scripts/build-kr260.sh --deploy         # cross-compile and rsync to $BOARD:/opt/penzai/bin/
-#   ./scripts/build-kr260.sh --penzai-only --deploy   # ~3s incremental Penzai rebuild + deploy
-
+# Build the native KR260 CLI, plugin and stock llama.cpp tools on the host.
 set -euo pipefail
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$REPO_ROOT"
+cd "$(dirname "$0")/.."
+REPO_ROOT="$PWD"
+if (( $# > 1 )) || [[ -n "${1:-}" && $1 != --deploy ]]; then
+  echo "Usage: $0 [--deploy]" >&2
+  exit 2
+fi
+if [[ "${1:-}" == --deploy ]]; then
+  : "${BOARD:?Set BOARD to your KR260 SSH destination}"
+fi
 
-DEPLOY=0
-PENZAI_ONLY=0
-BOARD="${BOARD:-ubuntu@192.168.1.50}"
-REMOTE_DIR="${PENZAI_REMOTE_DIR:-/opt/penzai}"
-LLAMA_SRC="${LLAMA_CPP_SRC:-}"
-ZIG_BIN="${ZIG_BIN:-$(command -v zig || true)}"
-
-while (( $# > 0 )); do
-  case "$1" in
-    --deploy) DEPLOY=1 ;;
-    --penzai-only) PENZAI_ONLY=1 ;;
-    --board) shift; BOARD="$1" ;;
-    --llama-src) shift; LLAMA_SRC="$1" ;;
-    *) echo "Unknown arg: $1" >&2; exit 2 ;;
-  esac
-  shift
-done
-
-[[ -n "$ZIG_BIN" ]] || { echo "ERROR: 'zig' not found in PATH (used as hermetic aarch64-linux-gnu C++20 cross-compiler)" >&2; exit 1; }
-[[ -n "$LLAMA_SRC" && -d "$LLAMA_SRC/ggml/include" ]] || {
-  echo "ERROR: set LLAMA_CPP_SRC (or --llama-src) to stock llama.cpp v1.1.0 source tree" >&2
-  exit 1
-}
-
+LLAMA_SRC="${LLAMA_CPP_SRC:?Use nix develop or set LLAMA_CPP_SRC}"
+ZIG_BIN="$(command -v zig)"
 WRAP="$REPO_ROOT/build/kr260-wrap"
 LLAMA_BUILD="$REPO_ROOT/build/kr260-llama"
 PENZAI_BUILD="$REPO_ROOT/build/kr260-penzai"
 BUNDLE="$REPO_ROOT/build/kr260-bundle/bin"
 mkdir -p "$WRAP" "$BUNDLE"
 
-cat > "$WRAP/cc" <<EOF
+
+# Zig already targets the A53. Drop host -march flags from upstream CMake.
+for compiler in cc cxx; do
+  driver=cc
+  if [[ $compiler == cxx ]]; then driver=c++; fi
+  cat > "$WRAP/$compiler" <<EOF
 #!/usr/bin/env bash
 args=()
 for a in "\$@"; do
   case "\$a" in -march=*) ;; *) args+=("\$a") ;; esac
 done
-exec "$ZIG_BIN" cc -target aarch64-linux-gnu.2.39 -mcpu=cortex_a53 "\${args[@]}"
+exec "$ZIG_BIN" $driver -target aarch64-linux-gnu.2.39 -mcpu=cortex_a53 "\${args[@]}"
 EOF
-cat > "$WRAP/cxx" <<EOF
-#!/usr/bin/env bash
-args=()
-for a in "\$@"; do
-  case "\$a" in -march=*) ;; *) args+=("\$a") ;; esac
 done
-exec "$ZIG_BIN" c++ -target aarch64-linux-gnu.2.39 -mcpu=cortex_a53 "\${args[@]}"
-EOF
-cat > "$WRAP/ar" <<EOF
-#!/usr/bin/env bash
-exec "$ZIG_BIN" ar "\$@"
-EOF
-cat > "$WRAP/ranlib" <<EOF
-#!/usr/bin/env bash
-exec "$ZIG_BIN" ranlib "\$@"
-EOF
+for tool in ar ranlib; do
+  printf '#!/usr/bin/env bash\nexec "%s" %s "$@"\n' "$ZIG_BIN" "$tool" > "$WRAP/$tool"
+done
 chmod +x "$WRAP"/{cc,cxx,ar,ranlib}
 
-if (( ! PENZAI_ONLY )) || [[ ! -f "$LLAMA_BUILD/bin/libggml-base.so" ]]; then
-  echo "== Cross-compiling stock llama.cpp v1.1.0 for KR260 (Cortex-A53) =="
-  cmake -S "$LLAMA_SRC" -B "$LLAMA_BUILD" -G Ninja \
-    -DCMAKE_SYSTEM_NAME=Linux \
-    -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-    -DCMAKE_C_COMPILER="$WRAP/cc" \
-    -DCMAKE_CXX_COMPILER="$WRAP/cxx" \
-    -DCMAKE_AR="$WRAP/ar" \
-    -DCMAKE_RANLIB="$WRAP/ranlib" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON \
-    -DBUILD_SHARED_LIBS=ON \
-    -DGGML_BACKEND_DL=ON \
-    -DGGML_NATIVE=OFF \
-    -DGGML_OPENMP=OFF \
-    -DLLAMA_BUILD_COMMON=ON \
-    -DLLAMA_BUILD_TOOLS=ON \
-    -DLLAMA_BUILD_SERVER=ON \
-    -DLLAMA_BUILD_TESTS=OFF \
-    -DLLAMA_BUILD_EXAMPLES=OFF \
-    -DLLAMA_CURL=OFF \
-    -DLLAMA_OPENSSL=OFF
-  cmake --build "$LLAMA_BUILD" --target llama-cli llama-server ggml ggml-base ggml-cpu -j
+cross=(-G Ninja -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64
+       -DCMAKE_CXX_COMPILER="$WRAP/cxx" -DCMAKE_AR="$WRAP/ar" -DCMAKE_RANLIB="$WRAP/ranlib"
+       -DCMAKE_BUILD_TYPE=Release)
+cmake -S "$LLAMA_SRC" -B "$LLAMA_BUILD" "${cross[@]}" -DCMAKE_C_COMPILER="$WRAP/cc" \
+  -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+  -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+  -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF
+cmake --build "$LLAMA_BUILD" --target llama-cli llama-server ggml ggml-base ggml-cpu -j "${JOBS:-6}"
 
-  # Link single-libc++ stripped llama-cli and llama-server against pure-C libggml/libggml-base
-  # so zig's static libc++ never duplicates across shared C++ libraries.
-  COMMON_OBJS=$(find \
-    "$LLAMA_BUILD/src/CMakeFiles/llama.dir" \
-    "$LLAMA_BUILD/common/CMakeFiles" \
-    "$LLAMA_BUILD/vendor" \
-    "$LLAMA_BUILD/tools/mtmd/CMakeFiles" \
-    "$LLAMA_BUILD/tools/server/CMakeFiles/server-context.dir" \
-    "$LLAMA_BUILD/tools/server/CMakeFiles/llama-server-impl.dir" \
-    "$LLAMA_BUILD/ui/apps/chat/CMakeFiles/llama-ui.dir" \
-    -name "*.o" | sort)
-  CLI_OBJS=$(find "$LLAMA_BUILD/tools/cli/CMakeFiles/llama-cli-impl.dir" "$LLAMA_BUILD/tools/cli/CMakeFiles/llama-cli.dir" -name "*.o" | sort)
-  SRV_OBJS=$(find "$LLAMA_BUILD/tools/server/CMakeFiles/llama-server.dir" -name "*.o" | sort)
+# Keep one copy of Zig's static libc++ per executable. Only the C ABI
+# crosses the ggml shared-library boundary. No upstream source patches.
+(
+  cd "$LLAMA_BUILD"
+  objects() { find "$@" -name '*.o' | LC_ALL=C sort; }
+  objects src/CMakeFiles/llama.dir common/CMakeFiles vendor tools/mtmd/CMakeFiles \
+    tools/server/CMakeFiles/{server-context,llama-server-impl}.dir \
+    ui/apps/chat/CMakeFiles/llama-ui.dir > common.rsp
+  for app in cli server; do
+    objects "tools/$app/CMakeFiles/llama-$app.dir" > "$app.rsp"
+    if [[ $app == cli ]]; then objects tools/cli/CMakeFiles/llama-cli-impl.dir >> cli.rsp; fi
+    "$WRAP/cxx" -O3 -Wl,-s -Wl,-rpath,'$ORIGIN' @common.rsp "@$app.rsp" \
+      -Lbin -lggml -lggml-base -lpthread -lm -ldl -o "$BUNDLE/llama-$app"
+  done
+  cp -P bin/libggml*.so* "$BUNDLE/"
+)
 
-  "$WRAP/cxx" -O3 -Wl,-s -Wl,-rpath,'$ORIGIN' $COMMON_OBJS $CLI_OBJS -L"$LLAMA_BUILD/bin" -lggml -lggml-base -lpthread -lm -ldl -o "$BUNDLE/llama-cli"
-  "$WRAP/cxx" -O3 -Wl,-s -Wl,-rpath,'$ORIGIN' $COMMON_OBJS $SRV_OBJS -L"$LLAMA_BUILD/bin" -lggml -lggml-base -lpthread -lm -ldl -o "$BUNDLE/llama-server"
-  cp -P "$LLAMA_BUILD"/bin/libggml*.so* "$BUNDLE/"
-fi
+cmake -S . -B "$PENZAI_BUILD" "${cross[@]}" -DBUILD_TESTING=OFF \
+  -DCMAKE_EXE_LINKER_FLAGS="-Wl,-s" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-s" \
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+  -DPENZAI_LLAMA_SRC_DIR="$LLAMA_SRC" -DPENZAI_GGML_LIB_DIR="$LLAMA_BUILD/bin"
+cmake --build "$PENZAI_BUILD" -j "${JOBS:-6}"
+cp "$PENZAI_BUILD"/{penzai,libggml-penzai.so} "$BUNDLE/"
+echo "KR260 binaries in $BUNDLE"
 
-echo "== Cross-compiling Penzai v2 (penzai, native helpers, libggml-penzai.so) for KR260 =="
-cmake -S "$REPO_ROOT" -B "$PENZAI_BUILD" -G Ninja \
-  -DCMAKE_SYSTEM_NAME=Linux \
-  -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-  -DCMAKE_C_COMPILER="$WRAP/cc" \
-  -DCMAKE_CXX_COMPILER="$WRAP/cxx" \
-  -DCMAKE_AR="$WRAP/ar" \
-  -DCMAKE_RANLIB="$WRAP/ranlib" \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_EXE_LINKER_FLAGS="-Wl,-s" \
-  -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-s" \
-  -DPENZAI_SANITIZERS=OFF \
-  -DPENZAI_WITH_VERILATOR=OFF \
-  -DPENZAI_WITH_GGML=ON \
-  -DPENZAI_LLAMA_SRC_DIR="$LLAMA_SRC" \
-  -DPENZAI_GGML_LIB_DIR="$LLAMA_BUILD/bin"
-cmake --build "$PENZAI_BUILD" --target penzai_project penzai_bench audio_ffn ggml-penzai -j
-cmake --install "$PENZAI_BUILD" --prefix "$REPO_ROOT/build/kr260-bundle"
-cp -P "$PENZAI_BUILD/libggml-penzai.so" "$BUNDLE/"
-ls -lh "$BUNDLE/"
-
-if (( DEPLOY )); then
+if [[ "${1:-}" == --deploy ]]; then
+  REMOTE_DIR="${PENZAI_REMOTE_DIR:-/opt/penzai}"
+  [[ "$REMOTE_DIR" =~ ^/[a-zA-Z0-9._/-]+$ && "$REMOTE_DIR" != *..* ]] || { echo "Invalid remote directory" >&2; exit 2; }
   SSH_ARGS=(-o BatchMode=yes -o ConnectTimeout=10)
   if [[ -n "${PENZAI_SSH_IDENTITY:-}" ]]; then
     SSH_ARGS+=(-o IdentityAgent=none -o IdentitiesOnly=yes -i "$PENZAI_SSH_IDENTITY")
   fi
-  echo "== Deploying pre-built aarch64 bundle -> $BOARD:$REMOTE_DIR/bin =="
-  ssh "${SSH_ARGS[@]}" "$BOARD" "sudo mkdir -p '$REMOTE_DIR/bin' '$REMOTE_DIR/models' && sudo chown -R \$(id -un):\$(id -gn) '$REMOTE_DIR'"
-  rsync -avz --delete -e "ssh ${SSH_ARGS[*]}" "$BUNDLE/" "$BOARD:$REMOTE_DIR/bin/"
-  echo "== Done! Run: BOARD=$BOARD PENZAI_BACKEND=fpga nix run .#serve-kr260 -- -m $REMOTE_DIR/models/Bonsai-1.7B-Q1_0.gguf =="
+  ssh "${SSH_ARGS[@]}" -- "$BOARD" \
+    "sudo -n mkdir -p '$REMOTE_DIR/bin' '$REMOTE_DIR/models' && sudo -n chown \$(id -u):\$(id -g) '$REMOTE_DIR/bin' '$REMOTE_DIR/models'"
+  cd "$BUNDLE"
+  rsync -avz -e "ssh ${SSH_ARGS[*]}" -- penzai llama-cli llama-server libggml*.so* "$BOARD:$REMOTE_DIR/bin/"
 fi

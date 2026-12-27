@@ -1,77 +1,26 @@
-name: CI
-
+name: Verify Penzai
 on:
   push:
-    branches: [main, v2-cpp-unified]
+    branches: [main, fpga-only]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  cpp-and-plugin:
-    name: C++20 Runtime & ggml Plugin (ASan+UBSan)
+  verify:
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Checkout stock upstream llama.cpp v1.1.0 (zero patches)
-        uses: actions/checkout@v4
-        with:
-          repository: ggml-org/llama.cpp
-          ref: v1.1.0
-          path: _deps/llama.cpp
-
-      - name: Install build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build clang
-
-      - name: Build & test C++20 runtime (ASan + UBSan)
-        run: |
-          make CMAKE_FLAGS="-G Ninja -DCMAKE_CXX_COMPILER=clang++ -DPENZAI_SANITIZERS=ON -DPENZAI_WITH_VERILATOR=OFF" test
-
-      - name: Build & test zero-patch libggml-penzai plugin
-        run: |
-          make LLAMA_CPP_SRC="$PWD/_deps/llama.cpp" \
-            CMAKE_FLAGS="-G Ninja -DCMAKE_CXX_COMPILER=clang++ -DPENZAI_SANITIZERS=ON -DPENZAI_WITH_VERILATOR=OFF" \
-            test-plugin
-
-  hardware:
-    name: Accord and FPGA verification
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
-          path: penzai
-          persist-credentials: false
-      - uses: actions/checkout@v6
-        with:
-          repository: UncleGravity/penzai-silicon
-          ref: 0562b28b21e84066342593842946567a88e19980
-          path: penzai-silicon
           persist-credentials: false
       - uses: DeterminateSystems/nix-installer-action@v21
         with:
           determinate: false
-      - name: Check this runtime against Shohin
-        working-directory: penzai-silicon
-        run: nix develop .#accord --accept-flake-config --no-update-lock-file --command make accord-quick
-      - if: always()
-        run: cat penzai-silicon/build/verification/accord/report.json
-      - name: Check CLI recordings on CPU and RTL with Accord
-        working-directory: penzai
-        run: |
-          nix develop ../penzai-silicon#accord --accept-flake-config --no-update-lock-file --command \
-            make test-cli BUILD_DIR=build/quick ACCORD="$PWD/../penzai-silicon/accord" \
-            CMAKE_FLAGS="-DPENZAI_SANITIZERS=OFF -DPENZAI_WITH_VERILATOR=ON"
-      - name: Run FPGA lint and simulations with the same Verilator
-        working-directory: penzai
-        run: |
-          nix develop ../penzai-silicon#accord --accept-flake-config --no-update-lock-file --command \
-            make CMAKE_FLAGS="-DPENZAI_SANITIZERS=OFF -DPENZAI_WITH_VERILATOR=OFF" rtl-lint rtl-sim
+      - name: Runtime, plugin and RTL
+        run: nix develop --no-update-lock-file -c make SANITIZERS=ON test lint sim
+      - name: Proofs, synthesis and ARM bundle
+        if: github.event_name == 'workflow_dispatch'
+        run: nix develop --no-update-lock-file -c make formal synth bundle

@@ -1,12 +1,15 @@
-Never use `path:`/`builtins.path` in Nix; use `pkgs.lib.fileset.toSource` (`penzaiSrc`) so untracked models and build directories never enter the Nix store.
+Use `nix develop` and run `make test lint` before submitting changes.
+Run `make sim` for RTL changes. See [verification](docs/verification.md) for the longer checks.
 
-All C++20 code must compile cleanly with `-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -fno-exceptions -fno-rtti` (Verilator glue excepted for `-frtti`).
-Zero `llama.cpp` patches are permitted — pin stock upstream `llama.cpp` (`v1.1.0+`) and integrate strictly through `libggml-penzai` (`extern "C" ggml_backend_init`).
+Keep the benchmark and the ggml plugin on the same model validator, packer
+and engine driver. Use stock llama.cpp from `flake.lock`. Keep the plugin
+boundary at `ggml_backend_init` and `ggml_backend_score`.
 
-For architecture sweeps, follow [docs/architecture-search.md](docs/architecture-search.md)
-and use `penzai bench matmul --batch -`. Keep model-specific search logic outside the runtime.
+Keep C++20 warnings fatal, exceptions and RTTI disabled. Use
+`pkgs.lib.fileset.toSource` in Nix so models and build outputs stay local.
 
-Reclaim Nix store space only when tight:
-```sh
-nix store gc && nix store optimise
-```
+Edit `fpga/regmap/engine.regmap` or the generator for register changes and
+run `make regmap`. Keep production RTL listed in `fpga/build/sources.f`.
+
+Hardware tests need an idle KR260 with the resident image already loaded.
+Never load an image or overwrite the installed software as part of a host test.

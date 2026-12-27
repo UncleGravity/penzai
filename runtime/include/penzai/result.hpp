@@ -13,19 +13,13 @@ enum class ErrorCode : uint8_t {
     OutOfRange,
     OutOfMemory,
     BadHeader,
-    BadCrc,
-    ComputeFault,
     HardwareFault,
     ProtocolError,
-    Busy,
     Timeout,
-    IoError,
     IoFailure,
     DeviceUnavailable,
-    GraphSplitRejected,
     Unsupported,
     HardwareIdentity,
-    Internal,
 };
 
 struct Error {
@@ -57,8 +51,6 @@ public:
     [[nodiscard]] const Error& error() const& { return std::get<Error>(storage_); }
     [[nodiscard]] Error&& error() && { return std::get<Error>(std::move(storage_)); }
 
-    [[nodiscard]] static Result<Ok> ok_status() { return Result<Ok>{Ok{}}; }
-
 private:
     std::variant<T, Error> storage_;
 };
@@ -67,21 +59,15 @@ using Status = Result<Ok>;
 
 [[nodiscard]] inline Status ok_status() { return Status{Ok{}}; }
 
-inline Error make_error(ErrorCode code, std::string msg) {
-    return Error{code, std::move(msg)};
-}
-
 }  // namespace penzai
 
-#define PENZAI_TRY_VOID(expr)                          \
+#define PENZAI_TRY_STATUS(expr)                          \
     do {                                               \
         auto _pz_res = (expr);                         \
         if (!_pz_res.ok()) {                           \
             return std::move(_pz_res).error();         \
         }                                              \
     } while (0)
-
-#define PENZAI_TRY_STATUS(expr) PENZAI_TRY_VOID(expr)
 
 #define PENZAI_CONCAT_IMPL(a, b) a##b
 #define PENZAI_CONCAT(a, b) PENZAI_CONCAT_IMPL(a, b)

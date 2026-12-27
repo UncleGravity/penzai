@@ -8,13 +8,13 @@ CMake registers the verification suites with CTest. From the repository root,
 run the checks you need inside the development shell.
 
 ```sh
-nix develop -c make rtl-lint
-nix develop -c make rtl-sim
-nix develop -c make rtl-qor
-nix develop -c make rtl-formal
+nix develop -c make lint
+nix develop -c make sim
+nix develop -c make synth
+nix develop -c make formal
 ```
 
-Use `ctest --test-dir build/dev -N -L rtl-sim` after configuration to list
+Use `ctest --test-dir build/dev -N -L sim` after configuration to list
 individual simulations. Select a test by name with `-R`. Generated artifacts
 belong under `build/`.
 

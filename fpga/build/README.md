@@ -1,42 +1,41 @@
-# KR260 FPGA Bitstream Build & Deploy (`fpga/build/`)
+# Build and load the KR260 engine
 
-Parameterized Vivado build and `xmutil` deployment scripts supporting both KR260 targets:
-- `--target engine` (default, `f225`, `0xA0000000`): full resident LLM inference engine (`fpga/rtl/`).
-- `--target asic-bridge` (`f100`, `0xA0010000`): minimal AXI-Lite TX/RX FIFO bridge (`fpga/bridge/axi_asic_bridge.sv`) for the GF180 Profile-2 Rev 3 polling motherboard. The post-route check verifies the AB14 buffer has a ground driver and saves `irq-guard.tsv` in the run directory.
+The resident engine uses one fabric clock and exposes AXI-Lite control at
+`0xA0000000`. The qualified clock is 225 MHz (`f225`).
 
-**For the Shohin P4 carrier, keep R80 fitted.** Use the [carrier-specific bridge](../../docs/deployment.md#polling-bridge).
-The `asic-bridge` target below is for the older single-supply fixture only.
-
-## Setup
+From the repository root, check the generated tables and copy the configuration
+once. Run `make regmap` after changing the register map or lookup tables.
 
 ```sh
+make lint
+cd fpga/build
 cp config.env.example config.env
-# Edit VM, VM_DIR, BOARD, PENZAI_SSH_IDENTITY
 ```
 
-The ASIC bridge expects `penzai-silicon/` beside `penzai/`. It stages
-`kr260_sample_clock.sv` and `stream_link_host.sv` from that repository’s
-`hardware/targets/kr260-host/rtl/` directory. The resident engine is self-contained.
+Edit `config.env` to set the Windows Vivado host (`VM`, `VM_DIR`) and the KR260
+(`BOARD`, `BOARD_TMP`). Use dedicated directories. The scripts clear the VM's
+`rtl/` directory and the board's scratch directory. Both hosts need working
+non-interactive SSH with known host keys. Set `PENZAI_SSH_IDENTITY` to select
+a private key. Check the Vivado settings path in [build.bat](build.bat).
 
-## Regenerating Register & LUT Headers
-
-Whenever `fpga/regmap/engine.regmap` changes, regenerate `engine_regs.vh`, `engine_address_map.tcl`, `runtime/include/penzai/engine_regs.hpp`, and verify the Flash/SwiGLU LUTs:
+With `INCREMENTAL=0`, run these commands from `fpga/build/` on the development
+machine. The board needs `dtc`, `xmutil` and non-interactive `sudo`. Loading the
+engine replaces the active accelerator.
 
 ```sh
-python3 ../scripts/gen_rtl_tables.py
+./build.sh f225
+./deploy.sh f225
 ```
 
-## Building Bitstreams (Full VM Parallelism)
+The build checks the staged [RTL sources](sources.f) against their SHA-256
+hashes. Each run saves the input list, Vivado manifest, metrics and reports in
+`build/fpga/engine/runs/<run-id>/` under the repository root. Only a successful
+clean `f225` bitstream build updates `latest` and the deployable files.
+Deployment verifies the run and bitstream, then records `deployment_receipt.tsv`
+locally and on the board. See [KR260 deployment](../../docs/deployment.md)
+for runtime installation.
 
-`build.bat` and `build.tcl` auto-scale `VIVADO_THREADS` and `VIVADO_JOBS` to `%NUMBER_OF_PROCESSORS%` on the Vivado VM (override via env vars if needed). Artifacts land under `build/fpga/<target>/`.
-
-```sh
-# Production KR260 LLM engine (f225)
-./build.sh --target engine f225
-./deploy.sh --target engine f225
-
-# Legacy fixture only. Verify R80 is absent and U2 isolated.
-# AB14 drives low even when disarmed.
-./build.sh --target asic-bridge f100
-./deploy.sh --target asic-bridge f100 --r80-removed
-```
+For timing experiments, `./build.sh f225 --incremental` reuses a routed
+checkpoint when available. `./build.sh f200 --route-only` saves reports and
+a checkpoint for another frequency. Both leave the deployed image and
+`latest` unchanged.

@@ -10,8 +10,8 @@ Run all suites from the repository root, or select a single suite after
 configuration. The development shell includes Yosys, SymbiYosys and Boolector.
 
 ```sh
-nix develop -c make rtl-formal
-nix develop -c ctest --test-dir build/dev -R '^rtl_formal_attention_flash_kernel$' --output-on-failure
+nix develop -c make formal
+nix develop -c ctest --test-dir build/dev -R '^formal/flash_kernel$' --output-on-failure
 ```
 
 CTest writes each task under `<build directory>/sby/`. For a quick controller

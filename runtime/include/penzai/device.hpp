@@ -1,84 +1,71 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <vector>
 
-#include "penzai/packing.hpp"
+#include "penzai/engine_regs.hpp"
 #include "penzai/result.hpp"
-#include "penzai/types.hpp"
-#include "penzai/xrt_mmio.hpp"
 
 namespace penzai {
 
-// ==================== Low-Level Profile-2 Rev 2 Wire Transport ====================
-
-class WireTransport {
+// Abstract 32-bit MMIO register window (real /dev/mem on KR260, or mock in unit tests).
+class RegWindow {
 public:
-    virtual ~WireTransport() = default;
-    [[nodiscard]] virtual Status reset() = 0;
-    // End a successful diagnostic session. Hardware verifies the link and disables it.
-    [[nodiscard]] virtual Status finish() { return Ok{}; }
-    [[nodiscard]] virtual Status send_words(std::span<const uint32_t> words) = 0;
-    [[nodiscard]] virtual Status recv_bytes(std::span<uint8_t> out) = 0;
-    [[nodiscard]] virtual uint64_t total_cycles() const noexcept { return 0; }
-    [[nodiscard]] virtual uint32_t max_active_banks() const noexcept { return 1; }
+    virtual ~RegWindow() = default;
+    [[nodiscard]] virtual uint32_t read32(uint32_t byte_offset) const noexcept = 0;
+    virtual void write32(uint32_t byte_offset, uint32_t value) noexcept = 0;
+
+    [[nodiscard]] uint64_t read64(uint32_t lo_offset, uint32_t hi_offset) const noexcept {
+        const uint64_t lo = read32(lo_offset);
+        const uint64_t hi = read32(hi_offset);
+        return lo | (hi << 32);
+    }
+
+    void write64(uint32_t lo_offset, uint32_t hi_offset, uint64_t value) noexcept {
+        write32(lo_offset, static_cast<uint32_t>(value & 0xFFFFFFFFULL));
+        write32(hi_offset, static_cast<uint32_t>(value >> 32));
+    }
 };
 
-// High-level CRC-32C V3 protocol client over any WireTransport (CPU ref, Verilator, KR260).
-class AsicClient {
-public:
-    explicit AsicClient(std::unique_ptr<WireTransport> transport);
-
-    [[nodiscard]] Status reset();
-    [[nodiscard]] Result<DeviceInfo> info();
-    [[nodiscard]] Result<AsicStats> stats();
-    [[nodiscard]] Status write_sram(uint32_t addr, std::span<const uint8_t> data);
-    [[nodiscard]] Result<std::vector<uint8_t>> read_sram(uint32_t addr, uint32_t length);
-    [[nodiscard]] Status launch_tile(const TileDesc& desc);
-    [[nodiscard]] Status wait_done();
-
-    [[nodiscard]] const WireTransport& transport() const noexcept { return *transport_; }
-    [[nodiscard]] WireTransport& transport() noexcept { return *transport_; }
-
-private:
-    [[nodiscard]] Status send_header(uint8_t opcode, uint32_t addr, uint32_t length);
-    [[nodiscard]] Result<uint8_t> recv_status();
-    [[nodiscard]] Result<std::vector<uint8_t>> recv_data_frame(uint32_t payload_bytes);
-
-    std::unique_ptr<WireTransport> transport_;
+struct EngineInfo {
+    uint32_t id;
+    uint32_t hw_version;
+    uint32_t clk_hz;
+    uint32_t axi_masters;
+    uint64_t layout_hash;
+    bool has_logits_dma;
 };
 
-// By default both weight banks may be preloaded, but uploads never overlap compute.
-// Only the experimental schedule writes the idle bank while a tile is running.
-class AsicTiler {
+// Identity checks only. No DDR allocation, register writes or reset.
+[[nodiscard]] Result<EngineInfo> read_engine_info(const RegWindow& win);
+[[nodiscard]] Result<EngineInfo> probe_kr260(uint64_t mmio_base = engine_regs::kKernelBaseAddr);
+
+// Maps a 64 KiB physical AXI-Lite window via /dev/mem (Linux only).
+[[nodiscard]] Result<std::unique_ptr<RegWindow>> open_devmem_window(
+    uint64_t phys_base);
+
+// Contiguous physically-addressable DDR heap backed by libxrt_coreutil.so.2 (dlopen)
+// or a host-allocated mock heap for tests.
+class DdrHeap {
 public:
-    explicit AsicTiler(AsicClient& client, bool overlap_weights = false, bool collect_stats = true);
-
-    [[nodiscard]] Result<ProjectionMetrics> execute_projection(
-        const PackedProjection& proj,
-        const QuantizedActivations& acts,
-        std::span<float> out_mn,  // [M * N_out] row-major FP32
-        ActMode act_mode = ActMode::None);
-
-private:
-    AsicClient& client_;
-    bool overlap_weights_;
-    bool collect_stats_ = true;
+    virtual ~DdrHeap() = default;
+    [[nodiscard]] virtual uint64_t alloc(size_t bytes, size_t alignment = 128) = 0;
+    virtual void free(uint64_t phys_addr) = 0;
+    [[nodiscard]] virtual Status write(uint64_t phys_addr, std::span<const uint8_t> data) = 0;
+    [[nodiscard]] virtual Status read(uint64_t phys_addr, std::span<uint8_t> out) = 0;
+    [[nodiscard]] virtual uint64_t base_phys_addr() const noexcept = 0;
+    [[nodiscard]] virtual size_t total_bytes() const noexcept = 0;
 };
 
-// ==================== Built-in Transports & Drivers ====================
+// Opens a contiguous XRT DDR buffer object via runtime dlopen("libxrt_coreutil.so.2").
+[[nodiscard]] Result<std::unique_ptr<DdrHeap>> open_xrt_ddr_heap(size_t total_bytes);
 
-// 1. Bit-exact Profile-2 Rev 2 software ASIC emulator (full 16 KiB SRAM + V3 CRC + STATS).
-[[nodiscard]] std::unique_ptr<WireTransport> make_cpu_ref_transport();
-
-// 2. KR260 AXI-Lite FIFO bridge transport (talks to axi_asic_bridge.sv -> GF180 ASIC socket).
-[[nodiscard]] Result<std::unique_ptr<WireTransport>> make_kr260_asic_transport(uint64_t mmio_base = 0xA0010000ULL);
-[[nodiscard]] Result<std::unique_ptr<WireTransport>> make_kr260_asic_transport_with_window(std::unique_ptr<RegWindow> win);
-
-// 3. In-process Verilator GF180 Profile-2 Rev 2 RTL transport (enabled when built with PENZAI_WITH_VERILATOR).
-[[nodiscard]] Result<std::unique_ptr<WireTransport>> make_verilator_asic_transport();
+// In-memory mock DDR heap for macOS/Linux unit testing without FPGA hardware.
+[[nodiscard]] std::unique_ptr<DdrHeap> make_mock_ddr_heap(
+    size_t total_bytes,
+    uint64_t base_phys_addr = 0x40000000ULL);
 
 }  // namespace penzai

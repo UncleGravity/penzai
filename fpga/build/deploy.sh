@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
-# deploy.sh - load the production Penzai bitstream onto the KR260 via xmutil.
-#
-# Packages one exact successful run bundle into /lib/firmware/xilinx/<APP>, records
-# its hash-verified deployment receipt, and runs `xmutil loadapp`. Install the
-# Penzai runtime separately.
-#
-#   ./deploy.sh                             # uses VARIANT from config.env (engine)
-#   ./deploy.sh --target asic-bridge f100 --r80-removed   # legacy single-supply fixture only
-#   ./deploy.sh f225
+# Load a verified KR260 engine bundle via xmutil. Install the runtime separately.
+# Usage: ./deploy.sh [f225]
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -17,53 +10,19 @@ set -a; source config.env; set +a
 
 : "${BOARD:?config.env must set BOARD (e.g. ubuntu@kria)}"
 : "${BOARD_TMP:?config.env must set BOARD_TMP (e.g. /tmp/penzai)}"
-TARGET="${TARGET:-engine}"
-VARIANT_ARG=""
-R80_REMOVED=0
-while (( $# > 0 )); do
-  case "$1" in
-    --target)
-      shift
-      [[ $# -gt 0 ]] || { echo "ERROR: --target requires engine or asic-bridge" >&2; exit 1; }
-      TARGET="$1"
-      ;;
-    --r80-removed) R80_REMOVED=1 ;;
-    f[0-9]*) VARIANT_ARG="$1" ;;
-    *) echo "ERROR: unknown argument '$1'" >&2; exit 1 ;;
-  esac
-  shift
-done
-
-case "$TARGET" in
-  engine)
-    APP="${APP:-penzai}"
-    QUALIFIED_VARIANT=f225
-    VARIANT="${VARIANT_ARG:-${VARIANT:-f225}}"
-    BIT_PREFIX="penzai"
-    ;;
-  asic-bridge)
-    if [[ "$R80_REMOVED" != 1 ]]; then
-      echo "ERROR: AB14 drives low even while disarmed. Verify R80 is absent and U2 isolated before passing --r80-removed." >&2
-      exit 1
-    fi
-    APP="${BRIDGE_APP:-penzai-asic-bridge}"
-    QUALIFIED_VARIANT=f100
-    VARIANT="${VARIANT_ARG:-f100}"
-    BIT_PREFIX="penzai-asic-bridge"
-    ;;
-  *)
-    echo "ERROR: unknown --target '$TARGET'; expected engine or asic-bridge" >&2
-    exit 1
-    ;;
-esac
-repo="$(cd ../.. && pwd)"
-OUT_ROOT="${PENZAI_FPGA_OUT:-$repo/build/fpga/$TARGET}"
-[[ "$VARIANT" =~ ^f[0-9]+$ ]] || { echo "ERROR: invalid variant '$VARIANT'; expected f<MHz>" >&2; exit 1; }
-[[ "$VARIANT" == "$QUALIFIED_VARIANT" ]] || {
-  echo "ERROR: only the qualified $QUALIFIED_VARIANT target may be deployed" >&2
+APP="${APP:-penzai}"
+QUALIFIED_VARIANT=f225
+VARIANT="${1:-${VARIANT:-$QUALIFIED_VARIANT}}"
+[[ $# -le 1 && "$VARIANT" == "$QUALIFIED_VARIANT" ]] || {
+  echo "ERROR: only a clean $QUALIFIED_VARIANT build may be deployed. Usage: $0 [$QUALIFIED_VARIANT]" >&2
   exit 1
 }
-case "$BOARD_TMP" in /tmp/*) ;; *) echo "ERROR: BOARD_TMP must be under /tmp" >&2; exit 1 ;; esac
+name='[a-zA-Z0-9_-][a-zA-Z0-9._-]*'
+[[ "$APP" =~ ^$name$ ]] || { echo "ERROR: invalid APP" >&2; exit 1; }
+[[ "$BOARD_TMP" =~ ^/tmp/$name(/$name)*/?$ ]] || {
+  echo "ERROR: BOARD_TMP must be a dedicated directory under /tmp" >&2
+  exit 1
+}
 
 SSH_ARGS=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10)
 if [[ -n "${PENZAI_SSH_IDENTITY:-}" ]]; then
@@ -74,12 +33,14 @@ if [[ -n "${PENZAI_SSH_IDENTITY:-}" ]]; then
   SSH_ARGS+=(-o IdentityAgent=none -o IdentitiesOnly=yes -i "$PENZAI_SSH_IDENTITY")
 fi
 
-BIT_NAME="$BIT_PREFIX-$VARIANT.bit.bin"
+repo="$(cd ../.. && pwd)"
+OUT_ROOT="${PENZAI_FPGA_OUT:-$repo/build/fpga/engine}"
+BIT_NAME="penzai-$VARIANT.bit.bin"
 BIT="$OUT_ROOT/$BIT_NAME"
 DTS_TEMPLATE="overlay/penzai.dts"
 RUN_ID="${PENZAI_BITSTREAM_RUN_ID:-}"
 RECEIPT="$OUT_ROOT/deployment_receipt.tsv"
-[[ -f "$BIT" ]] || { echo "ERROR: missing $BIT. Run ./build.sh $VARIANT first." >&2; exit 1; }
+[[ -s "$BIT" ]] || { echo "ERROR: missing $BIT. Run ./build.sh $VARIANT first." >&2; exit 1; }
 [[ -f "$DTS_TEMPLATE" ]] || { echo "ERROR: missing $DTS_TEMPLATE." >&2; exit 1; }
 
 sha256_file() {
@@ -107,21 +68,11 @@ fi
 MANIFEST="$RUN_DIR/manifest.tsv"
 DRIVER_STATUS="$RUN_DIR/driver_status.tsv"
 RUN_BIT="$RUN_DIR/$BIT_NAME"
-[[ -f "$MANIFEST" && -f "$DRIVER_STATUS" && -f "$RUN_BIT" ]] || {
+[[ -s "$MANIFEST" && -s "$DRIVER_STATUS" && -s "$RUN_BIT" && -s "$RUN_DIR/source_files.tsv" ]] || {
   echo "ERROR: incomplete run bundle: $RUN_DIR" >&2
   exit 1
 }
 
-if [[ "$TARGET" == asic-bridge ]]; then
-  if [[ "$(tsv_value "$MANIFEST" target)" != asic-bridge ]] ||
-     ! cmp -s "$RUN_DIR/irq-guard.tsv" <(printf 'port\tball\tdrive\tslew\tconstant\nirq\tAB14\t4\tSLOW\t0\n'); then
-    echo "ERROR: missing or incompatible routed AB14 guard check" >&2
-    exit 1
-  fi
-elif [[ "$R80_REMOVED" == 1 ]]; then
-  echo "ERROR: --r80-removed is specific to --target asic-bridge" >&2
-  exit 1
-fi
 RUN_ID="$(tsv_value "$MANIFEST" run_id)"
 RUN_VARIANT="$(tsv_value "$MANIFEST" variant)"
 RUN_BUILD_MODE="$(tsv_value "$MANIFEST" build_mode)"
@@ -131,9 +82,13 @@ MANIFEST_SCHEMA="$(tsv_value "$MANIFEST" schema_version)"
 SOURCE_HASH="$(tsv_value "$MANIFEST" source_sha256)"
 BUILD_STATUS="$(tsv_value "$MANIFEST" status)"
 HOST_STATUS="$(tsv_value "$DRIVER_STATUS" host_status)"
+[[ "$RUN_ID" == "${RUN_DIR##*/}" && "$SOURCE_HASH" == "$(sha256_file "$RUN_DIR/source_files.tsv")" ]] || {
+  echo "ERROR: bundle $RUN_DIR does not match its manifest" >&2
+  exit 1
+}
 [[ "$RUN_VARIANT" == "$VARIANT" ]] || { echo "ERROR: bundle variant $RUN_VARIANT does not match $VARIANT" >&2; exit 1; }
-[[ "$RUN_BUILD_MODE" == clean ]] || {
-  echo "ERROR: bundle $RUN_ID uses build mode $RUN_BUILD_MODE; deployment requires clean" >&2
+[[ "$RUN_BUILD_MODE" == clean && "$(tsv_value "$MANIFEST" build_intent)" == bitstream ]] || {
+  echo "ERROR: deployment requires a clean bitstream build" >&2
   exit 1
 }
 [[ "$BUILD_STATUS" == "vivado_pass" && "$HOST_STATUS" == "complete" ]] || {
@@ -226,5 +181,4 @@ printf '%s\n' "$listapps_after_load"
 REMOTE
 mv "$RECEIPT_TMP" "$RECEIPT"
 trap - EXIT
-echo "Done. Deployed target=$TARGET run=$RUN_ID bitstream_sha256=$BIT_HASH"
-echo "Run inference or benchmarks with: nix run .#serve-kr260  or  nix run .#bench-kr260"
+echo "Done. Deployed run=$RUN_ID bitstream_sha256=$BIT_HASH"

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "penzai/xrt_mmio.hpp"
+#include "penzai/device.hpp"
 
-#include <algorithm>
 #include <cstring>
 #include <map>
 #include <utility>
+#include <vector>
 
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -300,13 +300,12 @@ private:
     RegionAllocator allocator_;
 };
 
-}  // namespace
-
-Result<std::unique_ptr<RegWindow>> open_devmem_window(uint64_t phys_base, size_t span_bytes) {
+Result<std::unique_ptr<RegWindow>> map_devmem(uint64_t phys_base, bool writable) {
 #if defined(__linux__)
-    const int fd = ::open("/dev/mem", O_RDWR | O_SYNC);
+    constexpr size_t span_bytes = 0x10000;
+    const int fd = ::open("/dev/mem", (writable ? O_RDWR : O_RDONLY) | O_SYNC);
     if (fd < 0) return Error{ErrorCode::DeviceUnavailable, "open(/dev/mem) failed (run as root on KR260)"};
-    void* map = ::mmap(nullptr, span_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(phys_base));
+    void* map = ::mmap(nullptr, span_bytes, PROT_READ | (writable ? PROT_WRITE : 0), MAP_SHARED, fd, static_cast<off_t>(phys_base));
     if (map == MAP_FAILED || map == nullptr) {
         ::close(fd);
         return Error{ErrorCode::DeviceUnavailable, "mmap(/dev/mem) failed"};
@@ -314,9 +313,41 @@ Result<std::unique_ptr<RegWindow>> open_devmem_window(uint64_t phys_base, size_t
     return std::unique_ptr<RegWindow>(std::make_unique<DevMemWindow>(fd, map, span_bytes));
 #else
     (void)phys_base;
-    (void)span_bytes;
+    (void)writable;
     return Error{ErrorCode::Unsupported, "/dev/mem MMIO is only available on Linux (KR260)"};
 #endif
+}
+
+}  // namespace
+
+Result<EngineInfo> read_engine_info(const RegWindow& win) {
+    constexpr uint32_t kVersionV9 = 0x00010009U;
+    constexpr uint32_t kVersionV10 = 0x0001000AU;
+    const uint32_t id = win.read32(engine_regs::off::ID);
+    const uint32_t ver = win.read32(engine_regs::off::VERSION);
+    const uint64_t layout = win.read64(engine_regs::off::LAYOUT_HASH_LO, engine_regs::off::LAYOUT_HASH_HI);
+    const uint64_t expected_layout =
+        static_cast<uint64_t>(engine_regs::rst::LAYOUT_HASH_LO) |
+        (static_cast<uint64_t>(engine_regs::rst::LAYOUT_HASH_HI) << 32);
+    const uint32_t masters = win.read32(engine_regs::off::AXI_MASTERS);
+    const uint32_t hz = win.read32(engine_regs::off::CLK_HZ);
+
+    if (id != engine_regs::rst::ID || (ver != kVersionV9 && ver != kVersionV10)) {
+        return Error{ErrorCode::HardwareIdentity, "KR260 engine v9/v10 ID/VERSION mismatch"};
+    }
+    if (layout != expected_layout || masters != engine_regs::rst::AXI_MASTERS || hz == 0U) {
+        return Error{ErrorCode::HardwareIdentity, "KR260 engine v9/v10 layout/masters/clock invalid"};
+    }
+    return EngineInfo{id, ver, hz, masters, layout, ver == kVersionV10};
+}
+
+Result<EngineInfo> probe_kr260(uint64_t mmio_base) {
+    PENZAI_TRY_ASSIGN(auto win, map_devmem(mmio_base, false));
+    return read_engine_info(*win);
+}
+
+Result<std::unique_ptr<RegWindow>> open_devmem_window(uint64_t phys_base) {
+    return map_devmem(phys_base, true);
 }
 
 Result<std::unique_ptr<DdrHeap>> open_xrt_ddr_heap(size_t total_bytes) {
@@ -338,13 +369,18 @@ Result<std::unique_ptr<DdrHeap>> open_xrt_ddr_heap(size_t total_bytes) {
         return Error{ErrorCode::OutOfMemory, "xrtBOAlloc failed"};
     }
     void* mapped = api.bo_map(bo);
-    if (mapped == nullptr) {
+    if (mapped == nullptr || mapped == MAP_FAILED) {
         api.bo_free(bo);
         api.device_close(dev);
         return Error{ErrorCode::IoFailure, "xrtBOMap failed"};
     }
     auto* bytes = static_cast<uint8_t*>(mapped);
     const uint64_t phys_base = api.bo_address(bo);
+    if (phys_base == 0 || (phys_base & 4095u) != 0 || total_bytes > UINT64_MAX - phys_base) {
+        api.bo_free(bo);
+        api.device_close(dev);
+        return Error{ErrorCode::DeviceUnavailable, "invalid or unaligned XRT DDR address"};
+    }
     return std::unique_ptr<DdrHeap>(
         std::make_unique<XrtDdrHeap>(std::move(api), dev, bo, bytes, phys_base, total_bytes));
 #else

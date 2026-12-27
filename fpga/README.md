@@ -1,4 +1,4 @@
-# FPGA
+# KR260 FPGA
 
 This tree contains the production FPGA implementation and its verification
 flow. The [source manifest](build/sources.f) lists the Verilog modules and
@@ -13,19 +13,19 @@ headers included in the resident engine bitstream.
 | `rtl/io/` | Top-level AXI boundary and shared memory readers/writers |
 | `rtl/lib/` | Shared arithmetic primitives |
 | `regmap/` | MMIO definitions and generated language bindings |
-| `build/` | Manifest, Vivado bitstream flow, overlay, and table generators |
+| `scripts/` | Register and lookup table generator |
+| `build/` | Manifest, Vivado bitstream flow, and device tree overlay |
 | `verify/` | Simulation, formal, lint, synthesis, and routed-checkpoint analysis |
 
 From the repository root, run lint and simulation first.
 
 ```sh
-nix develop -c make rtl-lint rtl-sim
+nix develop -c make lint sim
 ```
 
-Use `make rtl-qor` for synthesis checks and `make rtl-formal` for the
+Use `make synth` for synthesis checks and `make formal` for the
 [formal proofs](verify/formal/README.md) inside the development shell.
 
-The qualified routed target is `f225`. Production and verification outputs are
-generated under `build/fpga/` and `build/fpga-verify/`; generated
-artifacts do not belong in this source tree. See [build and deployment](build/README.md) and the
-[verification guide](verify/README.md).
+The qualified clock is 225 MHz (`f225`). [Build and deployment](build/README.md)
+use `build/fpga/engine/` under the repository root. The
+[verification scripts](verify/README.md) write reports under `build/fpga-verify/`.

@@ -1,48 +1,39 @@
-# Interpreting measurements
+# Reading a KR260 benchmark
 
-Use `--profile` for detail and `--json` for the complete record. The defaults
-are zero warmups and one timed sample. Use several repeats on the same host
-when comparing optimizations. Record a separate untimed capture for Accord.
+Run on the configured board with a local model path.
 
-| Field | Meaning |
+```sh
+penzai bench "$model" --prefill 16 --tokens 64 --kv 4096 --profile --json
+```
+
+The [benchmark](../apps/bench.cpp) uses a fixed sequence of token IDs and
+feeds the FPGA's winning token into each decode step. It skips tokenization,
+full-logit transfers and host sampling. Compare runs using the same model,
+clock, prompt length and number of decode steps.
+
+| JSON field | What it measures |
 | --- | --- |
-| `median_ms` | Median elapsed wall time of timed iterations on the executing host |
-| `rtl_cycles` | Clocks counted in simulated endpoint transactions |
-| `device_ms_at_25mhz` | RTL cycles divided by 25,000, a modeled device time |
-| `sent`, `received` | V3 bytes, including commands, payloads, replies and checksums during the measured work |
-| `tiles` | Number of jobs launched on the accelerator |
+| `load_ms` | Opening and checking the model and device, packing, uploading and sealing |
+| `ddr_bytes` | Engine allocations for the packed model, RoPE, KV cache and v10 logits buffer |
+| `prefill_ms`, `first_token` | Wall time to process the prompt and the resulting first token ID |
+| `decode_ms`, `tokens_per_s` | Wall time and throughput for the subsequent `--tokens` decode steps |
+| `prefill_cycles`, `decode_cycles` | FPGA cycles summed across all commands in each phase |
 
-## Complete inference
+Divide cycles by `clock_hz` for FPGA time in seconds. Wall time also includes
+host command submission, polling and any profile reads. Omit `--profile`
+for throughput comparisons.
 
-`run` measures the feature frontend through the final graph outputs. File I/O,
-resampling, ONNX session creation, worker startup, reset and device discovery
-are outside the timed interval. A remote run reports time on the KR260. SSH
-startup and copying files are outside it.
+## Per-command counters
 
-The profile shows the actual sample nearest the median. Each projection reports
-the logical shape, padded depth, native packing time, native execution time,
-wire bytes and total call time including Python and pipe overhead. These times
-overlap in scope. Do not add wall time to the modeled device time.
+`--profile` captures the last prefill command and the first and last decode
+commands. A 16-token prompt uses two eight-token commands, so `prefill_last`
+covers only the second half. Compare `decode_first` and `decode_last` to see
+how attention cost changes as the history grows.
 
-The split export is evaluated up to each requested activation and then once
-for its outputs. Its host time includes repeated ONNX work. The reported host
-buffer bytes count the retained INT32 projection results only. Neither this
-count nor the standalone kernel's workspace measures process peak memory.
-
-## Kernel benchmarks
-
-`bench` prepares weights before timing. Matmul reads device counters. FFN skips
-those extra transfers, includes host quantization, bias and SiLU, and checks
-the result against a floating-point layer after timing. `workspace_bytes`
-counts reserved INT8 codes, FP16 scales and FP32 results. `reused_buffers`
-compares the storage addresses used by both projections without exporting them.
-
-Batch matmul uses synthetic INT8 inputs, constant unit scales and sequential
-execution without per-tile STATS reads. This matches the speech offload schedule
-for Q2. The single matmul benchmark quantizes generated floating-point inputs
-and reads hardware counters. Its traffic and cycles can differ. Scale uploads
-depend on repeated values, so recheck workloads that use varying scales. Every
-batch request starts with fresh tiler state in the same device session.
-
-The independent FPGA benchmark reports prefill time, decode throughput and
-the first token. `--profile --json` includes the available engine snapshots.
+The [hardware counters](../fpga/rtl/engine/metrics.v) use zero-based indices.
+Index 0 counts total cycles and 1 counts controller overhead. Indices 2–12
+count cycles by stage, with matching call counts at 13–23. Indices 24–34
+track projection activity, stalls and queue occupancy. These events can
+overlap. Multiply counters 35, 38 and 39 by 16 for bytes of weight reads,
+history reads and KV writes respectively. A set bit in `overflow_mask`
+means the corresponding counter saturated.

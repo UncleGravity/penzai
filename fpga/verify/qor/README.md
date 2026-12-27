@@ -1,7 +1,7 @@
 # FPGA quality-of-results checks
 
 `yosys/` contains registered structural gates. The production map must retain
-exactly 695 DSP48E2 cells and eight URAM288 cells; focused projection,
+exactly 735 DSP48E2 cells and eight URAM288 cells. Focused projection,
 attention, and vector maps guard their local structure.
 
 `vivado_ooc/` contains optional routed checks for the engine and projection
