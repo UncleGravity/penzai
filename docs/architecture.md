@@ -25,6 +25,16 @@ slots fit both 1.7B formats and 4B Q1_0. For 4B Q2_0 use `--kv 2048` in
 the benchmark, or `PENZAI_KV_CAPACITY=2048` and `-c 2048` with llama.cpp.
 Include prompt and generated tokens when sizing the cache.
 
+These are v10 allocation sizes including the logits buffer. They describe
+the packed data in the FPGA heap, excluding llama.cpp host memory.
+
+| Model | Q1_0 | Q2_0 |
+| --- | ---: | ---: |
+| 1.7B | 721.3 MiB | 926.4 MiB |
+| 4B | 1,192.6 MiB | 1,384.0 MiB |
+
+The table uses 4,096 KV slots except for 4B Q2_0, which uses 2,048.
+
 ## What runs on the board
 
 1. [Device access](../runtime/device.cpp) checks the ID, version, layout
