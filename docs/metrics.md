@@ -1,9 +1,32 @@
 # Reading a KR260 benchmark
 
-Run on the configured board with a local model path.
+## Reproduce the README table
+
+Use the [four GGUFs](../README.md#performance-on-the-kr260) with the 225 MHz
+image. Run the benchmark on the board with no other inference jobs active.
 
 ```sh
-penzai bench "$model" --prefill 16 --tokens 64 --kv 4096 --profile --json
+cd /opt/penzai
+model=$PWD/models/Bonsai-1.7B-Q1_0.gguf
+sudo bin/penzai bench "$model" --prefill 16 --tokens 64 --kv 2048 --json
+```
+
+Run each file once per round for four rounds. Start in table order, then
+move the first file to the end after each round. Discard the warm-up round
+and report each model’s median over the remaining three runs.
+
+- Prefill throughput is `16000 / prefill_ms` tokens per second.
+- Decode throughput is `tokens_per_s`. Both rates use wall time after loading.
+- DDR usage is `ddr_bytes / 1048576` MiB. All four models fit with 2,048 KV
+  slots. The [memory table](architecture.md#supported-models) uses larger
+  caches where possible.
+
+## Inspect one run
+
+Add `--profile` for hardware counters.
+
+```sh
+sudo bin/penzai bench "$model" --prefill 16 --tokens 64 --kv 2048 --profile --json
 ```
 
 The [benchmark](../apps/bench.cpp) uses a fixed sequence of token IDs and

@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="476" viewBox="0 0 1024 476" role="img" aria-labelledby="title desc">
+  <title id="title">How Penzai generates a token on the KR260</title>
+  <desc id="desc">llama.cpp on Arm sends token IDs through the ggml plugin. The FPGA embeds the tokens, runs attention and feed-forward layers, and returns vocabulary scores. Arm samples the next token and feeds it back. DDR holds the packed weights and the FPGA's key and value history.</desc>
+  <defs>
+    <style>
+      text { font-family: "Helvetica Neue", Arial, sans-serif; fill: #142f32; font-size: 22px; text-anchor: middle }
+      .name { font-family: Georgia, "Times New Roman", serif; font-size: 32px; text-anchor: start }
+      .sub { font-size: 17px; text-anchor: start; fill: #405d5d }
+      .label { font-size: 18px; fill: #405d5d }
+      .main { font-weight: 600 }
+      .red { fill: #b8371b; font-size: 19px }
+      .wire { stroke: #c64120; stroke-width: 3; fill: none; marker-end: url(#arrow) }
+      .bus { stroke: #206961; stroke-width: 2.4; fill: none; marker-end: url(#memory) }
+      .rule { stroke: #93a39a; fill: none; stroke-width: 1.4 }
+    </style>
+    <marker id="arrow" orient="auto" markerWidth="10" markerHeight="10" refX="9" refY="5" markerUnits="userSpaceOnUse">
+      <path fill="#c64120" d="M0 0 10 5 0 10Z"/>
+    </marker>
+    <marker id="memory" orient="auto" markerWidth="10" markerHeight="10" refX="9" refY="5" markerUnits="userSpaceOnUse">
+      <path fill="#206961" d="M0 0 10 5 0 10Z"/>
+    </marker>
+    <path id="four" d="M0 0h9v9H0z M12 0h9v9h-9z M24 0h9v9h-9z M36 0h9v9h-9z"/>
+  </defs>
+
+  <path fill="#faf7ef" d="M0 0h1024v476H0z"/>
+  <path fill="#edf1e9" d="M0 120h1024v243H0z"/>
+  <path class="rule" d="M0 120h1024M0 363h1024M159 20v436"/>
+  <path stroke="#193f3f" stroke-width="2" d="M22 120h12m12 0h12m12 0h12m12 0h12m12 0h12M22 363h12m12 0h12m12 0h12m12 0h12m12 0h12"/>
+
+  <text class="name" x="25" y="58">Arm</text>
+  <text class="sub" x="26" y="85">llama.cpp</text>
+  <text class="name" x="24" y="237">FPGA</text>
+  <text class="sub" x="26" y="265">225 MHz</text>
+  <text class="name" x="25" y="416">DDR</text>
+  <text class="sub" x="26" y="444">Board RAM</text>
+
+  <!-- IDs enter the engine on the left. Sampled tokens return to the same input. -->
+  <text class="main" x="269" y="45">Tokenize prompt</text>
+  <text class="main" x="898" y="45">Sample token</text>
+  <path class="wire" d="M269 59V195"/>
+  <path class="wire" d="M898 193V59"/>
+  <path class="wire" d="M802 38H655M500 38H402L363 68H286"/>
+  <text class="red" x="577" y="44">Next token ID</text>
+  <circle cx="269" cy="68" r="5" fill="#c64120"/>
+  <text class="red" x="354" y="101">1–8 token IDs</text>
+  <text class="red" x="815" y="101">Scores (logits)</text>
+  <path stroke="#c64120" stroke-width="2" fill="#faf7ef" d="M263 114h12v12h-12zM892 114h12v12h-12z"/>
+  <path fill="#faf7ef" d="M497 108h161v12H497z"/>
+  <path fill="#edf1e9" d="M497 120h161v12H497z"/>
+  <text class="label" x="577" y="125">ggml plugin</text>
+
+  <!-- Logical stages of a transformer layer, time-shared by the FPGA. -->
+  <path class="rule" d="M371 182V164H450M704 164H783V182"/>
+  <text class="label" x="578" y="170">28 layers (1.7B) or 36 (4B)</text>
+  <g fill="#183f40">
+    <g transform="translate(247 203)">
+      <use href="#four"/><use href="#four" y="12" fill="#c64120"/>
+      <use href="#four" y="24"/><use href="#four" y="36"/>
+    </g>
+    <path fill="#c64120" d="M230 214l9 5-9 5z"/>
+    <g transform="translate(443 203)">
+      <path d="M0 0h9v9H0z M0 12h9v9H0z M12 12h9v9h-9z M0 24h9v9H0z M12 24h9v9h-9z M24 24h9v9h-9z"/>
+      <use href="#four" y="36" fill="#c64120"/>
+    </g>
+    <g transform="translate(687 225)">
+      <path d="M-32 -13h7v26h-7z M25 -13h7v26h-7z"/>
+      <path fill="#c64120" d="M-12 -25h6v50h-6z M-3 -25h6v50h-6z M6 -25h6v50H6z"/>
+      <path class="rule" d="M-23 -12l9 -11M-23 12l9 11M14 -23l9 11M14 23l9 -11"/>
+    </g>
+    <path d="M875 232h7v16h-7z M887 216h7v32h-7z M911 226h7v22h-7z"/>
+    <path fill="#c64120" d="M899 203h7v45h-7z"/>
+  </g>
+  <path class="wire" d="M310 225H421"/>
+  <path class="wire" d="M508 225H634"/>
+  <path class="wire" d="M738 225H850"/>
+  <text class="main" x="269" y="281">Embedding</text>
+  <text class="main" x="465" y="281">Attention</text>
+  <text class="main" x="687" y="281">Feed-forward</text>
+  <text class="main" x="898" y="281">LM head</text>
+  <text class="label" x="465" y="307">QKV + RoPE</text>
+  <text class="label" x="687" y="307">SwiGLU</text>
+
+  <!-- Weights are read from DDR. The KV path reads and appends history. -->
+  <path class="bus" d="M269 339V295"/>
+  <path class="bus" d="M504 339V317"/>
+  <path class="bus" d="M687 339V317"/>
+  <path class="bus" d="M898 339V295"/>
+  <path stroke="#206961" stroke-width="2.4" fill="none" d="M269 339H898M740 339V396"/>
+  <path stroke="#edf1e9" stroke-width="10" d="M441 328v21M426 328v21"/>
+  <path class="bus" d="M441 397V317"/>
+  <path class="bus" d="M426 317V397"/>
+  <g fill="#206961">
+    <circle cx="504" cy="339" r="4"/><circle cx="687" cy="339" r="4"/><circle cx="740" cy="339" r="4"/>
+  </g>
+  <text class="main" x="434" y="424">KV cache</text>
+  <text class="main" x="740" y="424">Packed weights</text>
+  <text class="label" x="434" y="450">Keys and values from prior tokens</text>
+  <text class="label" x="740" y="450">Binary or ternary</text>
+</svg>

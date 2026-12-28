@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="568" viewBox="0 0 1120 568" role="img" aria-labelledby="title desc">
+  <title id="title">How Penzai generates text with llama.cpp on the KR260</title>
+  <desc id="desc">Arm tokenizes the prompt. The ggml backend sends one to eight prompt token IDs per FPGA command. Embedding looks up vectors. Attention and feed-forward repeat for 28 or 36 layers. The LM head writes the requested last token’s scores to DDR. Arm samples the next token and sends its ID directly back. Every stage reads packed weights. Attention reads past keys and values and appends new ones.</desc>
+  <defs>
+    <style>
+      text {font: 21px "Helvetica Neue", Arial, sans-serif; text-anchor: middle; fill: #142f32}
+      .zone {font: 34px Georgia, "Times New Roman", serif; text-anchor: start}
+      .sub {font-size: 18px; text-anchor: start; fill: #37565a}
+      .op {font-size: 23px; font-weight: 600}
+      .hint {font-size: 18px; fill: #37565a}
+      .flow {stroke: #c13e1b; stroke-width: 3.4; fill: none; stroke-linejoin: round; marker-end: url(#go)}
+      .tag {font-size: 19px; font-weight: 500; fill: #ac3617}
+      .store {stroke: #166c64; stroke-width: 2.8; fill: none; marker-end: url(#data)}
+      .rule {fill: none; stroke: #93a79e; stroke-width: 1.4}
+    </style>
+    <marker id="go" orient="auto" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5">
+      <path d="M0 0 13 6.5 0 13Z" fill="#c13e1b"/>
+    </marker>
+    <marker id="data" orient="auto" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="11" refY="6">
+      <path d="M0 0 12 6 0 12Z" fill="#166c64"/>
+    </marker>
+    <path id="row" d="M0 0h11v11H0zM14 0h11v11H14zM28 0h11v11H28zM42 0h11v11H42z"/>
+  </defs>
+  <path fill="#fbf8f0" d="M0 0h1120v568H0z"/>
+  <path fill="#eaf0e9" d="M0 137h1120v250H0z"/>
+  <path class="rule" d="M0 137h1120M0 387h1120M159 20v528"/>
+  <text class="zone" x="24" y="55">Arm</text>
+  <text class="sub" x="25" y="84">llama.cpp</text>
+  <text class="sub" x="25" y="108">+ ggml</text>
+  <text class="zone" x="23" y="258">FPGA</text>
+  <text class="sub" x="25" y="288">225 MHz</text>
+  <text class="zone" x="24" y="471">DDR</text>
+  <text class="sub" x="25" y="502">Board RAM</text>
+
+  <!-- Prompt IDs and subsequent sampled IDs have the same destination. -->
+  <g id="prompt">
+    <text class="op" x="282" y="57">Tokenize prompt</text>
+    <path class="flow" d="M389 49H488"/>
+    <text class="tag" x="438" y="32">Prompt IDs</text>
+  </g>
+  <g id="command">
+    <text class="op" x="575" y="57">Send tokens</text>
+    <text class="tag" x="428" y="93">1–8 IDs per command</text>
+    <path class="flow" d="M575 72V88L558 105H299L282 122V202"/>
+  </g>
+  <text class="op" x="905" y="57">Sample token</text>
+  <g id="feedback">
+    <path class="flow" d="M815 49H663"/>
+    <text class="tag" x="739" y="32">1 new ID</text>
+  </g>
+
+  <!-- The two middle stages repeat as one logical layer. -->
+  <g id="stages">
+    <path d="M369 199V175H433M737 175H801V199" stroke="#60837b" stroke-width="1.8" fill="none"/>
+    <text class="hint" x="585" y="181">Repeat 28× (1.7B) or 36× (4B)</text>
+    <g fill="#183f40">
+      <g transform="translate(256 216)">
+        <use href="#row"/><use href="#row" y="14" fill="#c13e1b"/>
+        <use href="#row" y="28"/><use href="#row" y="42"/>
+      </g>
+      <g transform="translate(451 216)">
+        <path d="M0 0h11v11H0zM0 14h11v11H0zM14 14h11v11H14zM0 28h11v11H0zM14 28h11v11H14zM28 28h11v11H28z"/>
+        <use href="#row" y="42" fill="#c13e1b"/>
+      </g>
+      <g transform="translate(692 242)">
+        <path d="M-35 -14h9v28h-9zM26 -14h9v28h-9z"/>
+        <path fill="#c13e1b" d="M-15 -28h8v56h-8zM-4 -28h8v56h-8zM7 -28h8v56H7z"/>
+        <path fill="none" stroke="#183f40" stroke-width="1.6" d="M-27 -13l12 -11M-27 13l12 11M15 -24l12 11M15 24l12 -11"/>
+      </g>
+      <path d="M879 248h10v21h-10zM893 232h10v37h-10zM921 241h10v28h-10z"/>
+      <path fill="#c13e1b" d="M907 216h10v53h-10z"/>
+    </g>
+    <path class="flow" d="M327 242H432"/>
+    <path class="flow" d="M522 242H639"/>
+    <path class="flow" d="M744 242H861"/>
+    <text class="op" x="282" y="305">Embedding</text>
+    <text class="op" x="477" y="305">Attention</text>
+    <text class="op" x="692" y="305">Feed-forward</text>
+    <text class="op" x="905" y="305">LM head</text>
+    <text class="hint" x="282" y="331">Look up vectors</text>
+    <text class="hint" x="477" y="331">Read context</text>
+    <text class="hint" x="692" y="331">Mix features</text>
+    <text class="hint" x="905" y="331">Score candidates</text>
+  </g>
+
+  <!-- Attention writes new keys and values and reads the history. -->
+  <g id="history">
+    <path class="store" d="M420 350V427"/>
+    <path class="store" d="M462 427V350"/>
+    <text class="op" x="441" y="458">KV cache</text>
+    <text class="hint" x="441" y="483">Past keys &amp; values</text>
+  </g>
+
+  <!-- Arrows show weight consumers, not separate physical buses. -->
+  <g id="weights">
+    <path class="store" d="M282 506V350"/>
+    <path class="store" d="M535 506V350"/>
+    <path class="store" d="M692 506V350"/>
+    <path class="store" d="M854 506V350"/>
+    <path fill="#e1ece4" stroke="#166c64" stroke-width="1.6" d="M209 506H927V547H209Z"/>
+    <path stroke="#639289" stroke-width="2" stroke-dasharray="4 5" d="M222 518H419M222 527H419M222 536H419M714 518H914M714 527H914M714 536H914"/>
+    <text x="568" y="534" class="op" style="fill:#14574f">Packed model weights</text>
+  </g>
+
+  <!-- The ggml backend reads requested vocabulary logits in DDR. -->
+  <g id="scores">
+    <path class="flow" d="M956 350V427"/>
+    <text class="op" x="956" y="458">Logits</text>
+    <text class="hint" x="956" y="483">FP32 scores</text>
+    <path class="flow" d="M1004 450H1039L1061 428V70L1040 49H993"/>
+  </g>
+</svg>
